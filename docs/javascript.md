@@ -1238,11 +1238,33 @@ support nested ES6 array and object destructuring binding patterns:
     pairs, `Map`, and collection iterators.
   - `Object.prototype.toString()` returns exact ECMA-262 tags (`[object Undefined]`,
     `[object Null]`, `[object Boolean]`, `[object Number]`, `[object String]`,
-    `[object Object]`, `[object Array]`, `[object Function]`, `[object RegExp]`,
-    `[object Error]` via `[[ErrorData]]`, `[object Map]`, `[object Set]`,
-    `[object Map Iterator]`, `[object Set Iterator]`, `[object Math]`,
-    `[object JSON]`), and `Object.prototype.propertyIsEnumerable(key)` reports
-    own enumerability on objects, arrays, strings, and primitives.
+    `[object Symbol]`, `[object Object]`, `[object Array]`, `[object Function]`,
+    `[object RegExp]`, `[object Error]` via `[[ErrorData]]`, `[object Map]`,
+    `[object Set]`, `[object Map Iterator]`, `[object Set Iterator]`,
+    `[object Math]`, `[object JSON]`) and honors string-valued own or inherited
+    `[Symbol.toStringTag]` properties, while `Object.prototype.propertyIsEnumerable(key)`
+    reports own enumerability on objects, arrays, strings, and primitives.
+  - ES6 `Symbol` primitives: `Symbol([description])` creates unique primitive
+    values (`typeof s === "symbol"`, truthy, `===`/`==`/`Object.is`/`switch`/
+    `Map`/`Set` identity, `s.description`, `s.toString()`, `s.valueOf()`,
+    explicit `String(s)`, and `Symbol.prototype[Symbol.toStringTag]`), with
+    `Symbol.for(key)` / `Symbol.keyFor(sym)` global registry support and all 13
+    well-known symbols (`iterator`, `toStringTag`, `toPrimitive`, `hasInstance`,
+    `isConcatSpreadable`, `species`, `match`, `matchAll`, `replace`, `search`,
+    `split`, `unscopables`, `asyncIterator`). Symbol-keyed properties work on
+    objects and functions across computed literals (data, method, `get`/`set`),
+    bracket reads/writes/updates/deletes, `in`, `super[sym]`, `Object.defineProperty`,
+    `Object.defineProperties`, `Object.getOwnPropertyDescriptor`,
+    `Object.getOwnPropertyDescriptors`, `Object.getOwnPropertySymbols`,
+    `Object.hasOwn`, `Object.assign`, `{ ...obj }`, `Object.fromEntries`,
+    `Object.freeze`/`seal`, and declaration destructuring (`const { [sym]: v, ...r } = o`),
+    while remaining excluded from `Object.keys`/`values`/`entries`/
+    `getOwnPropertyNames`, `for...in`, and `JSON.stringify`. Non-constructible
+    `new Symbol()`, implicit symbol-to-string/number coercion (`+sym`, `"" + sym`,
+    `` `${sym}` ``, `Symbol(sym)`), and non-symbol `Symbol.keyFor` / prototype
+    method receivers fail closed. Custom `Symbol.iterator` protocol dispatch,
+    computed class methods, and expression-level `({ [sym]: v } = o)` assignment
+    destructuring remain unsupported and fail closed.
 
 ## Verification
 

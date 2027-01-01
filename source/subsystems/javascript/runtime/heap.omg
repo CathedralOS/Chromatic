@@ -18,6 +18,23 @@ public const MAX_PROTO_DEPTH: u64 = 32;
 public const MAX_COLLS: u64 = 32;
 public const MAX_COLL_ENTRIES: u64 = 512;
 public const MAX_COLL_ITERS: u64 = 32;
+public const MAX_SYMBOLS: u64 = 128;
+public const MAX_SYMBOL_UNITS: u64 = 2048;
+
+public const SYM_ITERATOR: u64 = 0;
+public const SYM_TO_STRING_TAG: u64 = 1;
+public const SYM_TO_PRIMITIVE: u64 = 2;
+public const SYM_HAS_INSTANCE: u64 = 3;
+public const SYM_IS_CONCAT_SPREADABLE: u64 = 4;
+public const SYM_SPECIES: u64 = 5;
+public const SYM_MATCH: u64 = 6;
+public const SYM_REPLACE: u64 = 7;
+public const SYM_SEARCH: u64 = 8;
+public const SYM_SPLIT: u64 = 9;
+public const SYM_UNSCOPABLES: u64 = 10;
+public const SYM_MATCH_ALL: u64 = 11;
+public const SYM_ASYNC_ITERATOR: u64 = 12;
+public const WELL_KNOWN_SYM_COUNT: u64 = 13;
 
 public const COLL_NONE: u8 = 0;
 public const COLL_MAP: u8 = 1;
@@ -72,6 +89,7 @@ public data Proto [copy] {
     case SetProto;
     case MapIterProto;
     case SetIterProto;
+    case SymbolProto;
     case Object(id: u64);
     case Function(pc: u64, env_id: u64, id: u64);
     case Builtin(kind: u8);
@@ -105,6 +123,8 @@ public data FuncMeta [copy] {
 
 data PropEntry [copy] {
     obj_id: u64;
+    is_symbol: bool8;
+    sym_id: u64;
     key_start: u64;
     key_stop: u64;
     present: bool8;
@@ -114,6 +134,13 @@ data PropEntry [copy] {
     configurable: bool8;
     value: |primitive|::Value;
     setter: |primitive|::Value;
+}
+
+data SymbolEntry [copy] {
+    has_desc: bool8;
+    desc_start: u64;
+    desc_stop: u64;
+    in_registry: bool8;
 }
 
 data RegExpEntry [copy] {
@@ -166,6 +193,10 @@ public data Heap {
     coll_entry_count: u64;
     coll_iters: [CollIter; 32];
     coll_iter_count: u64;
+    symbols: [SymbolEntry; 128];
+    symbol_count: u64;
+    symbol_units: [u16; 2048];
+    symbol_unit_used: u64;
 }
 
 public data PropDescResult [copy] {
@@ -231,6 +262,20 @@ public data LengthValue [copy] {
 
 public data KeyBufResult [copy] {
     case Ready(count: u64);
+    case Unsupported;
+    case Limit;
+}
+
+public data PropKeyResult [copy] {
+    case String(count: u64);
+    case Symbol(id: u64);
+    case Unsupported;
+    case Limit;
+}
+
+public data SymDescResult [copy] {
+    case Missing;
+    case Desc(count: u64);
     case Unsupported;
     case Limit;
 }
@@ -986,9 +1031,11 @@ machine is_object_proto_builtin(
         || units_eq_ascii(key, "__lookupGetter__", 0) || units_eq_ascii(key, "__lookupSetter__", 0)
 }
 
-machine find_prop(
+machine find_prop_k(
     heap: @Heap,
     id: u64,
+    is_sym: bool8,
+    sym_id: u64,
     key: @[u16],
     index: u64
 ) -> u64
@@ -1001,17 +1048,38 @@ machine find_prop(
         true -> heap.props.length,
         false -> {
             let entry: PropEntry = heap.props[index];
-            let matched: bool8 = match entry.obj_id == id && entry.key_start <= entry.key_stop && entry.key_stop <= heap.key_units.length && entry.key_stop - entry.key_start == key.length {
-                true -> units_eq(@heap.key_units[entry.key_start..entry.key_stop], key, 0),
-                false -> false
+            let matched: bool8 = match entry.obj_id == id && entry.is_symbol == is_sym {
+                false -> false,
+                true ->
+                    match is_sym {
+                        true -> entry.sym_id == sym_id,
+                        false ->
+                            match entry.key_start <= entry.key_stop && entry.key_stop <= heap.key_units.length && entry.key_stop - entry.key_start == key.length {
+                                true -> units_eq(@heap.key_units[entry.key_start..entry.key_stop], key, 0),
+                                false -> false
+                            }
+                    }
             };
             match matched {
                 true -> index,
-                false -> find_prop(heap, id, key, index + 1)
+                false -> find_prop_k(heap, id, is_sym, sym_id, key, index + 1)
             }
         }
     };
     found
+}
+
+machine find_prop(
+    heap: @Heap,
+    id: u64,
+    key: @[u16],
+    index: u64
+) -> u64
+    requires index <= heap.prop_count, heap.prop_count <= heap.props.length
+    ensures result <= heap.props.length
+    reaches none
+{
+    find_prop_k(heap, id, false, 0, key, index)
 }
 
 machine object_proto_builtin_value(
@@ -1318,6 +1386,21 @@ machine proto_get_builtin(
         Proto::SetProto -> set_proto_builtin_value(heap, has_recv, recv_id, key),
         Proto::MapIterProto -> iter_proto_builtin_value(key),
         Proto::SetIterProto -> iter_proto_builtin_value(key),
+        Proto::SymbolProto ->
+            match {
+                units_eq_ascii(key, "toString", 0) ->
+                    ReadResult::Value {
+                        value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_SYMBOL_PROTO_TO_STRING }
+                    },
+                units_eq_ascii(key, "valueOf", 0) ->
+                    ReadResult::Value {
+                        value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_SYMBOL_PROTO_VALUE_OF }
+                    },
+                units_eq_ascii(key, "constructor", 0) -> ReadResult::Value {
+                        value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_SYMBOL }
+                    },
+                _ -> object_proto_builtin_value(key)
+            },
         Proto::Object { id as _ } -> ReadResult::Unsupported,
         Proto::Function { .. } -> ReadResult::Unsupported,
         Proto::Builtin { .. } -> ReadResult::Unsupported
@@ -1360,11 +1443,44 @@ machine proto_has_builtin(
         Proto::SetProto -> set_proto_builtin_has(key),
         Proto::MapIterProto -> iter_proto_builtin_has(key),
         Proto::SetIterProto -> iter_proto_builtin_has(key),
+        Proto::SymbolProto ->
+            match units_eq_ascii(key, "toString", 0) || units_eq_ascii(key, "valueOf", 0) || units_eq_ascii(key, "description", 0) || units_eq_ascii(
+                    key,
+                    "constructor",
+                    0
+                ) {
+                true -> ReadResult::Value { value: |primitive|::Value::Boolean { flag: true } },
+                false -> object_proto_builtin_has(key)
+            },
         Proto::Object { id as _ } -> ReadResult::Unsupported,
         Proto::Function { .. } -> ReadResult::Unsupported,
         Proto::Builtin { .. } -> ReadResult::Unsupported
     };
     res
+}
+
+public machine builtin_proto_has_symbol(
+    proto: Proto,
+    sym_id: u64
+) -> bool8
+    reaches none
+{
+    let has: bool8 = match sym_id == SYM_TO_STRING_TAG {
+        false -> false,
+        true ->
+            match proto {
+                Proto::MapProto -> true,
+                Proto::SetProto -> true,
+                Proto::MapIterProto -> true,
+                Proto::SetIterProto -> true,
+                Proto::SymbolProto -> true,
+                Proto::Builtin { kind } ->
+                    kind == |primitive|::BUILTIN_MATH || kind == |primitive|::BUILTIN_JSON || kind == |primitive|::BUILTIN_MAP_PROTO || kind == |primitive|::BUILTIN_SET_PROTO
+                        || kind == |primitive|::BUILTIN_MAP_ITER_PROTO || kind == |primitive|::BUILTIN_SET_ITER_PROTO || kind == |primitive|::BUILTIN_SYMBOL_PROTO,
+                _ -> false
+            }
+    };
+    has
 }
 
 public machine alloc_object_with_proto(
@@ -1441,11 +1557,13 @@ machine prop_entry_get_result(
     out
 }
 
-machine proto_get_walk_ex(
+machine proto_get_walk_ex_k(
     heap: @Heap,
     has_recv: bool8,
     recv_id: u64,
     cur: Proto,
+    is_sym: bool8,
+    sym_id: u64,
     key: @[u16],
     depth: u64
 ) -> PropGetResult
@@ -1461,16 +1579,16 @@ machine proto_get_walk_ex(
                     match id >= heap.object_count || id >= heap.object_protos.length {
                         true -> PropGetResult::Unsupported,
                         false -> {
-                            let slot: u64 = find_prop(heap, id, key, 0);
+                            let slot: u64 = find_prop_k(heap, id, is_sym, sym_id, key, 0);
                             match slot < heap.props.length && heap.props[slot].present {
                                 true -> prop_entry_get_result(heap.props[slot]),
-                                false -> proto_get_walk_ex(heap, has_recv, recv_id, heap.object_protos[id], key, depth - 1)
+                                false -> proto_get_walk_ex_k(heap, has_recv, recv_id, heap.object_protos[id], is_sym, sym_id, key, depth - 1)
                             }
                         }
                     },
                 Proto::Function { pc as _, env_id as _, id as fn_id } ->
                     match fn_id < heap.funcs.length && heap.funcs[fn_id].initialized {
-                        false -> proto_get_walk_ex(heap, has_recv, recv_id, Proto::FunctionProto, key, depth - 1),
+                        false -> proto_get_walk_ex_k(heap, has_recv, recv_id, Proto::FunctionProto, is_sym, sym_id, key, depth - 1),
                         true -> {
                             let meta: FuncMeta = heap.funcs[fn_id];
                             let next_proto: Proto = match meta.has_func_proto {
@@ -1479,38 +1597,47 @@ machine proto_get_walk_ex(
                             };
                             match meta.has_own_props && meta.own_props_obj_id < heap.object_count {
                                 true -> {
-                                    let slot: u64 = find_prop(heap, meta.own_props_obj_id, key, 0);
+                                    let slot: u64 = find_prop_k(heap, meta.own_props_obj_id, is_sym, sym_id, key, 0);
                                     match slot < heap.props.length && heap.props[slot].present {
                                         true -> prop_entry_get_result(heap.props[slot]),
-                                        false -> proto_get_walk_ex(heap, has_recv, recv_id, next_proto, key, depth - 1)
+                                        false -> proto_get_walk_ex_k(heap, has_recv, recv_id, next_proto, is_sym, sym_id, key, depth - 1)
                                     }
                                 },
-                                false -> proto_get_walk_ex(heap, has_recv, recv_id, next_proto, key, depth - 1)
+                                false -> proto_get_walk_ex_k(heap, has_recv, recv_id, next_proto, is_sym, sym_id, key, depth - 1)
                             }
                         }
                     },
                 Proto::Builtin { kind } ->
-                    match kind {
-                        80 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::ObjectProto, key)),
-                        81 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::ArrayProto, key)),
-                        82 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::FunctionProto, key)),
-                        83 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::RegExpProto, key)),
-                        100 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::ErrorProto, key)),
-                        101 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::TypeErrorProto, key)),
-                        102 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::RefErrorProto, key)),
-                        103 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::RangeErrorProto, key)),
-                        104 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::SyntaxErrorProto, key)),
-                        105 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::URIErrorProto, key)),
-                        106 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::EvalErrorProto, key)),
-                        112 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::MapProto, key)),
-                        113 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::SetProto, key)),
-                        114 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::MapIterProto, key)),
-                        115 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::SetIterProto, key)),
-                        1 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::ObjectProto, key)),
-                        9 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::ObjectProto, key)),
-                        _ -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::FunctionProto, key))
+                    match is_sym {
+                        true -> PropGetResult::Value { value: |primitive|::Value::Undefined },
+                        false ->
+                            match kind {
+                                80 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::ObjectProto, key)),
+                                81 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::ArrayProto, key)),
+                                82 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::FunctionProto, key)),
+                                83 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::RegExpProto, key)),
+                                100 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::ErrorProto, key)),
+                                101 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::TypeErrorProto, key)),
+                                102 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::RefErrorProto, key)),
+                                103 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::RangeErrorProto, key)),
+                                104 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::SyntaxErrorProto, key)),
+                                105 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::URIErrorProto, key)),
+                                106 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::EvalErrorProto, key)),
+                                112 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::MapProto, key)),
+                                113 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::SetProto, key)),
+                                114 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::MapIterProto, key)),
+                                115 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::SetIterProto, key)),
+                                148 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::SymbolProto, key)),
+                                1 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::ObjectProto, key)),
+                                9 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::ObjectProto, key)),
+                                _ -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::FunctionProto, key))
+                            }
                     },
-                other -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, other, key))
+                other ->
+                    match is_sym {
+                        true -> PropGetResult::Value { value: |primitive|::Value::Undefined },
+                        false -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, other, key))
+                    }
             }
     };
     result
@@ -1527,7 +1654,24 @@ machine proto_get_walk(
     requires heap.prop_count <= heap.props.length
     reaches none
 {
-    prop_get_to_read(proto_get_walk_ex(heap, has_recv, recv_id, cur, key, depth))
+    prop_get_to_read(proto_get_walk_ex_k(heap, has_recv, recv_id, cur, false, 0, key, depth))
+}
+
+public machine proto_get_prop_ex_k(
+    heap: @Heap,
+    proto: Proto,
+    is_sym: bool8,
+    sym_id: u64,
+    key: @[u16]
+) -> PropGetResult
+    reaches none
+{
+    let result: PropGetResult = match {
+        !is_sym && is_proto_key(key) -> PropGetResult::Unsupported,
+        heap.prop_count > heap.props.length -> PropGetResult::Limit,
+        _ -> proto_get_walk_ex_k(heap, false, 0, proto, is_sym, sym_id, key, MAX_PROTO_DEPTH)
+    };
+    result
 }
 
 public machine proto_get_prop_ex(
@@ -1537,12 +1681,7 @@ public machine proto_get_prop_ex(
 ) -> PropGetResult
     reaches none
 {
-    let result: PropGetResult = match {
-        is_proto_key(key) -> PropGetResult::Unsupported,
-        heap.prop_count > heap.props.length -> PropGetResult::Limit,
-        _ -> proto_get_walk_ex(heap, false, 0, proto, key, MAX_PROTO_DEPTH)
-    };
-    result
+    proto_get_prop_ex_k(heap, proto, false, 0, key)
 }
 
 public machine proto_get_prop(
@@ -1555,6 +1694,23 @@ public machine proto_get_prop(
     prop_get_to_read(proto_get_prop_ex(heap, proto, key))
 }
 
+public machine object_get_prop_k(
+    heap: @Heap,
+    id: u64,
+    is_sym: bool8,
+    sym_id: u64,
+    key: @[u16]
+) -> PropGetResult
+    reaches none
+{
+    let result: PropGetResult = match {
+        id >= heap.object_count || (!is_sym && is_proto_key(key)) -> PropGetResult::Unsupported,
+        heap.prop_count > heap.props.length -> PropGetResult::Limit,
+        _ -> proto_get_walk_ex_k(heap, true, id, Proto::Object { id: id }, is_sym, sym_id, key, MAX_PROTO_DEPTH)
+    };
+    result
+}
+
 public machine object_get_prop(
     heap: @Heap,
     id: u64,
@@ -1562,12 +1718,7 @@ public machine object_get_prop(
 ) -> PropGetResult
     reaches none
 {
-    let result: PropGetResult = match {
-        id >= heap.object_count || is_proto_key(key) -> PropGetResult::Unsupported,
-        heap.prop_count > heap.props.length -> PropGetResult::Limit,
-        _ -> proto_get_walk_ex(heap, true, id, Proto::Object { id: id }, key, MAX_PROTO_DEPTH)
-    };
-    result
+    object_get_prop_k(heap, id, false, 0, key)
 }
 
 public machine object_get(
@@ -1580,9 +1731,11 @@ public machine object_get(
     prop_get_to_read(object_get_prop(heap, id, key))
 }
 
-machine proto_has_walk(
+machine proto_has_walk_k(
     heap: @Heap,
     cur: Proto,
+    is_sym: bool8,
+    sym_id: u64,
     key: @[u16],
     depth: u64
 ) -> ReadResult
@@ -1598,16 +1751,16 @@ machine proto_has_walk(
                     match id >= heap.object_count || id >= heap.object_protos.length {
                         true -> ReadResult::Unsupported,
                         false -> {
-                            let slot: u64 = find_prop(heap, id, key, 0);
+                            let slot: u64 = find_prop_k(heap, id, is_sym, sym_id, key, 0);
                             match slot < heap.props.length && heap.props[slot].present {
                                 true -> ReadResult::Value { value: |primitive|::Value::Boolean { flag: true } },
-                                false -> proto_has_walk(heap, heap.object_protos[id], key, depth - 1)
+                                false -> proto_has_walk_k(heap, heap.object_protos[id], is_sym, sym_id, key, depth - 1)
                             }
                         }
                     },
                 Proto::Function { pc as _, env_id as _, id as fn_id } ->
                     match fn_id < heap.funcs.length && heap.funcs[fn_id].initialized {
-                        false -> proto_has_walk(heap, Proto::FunctionProto, key, depth - 1),
+                        false -> proto_has_walk_k(heap, Proto::FunctionProto, is_sym, sym_id, key, depth - 1),
                         true -> {
                             let meta: FuncMeta = heap.funcs[fn_id];
                             let next_proto: Proto = match meta.has_func_proto {
@@ -1616,39 +1769,72 @@ machine proto_has_walk(
                             };
                             match meta.has_own_props && meta.own_props_obj_id < heap.object_count {
                                 true -> {
-                                    let slot: u64 = find_prop(heap, meta.own_props_obj_id, key, 0);
+                                    let slot: u64 = find_prop_k(heap, meta.own_props_obj_id, is_sym, sym_id, key, 0);
                                     match slot < heap.props.length && heap.props[slot].present {
                                         true -> ReadResult::Value { value: |primitive|::Value::Boolean { flag: true } },
-                                        false -> proto_has_walk(heap, next_proto, key, depth - 1)
+                                        false -> proto_has_walk_k(heap, next_proto, is_sym, sym_id, key, depth - 1)
                                     }
                                 },
-                                false -> proto_has_walk(heap, next_proto, key, depth - 1)
+                                false -> proto_has_walk_k(heap, next_proto, is_sym, sym_id, key, depth - 1)
                             }
                         }
                     },
                 Proto::Builtin { kind } ->
-                    match kind {
-                        80 -> proto_has_builtin(Proto::ObjectProto, key),
-                        81 -> proto_has_builtin(Proto::ArrayProto, key),
-                        82 -> proto_has_builtin(Proto::FunctionProto, key),
-                        83 -> proto_has_builtin(Proto::RegExpProto, key),
-                        100 -> proto_has_builtin(Proto::ErrorProto, key),
-                        101 -> proto_has_builtin(Proto::TypeErrorProto, key),
-                        102 -> proto_has_builtin(Proto::RefErrorProto, key),
-                        103 -> proto_has_builtin(Proto::RangeErrorProto, key),
-                        104 -> proto_has_builtin(Proto::SyntaxErrorProto, key),
-                        105 -> proto_has_builtin(Proto::URIErrorProto, key),
-                        106 -> proto_has_builtin(Proto::EvalErrorProto, key),
-                        112 -> proto_has_builtin(Proto::MapProto, key),
-                        113 -> proto_has_builtin(Proto::SetProto, key),
-                        114 -> proto_has_builtin(Proto::MapIterProto, key),
-                        115 -> proto_has_builtin(Proto::SetIterProto, key),
-                        1 -> proto_has_builtin(Proto::ObjectProto, key),
-                        9 -> proto_has_builtin(Proto::ObjectProto, key),
-                        _ -> proto_has_builtin(Proto::FunctionProto, key)
+                    match is_sym {
+                        true ->
+                            ReadResult::Value {
+                                value: |primitive|::Value::Boolean {
+                                    flag: builtin_proto_has_symbol(Proto::Builtin { kind: kind }, sym_id)
+                                }
+                            },
+                        false ->
+                            match kind {
+                                80 -> proto_has_builtin(Proto::ObjectProto, key),
+                                81 -> proto_has_builtin(Proto::ArrayProto, key),
+                                82 -> proto_has_builtin(Proto::FunctionProto, key),
+                                83 -> proto_has_builtin(Proto::RegExpProto, key),
+                                100 -> proto_has_builtin(Proto::ErrorProto, key),
+                                101 -> proto_has_builtin(Proto::TypeErrorProto, key),
+                                102 -> proto_has_builtin(Proto::RefErrorProto, key),
+                                103 -> proto_has_builtin(Proto::RangeErrorProto, key),
+                                104 -> proto_has_builtin(Proto::SyntaxErrorProto, key),
+                                105 -> proto_has_builtin(Proto::URIErrorProto, key),
+                                106 -> proto_has_builtin(Proto::EvalErrorProto, key),
+                                112 -> proto_has_builtin(Proto::MapProto, key),
+                                113 -> proto_has_builtin(Proto::SetProto, key),
+                                114 -> proto_has_builtin(Proto::MapIterProto, key),
+                                115 -> proto_has_builtin(Proto::SetIterProto, key),
+                                148 -> proto_has_builtin(Proto::SymbolProto, key),
+                                1 -> proto_has_builtin(Proto::ObjectProto, key),
+                                9 -> proto_has_builtin(Proto::ObjectProto, key),
+                                _ -> proto_has_builtin(Proto::FunctionProto, key)
+                            }
                     },
-                other -> proto_has_builtin(other, key)
+                other ->
+                    match is_sym {
+                        true -> ReadResult::Value {
+                                value: |primitive|::Value::Boolean { flag: builtin_proto_has_symbol(other, sym_id) }
+                            },
+                        false -> proto_has_builtin(other, key)
+                    }
             }
+    };
+    result
+}
+
+public machine object_has_k(
+    heap: @Heap,
+    id: u64,
+    is_sym: bool8,
+    sym_id: u64,
+    key: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let result: ReadResult = match {
+        id >= heap.object_count || (!is_sym && is_proto_key(key)) -> ReadResult::Unsupported,
+        heap.prop_count > heap.props.length -> ReadResult::Limit,
+        _ -> proto_has_walk_k(heap, Proto::Object { id: id }, is_sym, sym_id, key, MAX_PROTO_DEPTH)
     };
     result
 }
@@ -1660,12 +1846,7 @@ public machine object_has(
 ) -> ReadResult
     reaches none
 {
-    let result: ReadResult = match {
-        id >= heap.object_count || is_proto_key(key) -> ReadResult::Unsupported,
-        heap.prop_count > heap.props.length -> ReadResult::Limit,
-        _ -> proto_has_walk(heap, Proto::Object { id: id }, key, MAX_PROTO_DEPTH)
-    };
-    result
+    object_has_k(heap, id, false, 0, key)
 }
 
 public machine func_get_prop(
@@ -1683,6 +1864,23 @@ public machine func_get_prop(
     result
 }
 
+public machine func_has_prop_k(
+    heap: @Heap,
+    fn_id: u64,
+    is_sym: bool8,
+    sym_id: u64,
+    key: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let result: ReadResult = match {
+        !is_sym && is_proto_key(key) -> ReadResult::Unsupported,
+        heap.prop_count > heap.props.length -> ReadResult::Limit,
+        _ -> proto_has_walk_k(heap, Proto::Function { pc: 0, env_id: 0, id: fn_id }, is_sym, sym_id, key, MAX_PROTO_DEPTH)
+    };
+    result
+}
+
 public machine func_has_prop(
     heap: @Heap,
     fn_id: u64,
@@ -1690,17 +1888,14 @@ public machine func_has_prop(
 ) -> ReadResult
     reaches none
 {
-    let result: ReadResult = match {
-        is_proto_key(key) -> ReadResult::Unsupported,
-        heap.prop_count > heap.props.length -> ReadResult::Limit,
-        _ -> proto_has_walk(heap, Proto::Function { pc: 0, env_id: 0, id: fn_id }, key, MAX_PROTO_DEPTH)
-    };
-    result
+    func_has_prop_k(heap, fn_id, false, 0, key)
 }
 
-public machine object_set_attr(
+public machine object_set_attr_k(
     heap: @mutable Heap,
     id: u64,
+    is_sym: bool8,
+    sym_id: u64,
     key: @[u16],
     value: |primitive|::Value,
     enumerable: bool8
@@ -1708,10 +1903,10 @@ public machine object_set_attr(
     reaches none
 {
     let outcome: Outcome = match {
-        id >= heap.object_count || is_proto_key(key) -> Outcome::Unsupported,
+        id >= heap.object_count || (!is_sym && is_proto_key(key)) -> Outcome::Unsupported,
         heap.prop_count > heap.props.length || heap.key_used > heap.key_units.length -> Outcome::Limit,
         _ -> {
-            let slot: u64 = find_prop(heap, id, key, 0);
+            let slot: u64 = find_prop_k(heap, id, is_sym, sym_id, key, 0);
             match slot < heap.props.length {
                 true -> {
                     let was_present: bool8 = heap.props[slot].present;
@@ -1732,24 +1927,47 @@ public machine object_set_attr(
                 false -> {
                     let count: u64 = heap.prop_count;
                     let used: u64 = heap.key_used;
-                    match count >= heap.props.length || key.length > heap.key_units.length - used {
+                    match count >= heap.props.length || (!is_sym && key.length > heap.key_units.length - used) {
                         true -> Outcome::Limit,
                         false -> {
-                            copy_key_units(key, @mutable heap.key_units[used..used + key.length], 0);
-                            heap.props[count] = PropEntry {
-                                obj_id: id,
-                                key_start: used,
-                                key_stop: used + key.length,
-                                present: true,
-                                is_accessor: false,
-                                writable: true,
-                                enumerable: enumerable,
-                                configurable: true,
-                                value: value,
-                                setter: |primitive|::Value::Undefined
+                            match is_sym {
+                                true -> {
+                                    heap.props[count] = PropEntry {
+                                        obj_id: id,
+                                        is_symbol: true,
+                                        sym_id: sym_id,
+                                        key_start: 0,
+                                        key_stop: 0,
+                                        present: true,
+                                        is_accessor: false,
+                                        writable: true,
+                                        enumerable: enumerable,
+                                        configurable: true,
+                                        value: value,
+                                        setter: |primitive|::Value::Undefined
+                                    };
+                                    heap.prop_count = count + 1;
+                                },
+                                false -> {
+                                    copy_key_units(key, @mutable heap.key_units[used..used + key.length], 0);
+                                    heap.props[count] = PropEntry {
+                                        obj_id: id,
+                                        is_symbol: false,
+                                        sym_id: 0,
+                                        key_start: used,
+                                        key_stop: used + key.length,
+                                        present: true,
+                                        is_accessor: false,
+                                        writable: true,
+                                        enumerable: enumerable,
+                                        configurable: true,
+                                        value: value,
+                                        setter: |primitive|::Value::Undefined
+                                    };
+                                    heap.prop_count = count + 1;
+                                    heap.key_used = used + key.length;
+                                }
                             };
-                            heap.prop_count = count + 1;
-                            heap.key_used = used + key.length;
                             Outcome::Ready
                         }
                     }
@@ -1760,6 +1978,18 @@ public machine object_set_attr(
     outcome
 }
 
+public machine object_set_attr(
+    heap: @mutable Heap,
+    id: u64,
+    key: @[u16],
+    value: |primitive|::Value,
+    enumerable: bool8
+) -> Outcome
+    reaches none
+{
+    object_set_attr_k(heap, id, false, 0, key, value, enumerable)
+}
+
 data ProtoSetLookup [copy] {
     case None;
     case NonWritable;
@@ -1767,9 +1997,11 @@ data ProtoSetLookup [copy] {
     case Setter(setter: |primitive|::Value);
 }
 
-machine proto_lookup_set(
+machine proto_lookup_set_k(
     heap: @Heap,
     cur: Proto,
+    is_sym: bool8,
+    sym_id: u64,
     key: @[u16],
     depth: u64
 ) -> ProtoSetLookup
@@ -1785,7 +2017,7 @@ machine proto_lookup_set(
                     match id < heap.object_count && id < heap.object_protos.length {
                         false -> ProtoSetLookup::None,
                         true -> {
-                            let slot: u64 = find_prop(heap, id, key, 0);
+                            let slot: u64 = find_prop_k(heap, id, is_sym, sym_id, key, 0);
                             match slot < heap.props.length && heap.props[slot].present {
                                 true -> {
                                     let e: PropEntry = heap.props[slot];
@@ -1802,7 +2034,7 @@ machine proto_lookup_set(
                                             }
                                     }
                                 },
-                                false -> proto_lookup_set(heap, heap.object_protos[id], key, depth - 1)
+                                false -> proto_lookup_set_k(heap, heap.object_protos[id], is_sym, sym_id, key, depth - 1)
                             }
                         }
                     },
@@ -1817,7 +2049,7 @@ machine proto_lookup_set(
                             };
                             match meta.has_own_props && meta.own_props_obj_id < heap.object_count {
                                 true -> {
-                                    let slot: u64 = find_prop(heap, meta.own_props_obj_id, key, 0);
+                                    let slot: u64 = find_prop_k(heap, meta.own_props_obj_id, is_sym, sym_id, key, 0);
                                     match slot < heap.props.length && heap.props[slot].present {
                                         true -> {
                                             let e: PropEntry = heap.props[slot];
@@ -1834,10 +2066,10 @@ machine proto_lookup_set(
                                                     }
                                             }
                                         },
-                                        false -> proto_lookup_set(heap, next_proto, key, depth - 1)
+                                        false -> proto_lookup_set_k(heap, next_proto, is_sym, sym_id, key, depth - 1)
                                     }
                                 },
-                                false -> proto_lookup_set(heap, next_proto, key, depth - 1)
+                                false -> proto_lookup_set_k(heap, next_proto, is_sym, sym_id, key, depth - 1)
                             }
                         }
                     },
@@ -1847,19 +2079,22 @@ machine proto_lookup_set(
     found
 }
 
-public machine object_set_prop(
+public machine object_set_prop_k(
     heap: @mutable Heap,
     id: u64,
+    is_sym: bool8,
+    sym_id: u64,
     key: @[u16],
     value: |primitive|::Value
 ) -> PropSetResult
     reaches none
 {
     let result: PropSetResult = match {
-        id >= heap.object_count || id >= heap.object_extensible.length || id >= heap.object_protos.length || is_proto_key(key) -> PropSetResult::Unsupported,
+        id >= heap.object_count || id >= heap.object_extensible.length || id >= heap.object_protos.length || (!is_sym && is_proto_key(key)) ->
+            PropSetResult::Unsupported,
         heap.prop_count > heap.props.length || heap.key_used > heap.key_units.length -> PropSetResult::Limit,
         _ -> {
-            let slot: u64 = find_prop(heap, id, key, 0);
+            let slot: u64 = find_prop_k(heap, id, is_sym, sym_id, key, 0);
             match slot < heap.props.length && heap.props[slot].present {
                 true ->
                     match heap.props[slot].is_accessor {
@@ -1878,7 +2113,7 @@ public machine object_set_prop(
                             }
                     },
                 false -> {
-                    let is_readonly_coll_size: bool8 = units_eq_ascii(key, "size", 0) && (is_prototype_in_chain(
+                    let is_readonly_coll_size: bool8 = !is_sym && units_eq_ascii(key, "size", 0) && (is_prototype_in_chain(
                         heap,
                         Proto::MapProto,
                         |primitive|::Value::Object { id: id }
@@ -1886,7 +2121,7 @@ public machine object_set_prop(
                     match is_readonly_coll_size {
                         true -> PropSetResult::Unsupported,
                         false ->
-                            match proto_lookup_set(heap, heap.object_protos[id], key, MAX_PROTO_DEPTH) {
+                            match proto_lookup_set_k(heap, heap.object_protos[id], is_sym, sym_id, key, MAX_PROTO_DEPTH) {
                                 ProtoSetLookup::Setter { setter } -> PropSetResult::Setter { setter: setter },
                                 ProtoSetLookup::GetterOnly -> PropSetResult::Unsupported,
                                 ProtoSetLookup::NonWritable -> PropSetResult::Unsupported,
@@ -1894,7 +2129,7 @@ public machine object_set_prop(
                                     match !heap.object_extensible[id] {
                                         true -> PropSetResult::Unsupported,
                                         false ->
-                                            match object_set_attr(heap, id, key, value, true) {
+                                            match object_set_attr_k(heap, id, is_sym, sym_id, key, value, true) {
                                                 Outcome::Ready -> PropSetResult::Ready,
                                                 Outcome::Unsupported -> PropSetResult::Unsupported,
                                                 Outcome::Limit -> PropSetResult::Limit
@@ -1907,6 +2142,17 @@ public machine object_set_prop(
         }
     };
     result
+}
+
+public machine object_set_prop(
+    heap: @mutable Heap,
+    id: u64,
+    key: @[u16],
+    value: |primitive|::Value
+) -> PropSetResult
+    reaches none
+{
+    object_set_prop_k(heap, id, false, 0, key, value)
 }
 
 public machine object_set(
@@ -1926,18 +2172,20 @@ public machine object_set(
     outcome
 }
 
-public machine object_delete(
+public machine object_delete_k(
     heap: @mutable Heap,
     id: u64,
+    is_sym: bool8,
+    sym_id: u64,
     key: @[u16]
 ) -> Outcome
     reaches none
 {
     let outcome: Outcome = match {
-        id >= heap.object_count || is_proto_key(key) -> Outcome::Unsupported,
+        id >= heap.object_count || (!is_sym && is_proto_key(key)) -> Outcome::Unsupported,
         heap.prop_count > heap.props.length -> Outcome::Limit,
         _ -> {
-            let slot: u64 = find_prop(heap, id, key, 0);
+            let slot: u64 = find_prop_k(heap, id, is_sym, sym_id, key, 0);
             match slot < heap.props.length && heap.props[slot].present {
                 true ->
                     match heap.props[slot].configurable {
@@ -1957,8 +2205,49 @@ public machine object_delete(
     outcome
 }
 
-// Convert a primitive JS value to its UTF-16 property key representation (ToPropertyKey).
+public machine object_delete(
+    heap: @mutable Heap,
+    id: u64,
+    key: @[u16]
+) -> Outcome
+    reaches none
+{
+    object_delete_k(heap, id, false, 0, key)
+}
+
+// Convert a primitive JS value to a PropertyKey (UTF-16 string or Symbol).
 // Objects, arrays, functions, and Unsupported fail closed.
+public machine to_prop_key(
+    value: |primitive|::Value,
+    units: @[u16],
+    out: @mutable [u16]
+) -> PropKeyResult
+    reaches none
+{
+    let result: PropKeyResult = match value {
+        |primitive|::Value::Symbol { id } -> PropKeyResult::Symbol { id: id },
+        |primitive|::Value::String { start, stop } ->
+            match {
+                start > stop || stop > units.length -> PropKeyResult::Limit,
+                stop - start > out.length -> PropKeyResult::Limit,
+                _ -> {
+                    let count: u64 = stop - start;
+                    copy_key_units(@units[start..stop], @mutable out[..count], 0);
+                    PropKeyResult::String { count: count }
+                }
+            },
+        _ ->
+            match |string_result|::join(value, false, 0, out) {
+                |string_result|::Result::Written { count } -> PropKeyResult::String { count: count },
+                |string_result|::Result::Full -> PropKeyResult::Limit,
+                |string_result|::Result::Unsupported -> PropKeyResult::Unsupported
+            }
+    };
+    result
+}
+
+// Convert a primitive JS value to its UTF-16 property key representation (ToPropertyKey).
+// Symbols, objects, arrays, functions, and Unsupported fail closed.
 public machine to_property_key(
     value: |primitive|::Value,
     units: @[u16],
@@ -1966,23 +2255,11 @@ public machine to_property_key(
 ) -> KeyBufResult
     reaches none
 {
-    let result: KeyBufResult = match value {
-        |primitive|::Value::String { start, stop } ->
-            match {
-                start > stop || stop > units.length -> KeyBufResult::Limit,
-                stop - start > out.length -> KeyBufResult::Limit,
-                _ -> {
-                    let count: u64 = stop - start;
-                    copy_key_units(@units[start..stop], @mutable out[..count], 0);
-                    KeyBufResult::Ready { count: count }
-                }
-            },
-        _ ->
-            match |string_result|::join(value, false, 0, out) {
-                |string_result|::Result::Written { count } -> KeyBufResult::Ready { count: count },
-                |string_result|::Result::Full -> KeyBufResult::Limit,
-                |string_result|::Result::Unsupported -> KeyBufResult::Unsupported
-            }
+    let result: KeyBufResult = match to_prop_key(value, units, out) {
+        PropKeyResult::String { count } -> KeyBufResult::Ready { count: count },
+        PropKeyResult::Symbol { id as _ } -> KeyBufResult::Unsupported,
+        PropKeyResult::Limit -> KeyBufResult::Limit,
+        PropKeyResult::Unsupported -> KeyBufResult::Unsupported
     };
     result
 }
@@ -2048,7 +2325,7 @@ machine collect_index_slots(
         true -> count,
         false -> {
             let entry: PropEntry = heap.props[cursor];
-            let next_count: u64 = match entry.obj_id == id && entry.present && (include_non_enum || entry.enumerable) && entry.key_start <= entry.key_stop
+            let next_count: u64 = match entry.obj_id == id && entry.present && !entry.is_symbol && (include_non_enum || entry.enumerable) && entry.key_start <= entry.key_stop
                     && entry.key_stop <= heap.key_units.length {
                 true ->
                     match key_array_index(@heap.key_units[entry.key_start..entry.key_stop]) {
@@ -2083,7 +2360,7 @@ machine collect_string_slots(
         true -> count,
         false -> {
             let entry: PropEntry = heap.props[cursor];
-            let next_count: u64 = match entry.obj_id == id && entry.present && (include_non_enum || entry.enumerable) && entry.key_start <= entry.key_stop
+            let next_count: u64 = match entry.obj_id == id && entry.present && !entry.is_symbol && (include_non_enum || entry.enumerable) && entry.key_start <= entry.key_stop
                     && entry.key_stop <= heap.key_units.length {
                 true ->
                     match key_array_index(@heap.key_units[entry.key_start..entry.key_stop]) {
@@ -2099,6 +2376,52 @@ machine collect_string_slots(
         }
     };
     done
+}
+
+machine collect_symbol_slots(
+    heap: @Heap,
+    id: u64,
+    include_non_enum: bool8,
+    cursor: u64,
+    slots: @mutable [u64],
+    count: u64
+) -> u64
+    requires cursor <= heap.prop_count, heap.prop_count <= heap.props.length, count <= slots.length
+    ensures result <= slots.length
+    terminates by heap.prop_count - cursor
+    reaches none
+{
+    let done: u64 = match cursor == heap.prop_count || count >= slots.length {
+        true -> count,
+        false -> {
+            let entry: PropEntry = heap.props[cursor];
+            let next_count: u64 = match entry.obj_id == id && entry.present && entry.is_symbol && (include_non_enum || entry.enumerable) {
+                true -> {
+                    slots[count] = cursor;
+                    count + 1
+                },
+                false -> count
+            };
+            collect_symbol_slots(heap, id, include_non_enum, cursor + 1, slots, next_count)
+        }
+    };
+    done
+}
+
+public machine object_symbol_slots(
+    heap: @Heap,
+    id: u64,
+    include_non_enum: bool8,
+    out_slots: @mutable [u64]
+) -> u64
+    ensures result <= out_slots.length
+    reaches none
+{
+    let total: u64 = match id < heap.object_count && heap.prop_count <= heap.props.length {
+        true -> collect_symbol_slots(heap, id, include_non_enum, 0, out_slots, 0),
+        false -> 0
+    };
+    total
 }
 
 machine object_ordered_slots_mode(
@@ -2328,6 +2651,28 @@ public machine object_prop_is_accessor(
     slot < heap.prop_count && slot < heap.props.length && heap.props[slot].present && heap.props[slot].is_accessor
 }
 
+public machine object_prop_is_symbol(
+    heap: @Heap,
+    slot: u64
+) -> bool8
+    reaches none
+{
+    slot < heap.prop_count && slot < heap.props.length && heap.props[slot].present && heap.props[slot].is_symbol
+}
+
+public machine object_prop_sym_id(
+    heap: @Heap,
+    slot: u64
+) -> u64
+    reaches none
+{
+    let id: u64 = match slot < heap.prop_count && slot < heap.props.length && heap.props[slot].present && heap.props[slot].is_symbol {
+        true -> heap.props[slot].sym_id,
+        false -> 0
+    };
+    id
+}
+
 public machine object_slot_present(
     heap: @Heap,
     id: u64,
@@ -2339,9 +2684,11 @@ public machine object_slot_present(
 }
 
 // Own-property check only (does not walk Object.prototype).
-public machine object_has_own(
+public machine object_has_own_k(
     heap: @Heap,
     id: u64,
+    is_sym: bool8,
+    sym_id: u64,
     key: @[u16]
 ) -> ReadResult
     reaches none
@@ -2350,13 +2697,23 @@ public machine object_has_own(
         id >= heap.object_count -> ReadResult::Unsupported,
         heap.prop_count > heap.props.length -> ReadResult::Limit,
         _ -> {
-            let slot: u64 = find_prop(heap, id, key, 0);
+            let slot: u64 = find_prop_k(heap, id, is_sym, sym_id, key, 0);
             ReadResult::Value {
                 value: |primitive|::Value::Boolean { flag: slot < heap.props.length && heap.props[slot].present }
             }
         }
     };
     result
+}
+
+public machine object_has_own(
+    heap: @Heap,
+    id: u64,
+    key: @[u16]
+) -> ReadResult
+    reaches none
+{
+    object_has_own_k(heap, id, false, 0, key)
 }
 
 public machine builtin_ctor_proto(
@@ -2402,6 +2759,7 @@ public machine proto_eq(
         Proto::SetProto -> b in Proto::SetProto,
         Proto::MapIterProto -> b in Proto::MapIterProto,
         Proto::SetIterProto -> b in Proto::SetIterProto,
+        Proto::SymbolProto -> b in Proto::SymbolProto,
         Proto::Object { id as aid } ->
             match b {
                 Proto::Object { id as bid } -> aid == bid,
@@ -2443,6 +2801,7 @@ public machine proto_to_value(
         Proto::SetProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_SET_PROTO },
         Proto::MapIterProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_MAP_ITER_PROTO },
         Proto::SetIterProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_SET_ITER_PROTO },
+        Proto::SymbolProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_SYMBOL_PROTO },
         Proto::Object { id } -> |primitive|::Value::Object { id: id },
         Proto::Function { pc, env_id, id } -> |primitive|::Value::Function { pc: pc, env_id: env_id, id: id },
         Proto::Builtin { kind } -> |primitive|::Value::Builtin { kind: kind }
@@ -2476,6 +2835,7 @@ public machine value_to_proto(
                 113 -> ProtoResult::Ready { proto: Proto::SetProto },
                 114 -> ProtoResult::Ready { proto: Proto::MapIterProto },
                 115 -> ProtoResult::Ready { proto: Proto::SetIterProto },
+                148 -> ProtoResult::Ready { proto: Proto::SymbolProto },
                 _ -> ProtoResult::Ready { proto: Proto::Builtin { kind: kind } }
             },
         _ -> ProtoResult::Unsupported
@@ -2502,6 +2862,7 @@ public machine value_get_proto(
                 false -> ProtoResult::Ready { proto: Proto::FunctionProto }
             },
         |primitive|::Value::RegExp { id as _ } -> ProtoResult::Ready { proto: Proto::RegExpProto },
+        |primitive|::Value::Symbol { id as _ } -> ProtoResult::Ready { proto: Proto::SymbolProto },
         |primitive|::Value::Builtin { kind } ->
             match kind {
                 80 -> ProtoResult::Ready { proto: Proto::Null },
@@ -2519,6 +2880,7 @@ public machine value_get_proto(
                 113 -> ProtoResult::Ready { proto: Proto::ObjectProto },
                 114 -> ProtoResult::Ready { proto: Proto::ObjectProto },
                 115 -> ProtoResult::Ready { proto: Proto::ObjectProto },
+                148 -> ProtoResult::Ready { proto: Proto::ObjectProto },
                 91 -> ProtoResult::Ready { proto: Proto::Builtin { kind: |primitive|::BUILTIN_ERROR } },
                 92 -> ProtoResult::Ready { proto: Proto::Builtin { kind: |primitive|::BUILTIN_ERROR } },
                 93 -> ProtoResult::Ready { proto: Proto::Builtin { kind: |primitive|::BUILTIN_ERROR } },
@@ -2557,6 +2919,7 @@ machine proto_next(
         Proto::SetProto -> Proto::ObjectProto,
         Proto::MapIterProto -> Proto::ObjectProto,
         Proto::SetIterProto -> Proto::ObjectProto,
+        Proto::SymbolProto -> Proto::ObjectProto,
         Proto::Object { id } ->
             match id < heap.object_count && id < heap.object_protos.length {
                 true -> heap.object_protos[id],
@@ -2584,6 +2947,7 @@ machine proto_next(
                 113 -> Proto::ObjectProto,
                 114 -> Proto::ObjectProto,
                 115 -> Proto::ObjectProto,
+                148 -> Proto::ObjectProto,
                 91 -> Proto::Builtin { kind: |primitive|::BUILTIN_ERROR },
                 92 -> Proto::Builtin { kind: |primitive|::BUILTIN_ERROR },
                 93 -> Proto::Builtin { kind: |primitive|::BUILTIN_ERROR },
@@ -2867,6 +3231,24 @@ public machine func_ensure_own_props_obj(
     res
 }
 
+public machine func_set_own_prop_k(
+    heap: @mutable Heap,
+    fn_id: u64,
+    is_sym: bool8,
+    sym_id: u64,
+    key: @[u16],
+    val: |primitive|::Value,
+    enumerable: bool8
+) -> Outcome
+    reaches none
+{
+    let outcome: Outcome = match func_ensure_own_props_obj(heap, fn_id) {
+        AllocResult::Limit -> Outcome::Limit,
+        AllocResult::Ready { id as own_id } -> object_set_attr_k(heap, own_id, is_sym, sym_id, key, val, enumerable)
+    };
+    outcome
+}
+
 public machine func_set_own_prop(
     heap: @mutable Heap,
     fn_id: u64,
@@ -2876,9 +3258,54 @@ public machine func_set_own_prop(
 ) -> Outcome
     reaches none
 {
+    func_set_own_prop_k(heap, fn_id, false, 0, key, val, enumerable)
+}
+
+public machine func_define_own_property_k(
+    heap: @mutable Heap,
+    env_units: @[u16],
+    fn_id: u64,
+    is_sym: bool8,
+    sym_id: u64,
+    key: @[u16],
+    has_value: bool8,
+    value: |primitive|::Value,
+    has_writable: bool8,
+    writable: bool8,
+    has_get: bool8,
+    getter: |primitive|::Value,
+    has_set: bool8,
+    setter: |primitive|::Value,
+    has_enumerable: bool8,
+    enumerable: bool8,
+    has_configurable: bool8,
+    configurable: bool8
+) -> Outcome
+    reaches none
+{
     let outcome: Outcome = match func_ensure_own_props_obj(heap, fn_id) {
         AllocResult::Limit -> Outcome::Limit,
-        AllocResult::Ready { id as own_id } -> object_set_attr(heap, own_id, key, val, enumerable)
+        AllocResult::Ready { id as own_id } ->
+            object_define_property_k(
+                heap,
+                env_units,
+                own_id,
+                is_sym,
+                sym_id,
+                key,
+                has_value,
+                value,
+                has_writable,
+                writable,
+                has_get,
+                getter,
+                has_set,
+                setter,
+                has_enumerable,
+                enumerable,
+                has_configurable,
+                configurable
+            )
     };
     outcome
 }
@@ -2903,29 +3330,43 @@ public machine func_define_own_property(
 ) -> Outcome
     reaches none
 {
-    let outcome: Outcome = match func_ensure_own_props_obj(heap, fn_id) {
-        AllocResult::Limit -> Outcome::Limit,
-        AllocResult::Ready { id as own_id } ->
-            object_define_property(
-                heap,
-                env_units,
-                own_id,
-                key,
-                has_value,
-                value,
-                has_writable,
-                writable,
-                has_get,
-                getter,
-                has_set,
-                setter,
-                has_enumerable,
-                enumerable,
-                has_configurable,
-                configurable
-            )
+    func_define_own_property_k(
+        heap,
+        env_units,
+        fn_id,
+        false,
+        0,
+        key,
+        has_value,
+        value,
+        has_writable,
+        writable,
+        has_get,
+        getter,
+        has_set,
+        setter,
+        has_enumerable,
+        enumerable,
+        has_configurable,
+        configurable
+    )
+}
+
+public machine func_get_prop_ex_k(
+    heap: @Heap,
+    fn_id: u64,
+    is_sym: bool8,
+    sym_id: u64,
+    key: @[u16]
+) -> PropGetResult
+    reaches none
+{
+    let result: PropGetResult = match {
+        !is_sym && is_proto_key(key) -> PropGetResult::Unsupported,
+        heap.prop_count > heap.props.length -> PropGetResult::Limit,
+        _ -> proto_get_walk_ex_k(heap, false, 0, Proto::Function { pc: 0, env_id: 0, id: fn_id }, is_sym, sym_id, key, MAX_PROTO_DEPTH)
     };
-    outcome
+    result
 }
 
 public machine func_get_prop_ex(
@@ -2935,12 +3376,36 @@ public machine func_get_prop_ex(
 ) -> PropGetResult
     reaches none
 {
-    let result: PropGetResult = match {
-        is_proto_key(key) -> PropGetResult::Unsupported,
-        heap.prop_count > heap.props.length -> PropGetResult::Limit,
-        _ -> proto_get_walk_ex(heap, false, 0, Proto::Function { pc: 0, env_id: 0, id: fn_id }, key, MAX_PROTO_DEPTH)
+    func_get_prop_ex_k(heap, fn_id, false, 0, key)
+}
+
+public machine func_set_prop_k(
+    heap: @mutable Heap,
+    fn_id: u64,
+    is_sym: bool8,
+    sym_id: u64,
+    key: @[u16],
+    value: |primitive|::Value
+) -> PropSetResult
+    reaches none
+{
+    let res: PropSetResult = match {
+        (!is_sym && is_proto_key(key)) || fn_id >= heap.funcs.length -> PropSetResult::Unsupported,
+        heap.prop_count > heap.props.length || heap.key_used > heap.key_units.length -> PropSetResult::Limit,
+        _ ->
+            match proto_lookup_set_k(@$heap, Proto::Function { pc: 0, env_id: 0, id: fn_id }, is_sym, sym_id, key, MAX_PROTO_DEPTH) {
+                ProtoSetLookup::Setter { setter } -> PropSetResult::Setter { setter: setter },
+                ProtoSetLookup::GetterOnly -> PropSetResult::Unsupported,
+                ProtoSetLookup::NonWritable -> PropSetResult::Unsupported,
+                ProtoSetLookup::None ->
+                    match func_set_own_prop_k(heap, fn_id, is_sym, sym_id, key, value, true) {
+                        Outcome::Ready -> PropSetResult::Ready,
+                        Outcome::Limit -> PropSetResult::Limit,
+                        Outcome::Unsupported -> PropSetResult::Unsupported
+                    }
+            }
     };
-    result
+    res
 }
 
 public machine func_set_prop(
@@ -2951,23 +3416,30 @@ public machine func_set_prop(
 ) -> PropSetResult
     reaches none
 {
-    let res: PropSetResult = match {
-        is_proto_key(key) || fn_id >= heap.funcs.length -> PropSetResult::Unsupported,
-        heap.prop_count > heap.props.length || heap.key_used > heap.key_units.length -> PropSetResult::Limit,
-        _ ->
-            match proto_lookup_set(@$heap, Proto::Function { pc: 0, env_id: 0, id: fn_id }, key, MAX_PROTO_DEPTH) {
-                ProtoSetLookup::Setter { setter } -> PropSetResult::Setter { setter: setter },
-                ProtoSetLookup::GetterOnly -> PropSetResult::Unsupported,
-                ProtoSetLookup::NonWritable -> PropSetResult::Unsupported,
-                ProtoSetLookup::None ->
-                    match func_set_own_prop(heap, fn_id, key, value, true) {
-                        Outcome::Ready -> PropSetResult::Ready,
-                        Outcome::Limit -> PropSetResult::Limit,
-                        Outcome::Unsupported -> PropSetResult::Unsupported
-                    }
+    func_set_prop_k(heap, fn_id, false, 0, key, value)
+}
+
+public machine func_get_own_descriptor_k(
+    heap: @Heap,
+    fn_id: u64,
+    is_sym: bool8,
+    sym_id: u64,
+    key: @[u16]
+) -> PropDescResult
+    reaches none
+{
+    let result: PropDescResult = match {
+        fn_id >= heap.funcs.length || (!is_sym && is_proto_key(key)) -> PropDescResult::Unsupported,
+        heap.prop_count > heap.props.length -> PropDescResult::Limit,
+        _ -> {
+            let meta: FuncMeta = heap.funcs[fn_id];
+            match meta.initialized && meta.has_own_props && meta.own_props_obj_id < heap.object_count {
+                true -> object_get_own_descriptor_k(heap, meta.own_props_obj_id, is_sym, sym_id, key),
+                false -> PropDescResult::Missing
             }
+        }
     };
-    res
+    result
 }
 
 public machine func_get_own_descriptor(
@@ -2977,14 +3449,37 @@ public machine func_get_own_descriptor(
 ) -> PropDescResult
     reaches none
 {
-    let result: PropDescResult = match {
-        fn_id >= heap.funcs.length || is_proto_key(key) -> PropDescResult::Unsupported,
-        heap.prop_count > heap.props.length -> PropDescResult::Limit,
+    func_get_own_descriptor_k(heap, fn_id, false, 0, key)
+}
+
+public machine func_has_own_k(
+    heap: @Heap,
+    fn_id: u64,
+    is_sym: bool8,
+    sym_id: u64,
+    key: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let result: ReadResult = match {
+        fn_id >= heap.funcs.length -> ReadResult::Unsupported,
+        heap.prop_count > heap.props.length -> ReadResult::Limit,
         _ -> {
             let meta: FuncMeta = heap.funcs[fn_id];
-            match meta.initialized && meta.has_own_props && meta.own_props_obj_id < heap.object_count {
-                true -> object_get_own_descriptor(heap, meta.own_props_obj_id, key),
-                false -> PropDescResult::Missing
+            match !is_sym && units_eq_ascii(key, "prototype", 0) {
+                true -> {
+                    let has_proto_prop: bool8 = !meta.initialized || (!meta.is_arrow && !meta.is_method && !meta.is_bound);
+                    ReadResult::Value { value: |primitive|::Value::Boolean { flag: has_proto_prop } }
+                },
+                false ->
+                    match meta.initialized && meta.has_own_props && meta.own_props_obj_id < heap.object_count {
+                        true -> {
+                            let slot: u64 = find_prop_k(heap, meta.own_props_obj_id, is_sym, sym_id, key, 0);
+                            let found: bool8 = slot < heap.props.length && heap.props[slot].present;
+                            ReadResult::Value { value: |primitive|::Value::Boolean { flag: found } }
+                        },
+                        false -> ReadResult::Value { value: |primitive|::Value::Boolean { flag: false } }
+                    }
             }
         }
     };
@@ -2998,29 +3493,7 @@ public machine func_has_own(
 ) -> ReadResult
     reaches none
 {
-    let result: ReadResult = match {
-        fn_id >= heap.funcs.length -> ReadResult::Unsupported,
-        heap.prop_count > heap.props.length -> ReadResult::Limit,
-        _ -> {
-            let meta: FuncMeta = heap.funcs[fn_id];
-            match units_eq_ascii(key, "prototype", 0) {
-                true -> {
-                    let has_proto_prop: bool8 = !meta.initialized || (!meta.is_arrow && !meta.is_method && !meta.is_bound);
-                    ReadResult::Value { value: |primitive|::Value::Boolean { flag: has_proto_prop } }
-                },
-                false ->
-                    match meta.initialized && meta.has_own_props && meta.own_props_obj_id < heap.object_count {
-                        true -> {
-                            let slot: u64 = find_prop(heap, meta.own_props_obj_id, key, 0);
-                            let found: bool8 = slot < heap.props.length && heap.props[slot].present;
-                            ReadResult::Value { value: |primitive|::Value::Boolean { flag: found } }
-                        },
-                        false -> ReadResult::Value { value: |primitive|::Value::Boolean { flag: false } }
-                    }
-            }
-        }
-    };
-    result
+    func_has_own_k(heap, fn_id, false, 0, key)
 }
 
 public machine func_ordered_slots(
@@ -3033,6 +3506,22 @@ public machine func_ordered_slots(
 {
     let count: u64 = match fn_id < heap.funcs.length && heap.funcs[fn_id].initialized && heap.funcs[fn_id].has_own_props && heap.funcs[fn_id].own_props_obj_id < heap.object_count {
         true -> object_ordered_slots(heap, heap.funcs[fn_id].own_props_obj_id, dst),
+        false -> 0
+    };
+    count
+}
+
+public machine func_symbol_slots(
+    heap: @Heap,
+    fn_id: u64,
+    include_non_enum: bool8,
+    dst: @mutable [u64]
+) -> u64
+    ensures result <= dst.length
+    reaches none
+{
+    let count: u64 = match fn_id < heap.funcs.length && heap.funcs[fn_id].initialized && heap.funcs[fn_id].has_own_props && heap.funcs[fn_id].own_props_obj_id < heap.object_count {
+        true -> object_symbol_slots(heap, heap.funcs[fn_id].own_props_obj_id, include_non_enum, dst),
         false -> 0
     };
     count
@@ -3487,6 +3976,11 @@ public machine same_value_zero(
                         true -> env_units_eq(@env_units[a0..a1], @env_units[b0..b1], 0),
                         false -> false
                     },
+                _ -> false
+            },
+        |primitive|::Value::Symbol { id as aid } ->
+            match b {
+                |primitive|::Value::Symbol { id as bid } -> aid == bid,
                 _ -> false
             },
         |primitive|::Value::Object { id as aid } ->
@@ -4230,6 +4724,11 @@ public machine same_value(
                     },
                 _ -> false
             },
+        |primitive|::Value::Symbol { id as lid } ->
+            match right {
+                |primitive|::Value::Symbol { id as rid } -> lid == rid,
+                _ -> false
+            },
         |primitive|::Value::Object { id as lid } ->
             match right {
                 |primitive|::Value::Object { id as rid } -> lid == rid,
@@ -4261,10 +4760,12 @@ public machine same_value(
 }
 
 // ECMA-262 section 10.1.6.3 ValidateAndApplyPropertyDescriptor for data and accessor descriptors.
-public machine object_define_property(
+public machine object_define_property_k(
     heap: @mutable Heap,
     env_units: @[u16],
     id: u64,
+    is_sym: bool8,
+    sym_id: u64,
     key: @[u16],
     has_value: bool8,
     value: |primitive|::Value,
@@ -4285,11 +4786,11 @@ public machine object_define_property(
     let is_acc_desc: bool8 = has_get || has_set;
     let is_generic_desc: bool8 = !is_data_desc && !is_acc_desc;
     let outcome: Outcome = match {
-        id >= heap.object_count || id >= heap.object_extensible.length || is_proto_key(key) -> Outcome::Unsupported,
+        id >= heap.object_count || id >= heap.object_extensible.length || (!is_sym && is_proto_key(key)) -> Outcome::Unsupported,
         is_data_desc && is_acc_desc -> Outcome::Unsupported,
         heap.prop_count > heap.props.length || heap.key_used > heap.key_units.length -> Outcome::Limit,
         _ -> {
-            let slot: u64 = find_prop(heap, id, key, 0);
+            let slot: u64 = find_prop_k(heap, id, is_sym, sym_id, key, 0);
             match slot < heap.props.length && heap.props[slot].present {
                 true -> {
                     let cur: PropEntry = heap.props[slot];
@@ -4463,24 +4964,47 @@ public machine object_define_property(
                                 false -> {
                                     let count: u64 = heap.prop_count;
                                     let used: u64 = heap.key_used;
-                                    match count >= heap.props.length || key.length > heap.key_units.length - used {
+                                    match count >= heap.props.length || (!is_sym && key.length > heap.key_units.length - used) {
                                         true -> Outcome::Limit,
                                         false -> {
-                                            copy_key_units(key, @mutable heap.key_units[used..used + key.length], 0);
-                                            heap.props[count] = PropEntry {
-                                                obj_id: id,
-                                                key_start: used,
-                                                key_stop: used + key.length,
-                                                present: true,
-                                                is_accessor: is_acc_desc,
-                                                writable: new_w,
-                                                enumerable: new_e,
-                                                configurable: new_c,
-                                                value: new_val,
-                                                setter: new_set
+                                            match is_sym {
+                                                true -> {
+                                                    heap.props[count] = PropEntry {
+                                                        obj_id: id,
+                                                        is_symbol: true,
+                                                        sym_id: sym_id,
+                                                        key_start: 0,
+                                                        key_stop: 0,
+                                                        present: true,
+                                                        is_accessor: is_acc_desc,
+                                                        writable: new_w,
+                                                        enumerable: new_e,
+                                                        configurable: new_c,
+                                                        value: new_val,
+                                                        setter: new_set
+                                                    };
+                                                    heap.prop_count = count + 1;
+                                                },
+                                                false -> {
+                                                    copy_key_units(key, @mutable heap.key_units[used..used + key.length], 0);
+                                                    heap.props[count] = PropEntry {
+                                                        obj_id: id,
+                                                        is_symbol: false,
+                                                        sym_id: 0,
+                                                        key_start: used,
+                                                        key_stop: used + key.length,
+                                                        present: true,
+                                                        is_accessor: is_acc_desc,
+                                                        writable: new_w,
+                                                        enumerable: new_e,
+                                                        configurable: new_c,
+                                                        value: new_val,
+                                                        setter: new_set
+                                                    };
+                                                    heap.prop_count = count + 1;
+                                                    heap.key_used = used + key.length;
+                                                }
                                             };
-                                            heap.prop_count = count + 1;
-                                            heap.key_used = used + key.length;
                                             Outcome::Ready
                                         }
                                     }
@@ -4494,9 +5018,53 @@ public machine object_define_property(
     outcome
 }
 
-public machine object_get_own_descriptor(
+public machine object_define_property(
+    heap: @mutable Heap,
+    env_units: @[u16],
+    id: u64,
+    key: @[u16],
+    has_value: bool8,
+    value: |primitive|::Value,
+    has_writable: bool8,
+    writable: bool8,
+    has_get: bool8,
+    getter: |primitive|::Value,
+    has_set: bool8,
+    setter: |primitive|::Value,
+    has_enumerable: bool8,
+    enumerable: bool8,
+    has_configurable: bool8,
+    configurable: bool8
+) -> Outcome
+    reaches none
+{
+    object_define_property_k(
+        heap,
+        env_units,
+        id,
+        false,
+        0,
+        key,
+        has_value,
+        value,
+        has_writable,
+        writable,
+        has_get,
+        getter,
+        has_set,
+        setter,
+        has_enumerable,
+        enumerable,
+        has_configurable,
+        configurable
+    )
+}
+
+public machine object_get_own_descriptor_k(
     heap: @Heap,
     id: u64,
+    is_sym: bool8,
+    sym_id: u64,
     key: @[u16]
 ) -> PropDescResult
     reaches none
@@ -4505,7 +5073,7 @@ public machine object_get_own_descriptor(
         id >= heap.object_count -> PropDescResult::Unsupported,
         heap.prop_count > heap.props.length -> PropDescResult::Limit,
         _ -> {
-            let slot: u64 = find_prop(heap, id, key, 0);
+            let slot: u64 = find_prop_k(heap, id, is_sym, sym_id, key, 0);
             match slot < heap.props.length && heap.props[slot].present {
                 false -> PropDescResult::Missing,
                 true -> {
@@ -4525,9 +5093,21 @@ public machine object_get_own_descriptor(
     res
 }
 
-public machine object_is_own_enumerable(
+public machine object_get_own_descriptor(
     heap: @Heap,
     id: u64,
+    key: @[u16]
+) -> PropDescResult
+    reaches none
+{
+    object_get_own_descriptor_k(heap, id, false, 0, key)
+}
+
+public machine object_is_own_enumerable_k(
+    heap: @Heap,
+    id: u64,
+    is_sym: bool8,
+    sym_id: u64,
     key: @[u16]
 ) -> ReadResult
     reaches none
@@ -4536,7 +5116,7 @@ public machine object_is_own_enumerable(
         id >= heap.object_count -> ReadResult::Unsupported,
         heap.prop_count > heap.props.length -> ReadResult::Limit,
         _ -> {
-            let slot: u64 = find_prop(heap, id, key, 0);
+            let slot: u64 = find_prop_k(heap, id, is_sym, sym_id, key, 0);
             ReadResult::Value {
                 value: |primitive|::Value::Boolean {
                     flag: slot < heap.props.length && heap.props[slot].present && heap.props[slot].enumerable
@@ -4545,6 +5125,16 @@ public machine object_is_own_enumerable(
         }
     };
     res
+}
+
+public machine object_is_own_enumerable(
+    heap: @Heap,
+    id: u64,
+    key: @[u16]
+) -> ReadResult
+    reaches none
+{
+    object_is_own_enumerable_k(heap, id, false, 0, key)
 }
 
 public machine object_prevent_extensions(
@@ -4708,6 +5298,262 @@ public machine object_is_frozen(
                     flag: check_own_props_locked_loop(@heap.props[..], id, true, 0, heap.prop_count)
                 }
             }
+    };
+    res
+}
+
+machine write_ascii_units(
+    word: @[u8],
+    dst: @mutable [u16],
+    index: u64
+)
+    requires word.length <= dst.length, index <= word.length
+    terminates by word.length - index
+    reaches none
+{
+    let more: bool8 = index < word.length;
+    match more {
+        true -> {
+            dst[index] = word[index] as u16;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> write_ascii_units(word, dst, index + 1),
+        false -> {}
+    }
+}
+
+machine write_well_known_word(
+    word: @[u8],
+    out: @mutable [u16]
+) -> SymDescResult
+    reaches none
+{
+    let res: SymDescResult = match word.length > out.length {
+        true -> SymDescResult::Limit,
+        false -> {
+            write_ascii_units(word, @mutable out[..word.length], 0);
+            SymDescResult::Desc { count: word.length }
+        }
+    };
+    res
+}
+
+machine well_known_sym_desc(
+    sym_id: u64,
+    out: @mutable [u16]
+) -> SymDescResult
+    reaches none
+{
+    let res: SymDescResult = match sym_id {
+        0 -> write_well_known_word("Symbol.iterator", out),
+        1 -> write_well_known_word("Symbol.toStringTag", out),
+        2 -> write_well_known_word("Symbol.toPrimitive", out),
+        3 -> write_well_known_word("Symbol.hasInstance", out),
+        4 -> write_well_known_word("Symbol.isConcatSpreadable", out),
+        5 -> write_well_known_word("Symbol.species", out),
+        6 -> write_well_known_word("Symbol.match", out),
+        7 -> write_well_known_word("Symbol.replace", out),
+        8 -> write_well_known_word("Symbol.search", out),
+        9 -> write_well_known_word("Symbol.split", out),
+        10 -> write_well_known_word("Symbol.unscopables", out),
+        11 -> write_well_known_word("Symbol.matchAll", out),
+        12 -> write_well_known_word("Symbol.asyncIterator", out),
+        _ -> SymDescResult::Unsupported
+    };
+    res
+}
+
+public machine alloc_symbol(
+    heap: @mutable Heap,
+    has_desc: bool8,
+    desc: @[u16],
+    in_registry: bool8
+) -> AllocResult
+    reaches none
+{
+    let slot: u64 = heap.symbol_count;
+    let used: u64 = heap.symbol_unit_used;
+    let res: AllocResult = match slot >= MAX_SYMBOLS || slot >= heap.symbols.length || used > heap.symbol_units.length {
+        true -> AllocResult::Limit,
+        false ->
+            match has_desc {
+                false -> {
+                    heap.symbols[slot] = SymbolEntry {
+                        has_desc: false,
+                        desc_start: 0,
+                        desc_stop: 0,
+                        in_registry: in_registry
+                    };
+                    heap.symbol_count = slot + 1;
+                    AllocResult::Ready { id: WELL_KNOWN_SYM_COUNT + slot }
+                },
+                true ->
+                    match desc.length > heap.symbol_units.length - used {
+                        true -> AllocResult::Limit,
+                        false -> {
+                            copy_key_units(desc, @mutable heap.symbol_units[used..used + desc.length], 0);
+                            heap.symbols[slot] = SymbolEntry {
+                                has_desc: true,
+                                desc_start: used,
+                                desc_stop: used + desc.length,
+                                in_registry: in_registry
+                            };
+                            heap.symbol_count = slot + 1;
+                            heap.symbol_unit_used = used + desc.length;
+                            AllocResult::Ready { id: WELL_KNOWN_SYM_COUNT + slot }
+                        }
+                    }
+            }
+    };
+    res
+}
+
+machine find_registry_symbol(
+    heap: @Heap,
+    key: @[u16],
+    index: u64
+) -> u64
+    requires index <= heap.symbol_count, heap.symbol_count <= heap.symbols.length
+    ensures result <= heap.symbols.length
+    terminates by heap.symbol_count - index
+    reaches none
+{
+    let found: u64 = match index == heap.symbol_count {
+        true -> heap.symbols.length,
+        false -> {
+            let entry: SymbolEntry = heap.symbols[index];
+            let matched: bool8 = match entry.in_registry && entry.has_desc && entry.desc_start <= entry.desc_stop && entry.desc_stop <= heap.symbol_units.length
+                    && entry.desc_stop - entry.desc_start == key.length {
+                true -> units_eq(@heap.symbol_units[entry.desc_start..entry.desc_stop], key, 0),
+                false -> false
+            };
+            match matched {
+                true -> index,
+                false -> find_registry_symbol(heap, key, index + 1)
+            }
+        }
+    };
+    found
+}
+
+public machine symbol_for(
+    heap: @mutable Heap,
+    key: @[u16]
+) -> AllocResult
+    reaches none
+{
+    let res: AllocResult = match heap.symbol_count > heap.symbols.length {
+        true -> AllocResult::Limit,
+        false -> {
+            let slot: u64 = find_registry_symbol(heap, key, 0);
+            match slot < heap.symbols.length {
+                true -> AllocResult::Ready { id: WELL_KNOWN_SYM_COUNT + slot },
+                false -> alloc_symbol(heap, true, key, true)
+            }
+        }
+    };
+    res
+}
+
+public machine symbol_key_for(
+    heap: @Heap,
+    sym_id: u64,
+    out: @mutable [u16]
+) -> SymDescResult
+    reaches none
+{
+    let res: SymDescResult = match sym_id < WELL_KNOWN_SYM_COUNT {
+        true -> SymDescResult::Missing,
+        false -> {
+            let slot: u64 = sym_id - WELL_KNOWN_SYM_COUNT;
+            match slot >= heap.symbol_count || slot >= heap.symbols.length {
+                true -> SymDescResult::Unsupported,
+                false -> {
+                    let entry: SymbolEntry = heap.symbols[slot];
+                    match !entry.in_registry || !entry.has_desc {
+                        true -> SymDescResult::Missing,
+                        false ->
+                            match entry.desc_start > entry.desc_stop || entry.desc_stop > heap.symbol_units.length || entry.desc_stop - entry.desc_start > out.length {
+                                true -> SymDescResult::Limit,
+                                false -> {
+                                    let count: u64 = entry.desc_stop - entry.desc_start;
+                                    copy_key_units(@heap.symbol_units[entry.desc_start..entry.desc_stop], @mutable out[..count], 0);
+                                    SymDescResult::Desc { count: count }
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+public machine symbol_description(
+    heap: @Heap,
+    sym_id: u64,
+    out: @mutable [u16]
+) -> SymDescResult
+    reaches none
+{
+    let res: SymDescResult = match sym_id < WELL_KNOWN_SYM_COUNT {
+        true -> well_known_sym_desc(sym_id, out),
+        false -> {
+            let slot: u64 = sym_id - WELL_KNOWN_SYM_COUNT;
+            match slot >= heap.symbol_count || slot >= heap.symbols.length {
+                true -> SymDescResult::Unsupported,
+                false -> {
+                    let entry: SymbolEntry = heap.symbols[slot];
+                    match !entry.has_desc {
+                        true -> SymDescResult::Missing,
+                        false ->
+                            match entry.desc_start > entry.desc_stop || entry.desc_stop > heap.symbol_units.length || entry.desc_stop - entry.desc_start > out.length {
+                                true -> SymDescResult::Limit,
+                                false -> {
+                                    let count: u64 = entry.desc_stop - entry.desc_start;
+                                    copy_key_units(@heap.symbol_units[entry.desc_start..entry.desc_stop], @mutable out[..count], 0);
+                                    SymDescResult::Desc { count: count }
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+public machine symbol_to_string(
+    heap: @Heap,
+    sym_id: u64,
+    out: @mutable [u16]
+) -> KeyBufResult
+    reaches none
+{
+    let cap: u64 = out.length;
+    let res: KeyBufResult = match cap < 8 {
+        true -> KeyBufResult::Limit,
+        false -> {
+            write_ascii_units("Symbol(", @mutable out[..7], 0);
+            match symbol_description(heap, sym_id, @mutable out[7..cap - 1]) {
+                SymDescResult::Missing -> {
+                    out[7] = 41;
+                    KeyBufResult::Ready { count: 8 }
+                },
+                SymDescResult::Desc { count } ->
+                    match count <= cap - 8 {
+                        true -> {
+                            out[7 + count] = 41;
+                            KeyBufResult::Ready { count: 8 + count }
+                        },
+                        false -> KeyBufResult::Limit
+                    },
+                SymDescResult::Limit -> KeyBufResult::Limit,
+                SymDescResult::Unsupported -> KeyBufResult::Unsupported
+            }
+        }
     };
     res
 }
