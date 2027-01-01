@@ -908,6 +908,149 @@ class BackgroundTests(unittest.TestCase):
             self.assertEqual(refused.returncode, 65)
             self.assertEqual(refused.stdout, b"")
 
+    def test_css_table_layout(self):
+        def paint_ahem(html):
+            result = run([ROOT / "build/chromatic", "png-ahem"], cwd=ROOT, env={"PATH": ""},
+                         input=(DOCTYPE + html).encode(), stdout=PIPE, timeout=10)
+            result.check_returncode()
+            return decode(result.stdout, WIDTH, HEIGHT)
+
+        def px(buf, x, y):
+            o = (y * WIDTH + x) * 3
+            return buf[o:o + 3]
+
+        BLACK = b"\x00\x00\x00"
+
+        # 1. table-layout: fixed with px, %, auto columns + border-spacing + table padding/border
+        fixed = paint_ahem(
+            "<style>"
+            "body{margin:0;background:#fff;font:20px/20px Ahem;color:#000}"
+            "table{table-layout:fixed;width:300px;border-spacing:10px 6px;background:#eee;border:4px solid #111;padding:6px}"
+            "td{padding:4px;border:2px solid #333;background:#cfc}"
+            "</style>"
+            "<table><tr><td style='width:80px'>A</td><td style='width:25%'>B</td><td>C</td></tr>"
+            "<tr><td>XX</td><td>YY</td><td>ZZ</td></tr></table>"
+        )
+        # Table outer border at (0,0), inner bg #eee in spacing gap (115,25), cells at x=20..112, 122..194, 204..280
+        self.assertEqual(px(fixed, 1, 1), b"\x11\x11\x11")
+        self.assertEqual(px(fixed, 115, 25), b"\xee\xee\xee")
+        self.assertEqual(px(fixed, 26, 22), BLACK)         # row 0 col 0 'A'
+        self.assertEqual(px(fixed, 128, 22), BLACK)        # row 0 col 1 'B' (width 25% of 240 + 12 inset = 72px)
+        self.assertEqual(px(fixed, 210, 22), BLACK)        # row 0 col 2 'C'
+        self.assertEqual(px(fixed, 203, 25), b"\xee\xee\xee")  # spacing gap before col 2
+        self.assertEqual(px(fixed, 204, 25), b"\x33\x33\x33")  # col 2 left border
+        self.assertEqual(px(fixed, 300, 10), WHITE)        # right of 300px border-box table
+
+        # 2. Section reordering (tfoot/tbody/thead in DOM -> thead/tbody/tfoot visually) + background layers
+        reord = paint_ahem(
+            "<style>"
+            "body{margin:0;background:#fff;font:20px/20px Ahem;color:#000}"
+            "table{border-spacing:8px;background:#eee;border:2px solid #000}"
+            "thead{background:#aaf}tbody{background:#afa}tfoot{background:#faa}tr.hi{background:#ff0}"
+            "td,th{padding:6px;border:1px solid #000}"
+            "</style>"
+            "<table>"
+            "<tfoot><tr><td>F1</td><td>F2</td></tr></tfoot>"
+            "<tbody><tr class='hi'><td>B1</td><td>B2</td></tr><tr><td>B3</td><td style='background:#0ff'>B4</td></tr></tbody>"
+            "<thead><tr><th>H1</th><th>H2</th></tr></thead>"
+            "</table>"
+        )
+        # Visual row 0 is thead (#aaf) at y=10..44; spacing gap above at y=5 stays #eee (never bleeds section bg)
+        self.assertEqual(px(reord, 20, 5), b"\xee\xee\xee")
+        self.assertEqual(px(reord, 12, 12), b"\xaa\xaa\xff")   # thead padding area
+        # Visual row 1 is tbody tr.hi (#ff0 overrides tbody #afa) at y=52..86
+        self.assertEqual(px(reord, 12, 54), b"\xff\xff\x00")
+        # Visual row 2 is tbody row 2 (#afa in col 0, #0ff cell override in col 1) at y=94..128
+        self.assertEqual(px(reord, 12, 96), b"\xaa\xff\xaa")
+        self.assertEqual(px(reord, 74, 96), b"\x00\xff\xff")
+        # Visual row 3 is tfoot (#faa) at y=136..170
+        self.assertEqual(px(reord, 12, 138), b"\xff\xaa\xaa")
+
+        # 3. colspan, rowspan, and rowspan clamping at section boundary
+        spans = paint_ahem(
+            "<style>"
+            "body{margin:0;background:#fff;font:20px/20px Ahem;color:#000}"
+            "table{border-spacing:6px;background:#eee;border:2px solid #000}"
+            "td{padding:4px;border:2px solid #333;background:#ffd}"
+            "</style>"
+            "<table>"
+            "<tr><td colspan='2' style='background:#fcc'>HEADER</td><td rowspan='2' style='background:#ccf'>TALL</td></tr>"
+            "<tr><td>L</td><td>R</td></tr>"
+            "<tr><td>A</td><td colspan='2'>WIDE</td></tr>"
+            "</table>"
+        )
+        # HEADER spans cols 0+1 (x=8..140, y=8..40), TALL spans rows 0+1 (x=146..238, y=8..78)
+        self.assertEqual(px(spans, 12, 12), b"\xff\xcc\xcc")
+        self.assertEqual(px(spans, 135, 12), b"\xff\xcc\xcc")
+        self.assertEqual(px(spans, 150, 42), b"\xcc\xcc\xff")  # inside TALL across vertical spacing gap
+
+        # 4. vertical-align: top | middle | bottom | baseline + odd-slack middle half-up rounding
+        valign = paint_ahem(
+            "<style>"
+            "body{margin:0;background:#fff;font:20px/20px Ahem;color:#000}"
+            "table{border-spacing:4px;background:#ddd;border:2px solid #000}"
+            "tr{height:80px}td{padding:4px;background:#efe;border:1px solid #060;width:60px}"
+            "</style>"
+            "<table><tr>"
+            "<td style='vertical-align:top'>T</td>"
+            "<td style='vertical-align:middle'>M</td>"
+            "<td style='vertical-align:bottom'>B</td>"
+            "<td style='vertical-align:baseline'>L</td>"
+            "</tr></table>"
+        )
+        self.assertEqual(px(valign, 15, 15), BLACK)         # top: y=11..31
+        self.assertEqual(px(valign, 15, 45), b"\xee\xff\xee")
+        self.assertEqual(px(valign, 90, 15), b"\xee\xff\xee")
+        self.assertEqual(px(valign, 90, 45), BLACK)         # middle: y=36..56
+        self.assertEqual(px(valign, 165, 45), b"\xee\xff\xee")
+        self.assertEqual(px(valign, 165, 70), BLACK)        # bottom: y=61..81
+        self.assertEqual(px(valign, 240, 15), BLACK)        # baseline: y=11..31
+
+        # Definite table height with odd slack (39px -> round half-up to 20px shift -> text at y=33..53)
+        defh = paint_ahem(
+            "<style>"
+            "body{margin:0;background:#fff;font:20px/20px Ahem;color:#000}"
+            "table{width:200px;height:160px;border-spacing:6px;background:#ddd;border:2px solid #000}"
+            "td{padding:4px;background:#def;border:1px solid #036}"
+            "</style>"
+            "<table><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table>"
+        )
+        self.assertEqual(px(defh, 15, 32), b"\xdd\xee\xff")
+        self.assertEqual(px(defh, 15, 33), BLACK)
+
+        # 5. Pure CSS div table (content-box, 0 border-spacing, 0 cell padding by default) + shrink-to-fit centering
+        pure_css = paint_ahem(
+            "<style>"
+            "body{margin:0;background:#fff;font:20px/20px Ahem;color:#000}"
+            ".t{display:table;width:240px;background:#ccc;border:4px solid #111;padding:6px}"
+            ".r{display:table-row}"
+            ".c{display:table-cell;background:#cef;border:2px solid #048;padding:4px}"
+            "</style>"
+            "<div class='t'><div class='r'><div class='c'>AA</div><div class='c'>BB</div></div></div>"
+        )
+        # content-box 240 + 12 pad + 8 border = 260px outer width; no spacing gap between table padding and cell border
+        self.assertEqual(px(pure_css, 258, 10), b"\x11\x11\x11")
+        self.assertEqual(px(pure_css, 260, 10), WHITE)
+        self.assertEqual(px(pure_css, 10, 10), b"\x00\x44\x88")
+
+        # 6. Fail-closed refusals -> exit 65, zero output
+        for bad in [
+            "<style>table{border-collapse:collapse}</style><table><tr><td>a</td></tr></table>",
+            "<table><tr><td colspan='0'>a</td></tr></table>",
+            "<table><tr><td rowspan='0'>a</td></tr></table>",
+            "<div style='display:table-cell'>a</div>",
+            "<div style='display:table-row'>a</div>",
+            "<table><caption>C</caption><tr><td>a</td></tr></table>",
+            "<table><colgroup><col></colgroup><tr><td>a</td></tr></table>",
+            "<style>table{border-spacing:10%}</style><table><tr><td>a</td></tr></table>",
+            "<style>table{border-spacing:-2px}</style><table><tr><td>a</td></tr></table>",
+            "<table><tr><td><table><tr><td>nested auto</td></tr></table></td></tr></table>",
+        ]:
+            refused = run([ROOT / "build/chromatic", "png-ahem"], cwd=ROOT, env={"PATH": ""},
+                          input=(DOCTYPE + bad).encode(), stdout=PIPE, timeout=10)
+            self.assertEqual(refused.returncode, 65, msg=bad)
+            self.assertEqual(refused.stdout, b"", msg=bad)
+
 
 if __name__ == "__main__":
     unittest.main()
