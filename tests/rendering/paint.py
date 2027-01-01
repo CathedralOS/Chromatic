@@ -1145,6 +1145,171 @@ class BackgroundTests(unittest.TestCase):
             self.assertEqual(refused.returncode, 65, msg=bad)
             self.assertEqual(refused.stdout, b"", msg=bad)
 
+    def test_object_fit_and_object_position(self):
+        import base64
+        import struct
+        import zlib
+
+        def make_png_url(w, h, rgba_rows):
+            def chunk(kind, payload):
+                crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
+                return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", crc)
+
+            raw = b"".join(b"\x00" + r for r in rgba_rows)
+            parts = [
+                b"\x89PNG\r\n\x1a\n",
+                chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)),
+                chunk(b"IDAT", zlib.compress(raw)),
+                chunk(b"IEND", b""),
+            ]
+            return "data:image/png;base64," + base64.b64encode(b"".join(parts)).decode()
+
+        # 32x16 4-quadrant PNG (LT=red, RT=green, LB=blue, RB=yellow)
+        wide_rows = []
+        for y in range(16):
+            row = bytearray()
+            for x in range(32):
+                if y < 8 and x < 16:
+                    row.extend((220, 40, 40, 255))
+                elif y < 8:
+                    row.extend((40, 180, 60, 255))
+                elif x < 16:
+                    row.extend((40, 80, 220, 255))
+                else:
+                    row.extend((230, 200, 30, 255))
+            wide_rows.append(bytes(row))
+        src_wide = make_png_url(32, 16, wide_rows)
+
+        # 30x20 solid magenta PNG (tests fractional 40x26.67 contain in 40x40)
+        src_frac = make_png_url(30, 20, [bytes([200, 50, 120, 255]) * 30 for _ in range(20)])
+        # 16x16 solid teal PNG (tests scale-down smaller-than-box)
+        src_small = make_png_url(16, 16, [bytes([30, 160, 110, 255]) * 16 for _ in range(16)])
+
+        bg = (208, 208, 208)
+        red = (220, 40, 40)
+        green = (40, 180, 60)
+        blue = (40, 80, 220)
+        yellow = (230, 200, 30)
+        magenta = (200, 50, 120)
+        teal = (30, 160, 110)
+
+        items = [
+            (8, 8, "width:40px;height:40px;object-fit:contain", src_wide),
+            (56, 8, "width:40px;height:40px;object-fit:cover", src_wide),
+            (104, 8, "width:40px;height:40px;object-fit:none", src_wide),
+            (152, 8, "width:40px;height:40px;object-fit:scale-down", src_wide),
+            (200, 8, "width:40px;height:40px;object-fit:scale-down", src_small),
+            (8, 64, "width:24px;height:24px;object-fit:scale-down", src_wide),
+            (56, 64, "width:40px;height:40px;object-fit:contain;object-position:left top", src_wide),
+            (104, 64, "width:40px;height:40px;object-fit:cover;object-position:right 4px bottom 2px", src_wide),
+            (152, 64, "width:40px;height:40px;object-fit:none;object-position:6px -4px", src_wide),
+            (200, 64, "width:40px;height:40px;object-fit:contain", src_frac),
+            (8, 120, "width:40px;height:40px;object-fit:none;object-position:left 4px top 2px;transform:translate(4px, 2px)", src_small),
+            (56, 120, "width:40px;height:40px;object-fit:cover;object-position:left top;padding:4px;border:2px solid #202020;box-sizing:border-box", src_wide),
+        ]
+        tags = "".join(
+            f"<img style='position:absolute;left:{x}px;top:{y}px;background:#d0d0d0;{st}' src='{s}'>"
+            for x, y, st, s in items
+        )
+        pixels = paint("<style>html,body{margin:0;padding:0;background:#ffffff}</style>" + tags)
+        w = WIDTH
+
+        def pixel(buf, width, x, y):
+            off = (y * width + x) * 3
+            return (buf[off], buf[off + 1], buf[off + 2])
+
+        # 1. contain (32x16 in 40x40 -> 40x20 centered at y=8+10..8+30)
+        self.assertEqual(pixel(pixels, w, 8 + 5, 8 + 5), bg)
+        self.assertEqual(pixel(pixels, w, 8 + 5, 8 + 12), red)
+        self.assertEqual(pixel(pixels, w, 8 + 30, 8 + 12), green)
+        self.assertEqual(pixel(pixels, w, 8 + 5, 8 + 25), blue)
+        self.assertEqual(pixel(pixels, w, 8 + 30, 8 + 25), yellow)
+        self.assertEqual(pixel(pixels, w, 8 + 5, 8 + 35), bg)
+
+        # 2. cover (32x16 in 40x40 -> 80x40 centered at x=56-20..56+60, clipped to 56..96)
+        self.assertEqual(pixel(pixels, w, 56 + 5, 8 + 5), red)
+        self.assertEqual(pixel(pixels, w, 56 + 35, 8 + 5), green)
+        self.assertEqual(pixel(pixels, w, 56 + 5, 8 + 35), blue)
+        self.assertEqual(pixel(pixels, w, 56 + 35, 8 + 35), yellow)
+        self.assertEqual(pixel(pixels, w, 55, 8 + 5), (255, 255, 255))
+        self.assertEqual(pixel(pixels, w, 96, 8 + 5), (255, 255, 255))
+
+        # 3. none (32x16 in 40x40 -> centered at dx=4..36, dy=12..28)
+        self.assertEqual(pixel(pixels, w, 104 + 3, 8 + 15), bg)
+        self.assertEqual(pixel(pixels, w, 104 + 4, 8 + 12), red)
+        self.assertEqual(pixel(pixels, w, 104 + 35, 8 + 27), yellow)
+        self.assertEqual(pixel(pixels, w, 104 + 36, 8 + 15), bg)
+
+        # 4. scale-down (32x16 in 40x40 -> matches none; 16x16 in 40x40 -> 16x16 centered; 32x16 in 24x24 -> 24x12 centered)
+        self.assertEqual(pixel(pixels, w, 152 + 3, 8 + 15), bg)
+        self.assertEqual(pixel(pixels, w, 152 + 4, 8 + 12), red)
+        self.assertEqual(pixel(pixels, w, 200 + 11, 8 + 20), bg)
+        self.assertEqual(pixel(pixels, w, 200 + 12, 8 + 12), teal)
+        self.assertEqual(pixel(pixels, w, 200 + 27, 8 + 27), teal)
+        self.assertEqual(pixel(pixels, w, 200 + 28, 8 + 20), bg)
+        self.assertEqual(pixel(pixels, w, 8 + 5, 64 + 5), bg)
+        self.assertEqual(pixel(pixels, w, 8 + 5, 64 + 6), red)
+        self.assertEqual(pixel(pixels, w, 8 + 5, 64 + 17), blue)
+        self.assertEqual(pixel(pixels, w, 8 + 5, 64 + 18), bg)
+
+        # 5. contain + object-position: left top (40x20 pinned at top)
+        self.assertEqual(pixel(pixels, w, 56 + 5, 64 + 2), red)
+        self.assertEqual(pixel(pixels, w, 56 + 5, 64 + 18), blue)
+        self.assertEqual(pixel(pixels, w, 56 + 5, 64 + 22), bg)
+
+        # 6. cover + 4-value object-position: right 4px bottom 2px (80x40 shifted to dx=-44..36, dy=-2..38)
+        self.assertEqual(pixel(pixels, w, 104 + 0, 64 + 5), green)
+        self.assertEqual(pixel(pixels, w, 104 + 35, 64 + 5), green)
+        self.assertEqual(pixel(pixels, w, 104 + 36, 64 + 5), bg)
+        self.assertEqual(pixel(pixels, w, 104 + 10, 64 + 37), yellow)
+        self.assertEqual(pixel(pixels, w, 104 + 10, 64 + 38), bg)
+
+        # 7. none + signed px object-position: 6px -4px (32x16 at dx=6..38, dy=-4..12 clipped to dy=0..12)
+        self.assertEqual(pixel(pixels, w, 152 + 5, 64 + 2), bg)
+        self.assertEqual(pixel(pixels, w, 152 + 6, 64 + 3), red)
+        self.assertEqual(pixel(pixels, w, 152 + 6, 64 + 4), blue)
+        self.assertEqual(pixel(pixels, w, 152 + 6, 64 + 11), blue)
+        self.assertEqual(pixel(pixels, w, 152 + 6, 64 + 12), bg)
+
+        # 8. Fractional contain (30x20 in 40x40 -> 40x26.67 snapped to dy=7..33 matching Chrome 158)
+        self.assertEqual(pixel(pixels, w, 200 + 20, 64 + 6), bg)
+        self.assertEqual(pixel(pixels, w, 200 + 20, 64 + 7), magenta)
+        self.assertEqual(pixel(pixels, w, 200 + 20, 64 + 32), magenta)
+        self.assertEqual(pixel(pixels, w, 200 + 20, 64 + 33), bg)
+
+        # 9. 4-value object-position + transform: translate(4px, 2px) -> box at (12, 122), image at (16..32, 124..140)
+        self.assertEqual(pixel(pixels, w, 15, 124), bg)
+        self.assertEqual(pixel(pixels, w, 16, 124), teal)
+        self.assertEqual(pixel(pixels, w, 31, 139), teal)
+        self.assertEqual(pixel(pixels, w, 32, 124), bg)
+
+        # 10. padding + border + box-sizing: border-box clips cover image to inner 28x28 content box
+        self.assertEqual(pixel(pixels, w, 56 + 1, 120 + 1), (32, 32, 32))
+        self.assertEqual(pixel(pixels, w, 56 + 4, 120 + 4), bg)
+        self.assertEqual(pixel(pixels, w, 56 + 6, 120 + 6), red)
+        self.assertEqual(pixel(pixels, w, 56 + 32, 120 + 6), red)
+        self.assertEqual(pixel(pixels, w, 56 + 34, 120 + 6), bg)
+
+        # 11. Fail-closed refusals -> exit 65, zero output
+        for bad in [
+            f"<img style='width:40px;height:40px;object-fit:bogus' src='{src_small}'>",
+            f"<img style='width:40px;height:40px;object-position:left 4px top' src='{src_small}'>",
+            f"<img style='width:40px;height:40px;object-position:top 10px' src='{src_small}'>",
+            f"<img style='width:40px;height:40px;object-position:left right' src='{src_small}'>",
+            f"<img style='width:40px;height:40px;object-fit:contain;transform:scale(2)' src='{src_small}'>",
+            f"<img style='width:40px;height:40px;object-position:left top;transform:scale(2)' src='{src_small}'>",
+        ]:
+            refused = run(
+                [ROOT / "build/chromatic", "png"],
+                cwd=ROOT,
+                env={"PATH": ""},
+                input=(DOCTYPE + bad).encode(),
+                stdout=PIPE,
+                timeout=10,
+            )
+            self.assertEqual(refused.returncode, 65, msg=bad)
+            self.assertEqual(refused.stdout, b"", msg=bad)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1355,11 +1355,17 @@ bounded caller-provided buffers, zero ambient I/O and fail-closed
   specificity-0 presentational hints; CSS 2.2 replaced sizing preserves
   intrinsic dimensions, single-axis aspect ratios and `min`/`max` constraint
   transfer across `display: block`, inline / `inline-block` and
-  `position: absolute`/`fixed` images; rasterization uses Skia-compatible 8-bit
-  fixed-point premultiplied bilinear sampling with `border-radius`, `padding`,
-  `border`, `box-shadow`, `opacity`, `visibility: hidden` and 2D axis-aligned
-  `transform`. Missing, remote, or unsupported image formats (such as
-  progressive JPEG or GIF) fail closed with exit 65 while images inside
+  `position: absolute`/`fixed` images; rasterization applies CSS Images 3
+  `object-fit` (`fill`, `contain`, `cover`, `none`, `scale-down`) and CSS Values
+  4 `object-position` (1-, 2-, and 4-value `<position>` keywords, lengths,
+  percentages, `em`/`rem`, viewport units, and `calc()`, default `50% 50%`)
+  with content-box clipping, background letterboxing, and Skia-compatible 8-bit
+  fixed-point premultiplied bilinear sampling alongside `border-radius`,
+  `padding`, `border`, `box-shadow`, `opacity`, `visibility: hidden`, and 2D
+  translations. Missing, remote, or unsupported image formats (such as
+  progressive JPEG or GIF), invalid 3-value `object-position` declarations, and
+  non-unit `transform: scale()` on replaced images with non-default
+  `object-fit`/`object-position` fail closed with exit 65 while images inside
   `display: none`, `<head>` or `<template>` are skipped.
 
 
