@@ -1853,6 +1853,104 @@ def controls():
         ("let f = function() {}; f.apply(null, 42)", 30),
     ]:
         yield source, ["unsupported", offset]
+    # ES6 class declarations, expressions, extends, super, static and prototype methods
+    for source, number in [
+        ("class A { constructor(x) { this.x = x; } getX() { return this.x; } } new A(42).getX()", 42),
+        ("class A { constructor(a, b = 10) { this.sum = a + b; } } new A(5).sum", 15),
+        ("class A { static id(x) { return x + 1; } } A.id(9)", 10),
+        ("class A { m() { return 1; } ; ; n() { return 2; } } let a = new A(); a.m() + a.n()", 3),
+        ("class A { static() { return 1; } get() { return 2; } set() { return 3; } async() { return 4; } } let a = new A(); a.static() + a.get() + a.set() + a.async()", 10),
+        ("class A { static static() { return 10; } static constructor() { return 20; } } A.static() + A.constructor()", 30),
+        ("class A { m() { return 1; } m() { return 2; } } new A().m()", 2),
+        ("class Base { constructor(x) { this.x = x; } val() { return this.x; } } class Sub extends Base { constructor(x, y) { super(x); this.y = y; } val() { return super.val() + this.y; } } new Sub(10, 5).val()", 15),
+        ("class Base { constructor(a, b) { this.s = a + b; } } class Sub extends Base {} new Sub(3, 4).s", 7),
+        ("class A { m() { return 1; } } class B extends A { m() { return super.m() + 2; } } class C extends B { m() { return super.m() + 3; } } new C().m()", 6),
+        ("class A { static s() { return 7; } } class B extends A {} B.s()", 7),
+        ("class A { m() { return this.k; } } class B extends A { constructor() { super(); this.k = 9; } callM(name) { return super[name](); } } new B().callM('m')", 9),
+        ("class A { static f(x) { return x * 3; } } class B extends A { static g(k, x) { return super[k](x); } } B.g('f', 7)", 21),
+        ("class Base { constructor(x) { this.x = x; } } class Sub extends Base { constructor(x) { let f = () => super(x); f(); } } new Sub(99).x", 99),
+        ("class Base { m() { return this.x * 2; } } class Sub extends Base { constructor(x) { super(); this.x = x; } f() { let g = () => super.m(); return g(); } } new Sub(6).f()", 12),
+        ("class Base { constructor(x) { this.x = x; } } class Sub extends Base { constructor(x) { if (x > 0) { super(x); } else { super(0); } } } new Sub(5).x + new Sub(-3).x", 5),
+        ("class Base { constructor(x) { this.x = x; } } class Sub extends Base { constructor() { return { x: 77 }; } } new Sub().x", 77),
+        ("class Base { constructor(x) { this.x = x; } } class Sub extends Base { constructor(x) { super(x); return undefined; } } new Sub(12).x", 12),
+        ("class Base { constructor(x) { this.x = x; } } class Sub extends Base { constructor(x) { return super(x); } } new Sub(15).x", 15),
+        ("class Base { constructor(...args) { this.n = args.length; } } class Sub extends Base { constructor(...args) { super(...args, 99); } } new Sub(1, 2).n", 3),
+        ("class Base { m() { return 1; } } class Sub extends Base { m() { try { return super.m() + 10; } finally {} } } new Sub().m()", 11),
+        ("class Base { constructor(x) { this.x = x; } } class Sub extends Base { constructor(x) { try { super(x); } catch (e) {} } } new Sub(21).x", 21),
+        ("let C = class { constructor(a) { this.a = a; } }; new C(8).a", 8),
+        ("class A {} A = 123; A", 123),
+        ("function F(x) { this.x = x; } F.prototype.inc = function() { return this.x + 1; }; class S extends F { inc() { return super.inc() * 10; } } new S(4).inc()", 50),
+        ("class A extends class B { m() { return 5; } } { m() { return super.m() + 1; } } new A().m()", 6),
+        ("function makeBase(v) { return class { val() { return v; } }; } class D extends makeBase(33) { val() { return super.val() + 1; } } new D().val()", 34),
+        ("let C = class { constructor(a, b) { this.s = a + b; } }; let B = C.bind(null, 10); new B(5).s", 15),
+        ("class A { m(x) { return this.v + x; } } new A().m.call({ v: 10 }, 7)", 17),
+        ("1; class A {}", 1),
+        ("class Base { m() { return 1; } } class Sub extends Base { m() { return super.m(); } } Base.prototype.m = function() { return 9; }; new Sub().m()", 9),
+    ]:
+        yield source, pack(">d", number).hex()
+    for source, text in [
+        ("class A {} typeof A", "function"),
+        ("class A { static tag() { return 'A'; } } class B extends A { static tag() { return super.tag() + 'B'; } } B.tag()", "AB"),
+        ("let C = class Named { m() { return typeof Named; } }; new C().m()", "function"),
+        ("let x = 'outer'; class A { m() { return x; } } { let x = 'inner'; new A().m() }", "outer"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    for source, flag in [
+        ("class A {} let a = new A(); (a instanceof A) && (a instanceof Object) && (A instanceof Function)", "true"),
+        ("class A {} class B extends A {} let b = new B(); (b instanceof B) && (b instanceof A) && (Object.getPrototypeOf(B) === A) && (Object.getPrototypeOf(B.prototype) === A.prototype)", "true"),
+        ("class A { m() {} } A.prototype.constructor === A && Object.keys(A.prototype).length === 0", "true"),
+        ("class A { static s() {} } Object.keys(A).length === 0 && Object.hasOwn(A, 's') && Object.hasOwn(A, 'prototype') && !Object.hasOwn(A, 'missing')", "true"),
+        ("class A {} A.x = 42; Object.keys(A).length === 1 && Object.keys(A)[0] === 'x' && Object.values(A)[0] === 42", "true"),
+        ("class A { m() { return 1; } } A.prototype.m.prototype === undefined && !Object.hasOwn(A.prototype.m, 'prototype')", "true"),
+        ("class A {} A.x = 42; ('x' in A) && (A.x === 42)", "true"),
+        ("class A {} class B extends A {} A.k = 5; ('k' in B) && (B.k === 5)", "true"),
+        ("let C = class Named { static who() { return Named === C; } }; C.who()", "true"),
+        ("class NullBase extends null { constructor() { return { ok: 1 }; } } Object.getPrototypeOf(NullBase.prototype) === null && new NullBase().ok === 1", "true"),
+        ("class ObjSub extends Object { tag() { return 42; } } let o = new ObjSub(); (o instanceof ObjSub) && (o instanceof Object) && (o.tag() === 42)", "true"),
+    ]:
+        yield source, flag
+    for source, offset in [
+        ("class A { constructor() {} constructor() {} }", 38),
+        ("class A { static prototype() {} }", 17),
+        ("class A { m() { super(); } }", 21),
+        ("class A { constructor() { super(); } }", 31),
+        ("class A { m() { return 010; } }", 24),
+        ("class A { m() { let arguments = 1; } }", 20),
+        ("class A {} class A {}", 17),
+        ("class A extends B { m() { super(); } }", 31),
+        ("function f() { super.x; }", 15),
+        ("super.x;", 0),
+        ("class A { constructor(a, a) {} }", 25),
+        ("class A { m(a, a) {} }", 15),
+        ("class A { static constructor() {} constructor() {} constructor() {} }", 62),
+        ("class {}", 6),
+        ("class A extends {}", 18),
+    ]:
+        yield source, ["invalid", offset]
+    for source, offset in [
+        ("class A {} A()", 12),
+        ("class A { m() {} } new A.prototype.m()", 19),
+        ("class Base {} class Sub extends Base { constructor() { this.x = 1; super(); } } new Sub()", 55),
+        ("class Base {} class Sub extends Base { constructor() { super(); super(); } } new Sub()", 64),
+        ("class Base {} class Sub extends Base { constructor() {} } new Sub()", 58),
+        ("class Base {} class Sub extends Base { constructor() { return 42; } } new Sub()", 70),
+        ("class Base {} class Sub extends Base { constructor() { super.x; super(); } } new Sub()", 61),
+        ("class A { x = 1; }", 12),
+        ("class A { #x = 1; }", 10),
+        ("class A { static { } }", 17),
+        ("class A { get x() { return 1; } }", 14),
+        ("class A { set x(v) {} }", 14),
+        ("class A { async m() {} }", 16),
+        ("class A { *m() {} }", 11),
+        ("class A { [1]() {} }", 10),
+        ("let x = A; class A {}", 8),
+        ("class A {} A.prototype = {};", 23),
+        ("let C = class Named { m() { Named = 1; } }; new C().m()", 28),
+        ("class A extends 42 {}", 16),
+        ("let C = class Named {}; Named", 24),
+        ("class A { m() {} } ({}) instanceof A.prototype.m", 24),
+    ]:
+        yield source, ["unsupported", offset]
 
 
 def summarize(cases, results, total):

@@ -1087,10 +1087,38 @@ support nested ES6 array and object destructuring binding patterns:
   application, chaining, `new` overriding bound `this`, `instanceof` unwrapping
   bound targets, and bound callbacks in `Array.prototype` iteration methods) run
   purely in the bounded runtime.
-- `new` on arrows or non-constructors, prototype cycles, non-object/non-null
-  `Object.create` prototypes, non-callable `instanceof` targets, `__proto__`,
-  parenthesized/nested `new (expr)` / `new new C()` grammar forms, accessors,
-  and `class`/`extends`/`super` remain explicitly `Unsupported`.
+- `new` on arrows, class methods, or non-constructors, prototype cycles,
+  non-object/non-null `Object.create` prototypes, non-callable `instanceof`
+  targets, `__proto__`, parenthesized/nested `new (expr)` / `new new C()`
+  grammar forms, and accessors remain explicitly `Unsupported`.
+
+### ES6 classes, inheritance, and `super`
+
+- Class declarations (`class A [extends Base] { ... }`) and anonymous or named
+  class expressions (`class [Name] [extends Base] { ... }`) are parsed and
+  evaluated purely in strict mode per ECMA-262 §14.5:
+  - Lexical TDZ declaration binding (mutable outside, immutable `const` inside
+    the class body for both declarations and named expressions).
+  - Non-enumerable prototype methods, non-enumerable `static` methods, own
+    static properties (`A.x = ...`, `Object.keys`/`values`/`entries`/`hasOwn`
+    on functions and classes), contextual method names (`static`, `get`, `set`,
+    `async`, `constructor`), and empty `;` class elements.
+  - Default base and derived constructors, `extends` with classes, functions,
+    `Object`, `null`, or arbitrary `LeftHandSideExpression`s (including nested
+    class expressions), setting both `[[Prototype]]` of `Sub.prototype` and
+    `[[Prototype]]` of `Sub` (enabling static method inheritance).
+  - `super(...)` constructor calls (including inside nested blocks, `try`/`catch`,
+    and arrow functions via `env_this_owner` indirection, with TDZ `this` checks,
+    double-`super()` rejection, derived return-value validation, and `new.target`
+    prototype propagation), plus `super.prop` and `super[key]` property reads
+    and method calls on both instance and static home objects.
+- Early errors (duplicate `constructor`, `static prototype`, `super()` outside
+  derived constructors, `super.prop` outside methods, strict-mode syntax inside
+  class bodies, missing declaration identifier) fail with `Invalid`.
+- Class fields, private `#names`, `static {}` blocks, `get`/`set` accessors,
+  `async`/`*` methods, computed method names, calling a class without `new`,
+  constructing a class method with `new`, reassigning non-writable `C.prototype`,
+  and runtime `super` / `this` TDZ errors fail closed as `Unsupported`.
 
 ## Verification
 

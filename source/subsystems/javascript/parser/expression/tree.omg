@@ -9,6 +9,9 @@ public data Form [copy] {
     case TemplatePart;
     case Template(count: u64);
     case FuncExpr(pc: u64);
+    case ClassExpr(pc: u64, has_extends: bool8);
+    case SuperMember;
+    case SuperIndex;
     case Array(count: u64);
     case Object(count: u64);
     case PropStatic;
@@ -24,6 +27,7 @@ public data Form [copy] {
     case Spread;
     case Call(argc: u64);
     case New(argc: u64);
+    case SuperCall(argc: u64);
 }
 
 public data Node [copy] {
@@ -38,7 +42,7 @@ public data Node [copy] {
 public data Operator [copy] {
     case Group;
     case Template(first: u64, count: u64);
-    case Call(first: u64, argc: u64, is_new: bool8);
+    case Call(first: u64, argc: u64, is_new: bool8, is_super: bool8);
     case New;
     case Array(first: u64, count: u64);
     case Object(first: u64, count: u64);
@@ -46,6 +50,8 @@ public data Operator [copy] {
     case ComputedKey(first: u64);
     case PropComputed(first: u64);
     case Index(first: u64);
+    case SuperIndex(first: u64);
+    case ClassExtends(pc: u64, first: u64);
     case UpdatePrefix;
     case Spread;
     case Comma;
@@ -60,6 +66,7 @@ public data Boundary [copy] {
     case Close;
     case CloseBracket;
     case CloseBrace;
+    case ClassExtends;
     case Template;
     case Comma;
     case Assign;
@@ -78,6 +85,9 @@ public data Builder {
     pending: [Pending; 128];
     depth: u64;
     count: u64;
+    class_ext_stops: [u64; 16];
+    class_ext_cls_stops: [u64; 16];
+    class_ext_depth: u64;
 }
 
 public machine atom(
@@ -119,6 +129,154 @@ public machine func_expr(
                 first: n
             };
             state.count = n + 1;
+            true
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine class_expr(
+    state: @mutable Builder,
+    nodes: @mutable [Node],
+    pc: u64,
+    has_extends: bool8,
+    first: u64,
+    start: u64,
+    stop: u64
+) -> bool8
+    reaches none
+{
+    let n: u64 = state.count;
+    let ok: bool8 = match n < nodes.length {
+        true -> {
+            nodes[n] = Node {
+                form: Form::ClassExpr { pc: pc, has_extends: has_extends },
+                start: start,
+                stop: stop,
+                first: first
+            };
+            state.count = n + 1;
+            true
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine open_class_extends(
+    state: @mutable Builder,
+    pc: u64,
+    cls_start: u64,
+    cls_stop: u64,
+    ext_stop: u64
+) -> bool8
+    reaches none
+{
+    let depth: u64 = state.depth;
+    let ced: u64 = state.class_ext_depth;
+    let ok: bool8 = match depth < state.pending.length && ced < state.class_ext_stops.length {
+        true -> {
+            state.pending[depth] = Pending {
+                kind: Operator::ClassExtends { pc: pc, first: state.count },
+                start: cls_start,
+                stop: cls_stop
+            };
+            state.depth = depth + 1;
+            state.class_ext_stops[ced] = ext_stop;
+            state.class_ext_cls_stops[ced] = cls_stop;
+            state.class_ext_depth = ced + 1;
+            true
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine has_class_extends_at(
+    state: @Builder,
+    cursor: u64
+) -> bool8
+    reaches none
+{
+    let ced: u64 = state.class_ext_depth;
+    transition ced > 0 && ced <= state.class_ext_stops.length {
+        true -> cursor >= state.class_ext_stops[ced - 1],
+        false -> false
+    }
+}
+
+public machine top_class_extends_cls_stop(
+    state: @Builder
+) -> u64
+    reaches none
+{
+    let ced: u64 = state.class_ext_depth;
+    transition ced > 0 && ced <= state.class_ext_cls_stops.length {
+        true -> state.class_ext_cls_stops[ced - 1],
+        false -> 0
+    }
+}
+
+public machine super_member(
+    state: @mutable Builder,
+    nodes: @mutable [Node],
+    start: u64,
+    stop: u64
+) -> bool8
+    reaches none
+{
+    let n: u64 = state.count;
+    let ok: bool8 = match n < nodes.length {
+        true -> {
+            nodes[n] = Node { form: Form::SuperMember, start: start, stop: stop, first: n };
+            state.count = n + 1;
+            true
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine open_super_call(
+    state: @mutable Builder,
+    start: u64,
+    stop: u64
+) -> bool8
+    reaches none
+{
+    let depth: u64 = state.depth;
+    let ok: bool8 = match depth < state.pending.length {
+        true -> {
+            state.pending[depth] = Pending {
+                kind: Operator::Call { first: state.count, argc: 0, is_new: false, is_super: true },
+                start: start,
+                stop: stop
+            };
+            state.depth = depth + 1;
+            true
+        },
+        false -> false
+    };
+    ok
+}
+
+public machine open_super_index(
+    state: @mutable Builder,
+    start: u64,
+    stop: u64
+) -> bool8
+    reaches none
+{
+    let depth: u64 = state.depth;
+    let ok: bool8 = match depth < state.pending.length {
+        true -> {
+            state.pending[depth] = Pending {
+                kind: Operator::SuperIndex { first: state.count },
+                start: start,
+                stop: stop
+            };
+            state.depth = depth + 1;
             true
         },
         false -> false
@@ -283,11 +441,12 @@ machine in_template_expr_at(
             match state.pending[depth - 1].kind {
                 Operator::Template { first as _, count as _ } -> true,
                 Operator::Group -> false,
-                Operator::Call { first as _, argc as _, is_new as _ } -> false,
+                Operator::Call { first as _, argc as _, is_new as _, is_super as _ } -> false,
                 Operator::Array { first as _, count as _ } -> false,
                 Operator::Object { first as _, count as _ } -> false,
                 Operator::ComputedKey { first as _ } -> false,
                 Operator::Index { first as _ } -> false,
+                Operator::SuperIndex { first as _ } -> false,
                 _ -> in_template_expr_at(state, depth - 1)
             }
     };
@@ -597,14 +756,14 @@ public machine open_call(
             let attach_new: bool8 = depth > 0 && (state.pending[depth - 1].kind in Operator::New);
             match attach_new {
                 true -> {
-                    state.pending[depth - 1].kind = Operator::Call { first: first, argc: 0, is_new: true };
+                    state.pending[depth - 1].kind = Operator::Call { first: first, argc: 0, is_new: true, is_super: false };
                     true
                 },
                 false ->
                     match depth < state.pending.length {
                         true -> {
                             state.pending[depth] = Pending {
-                                kind: Operator::Call { first: first, argc: 0, is_new: false },
+                                kind: Operator::Call { first: first, argc: 0, is_new: false, is_super: false },
                                 start: start,
                                 stop: stop
                             };
@@ -632,11 +791,12 @@ public machine close_empty_call(
         true -> {
             let top: Pending = state.pending[depth - 1];
             match top.kind {
-                Operator::Call { first, argc, is_new } -> {
+                Operator::Call { first, argc, is_new, is_super } -> {
                     nodes[n] = Node {
-                        form: match is_new {
-                            true -> Form::New { argc: argc },
-                            false -> Form::Call { argc: argc }
+                        form: match {
+                            is_super -> Form::SuperCall { argc: argc },
+                            is_new -> Form::New { argc: argc },
+                            _ -> Form::Call { argc: argc }
                         },
                         start: top.start,
                         stop: top.stop,
@@ -665,10 +825,15 @@ public machine push_comma(
     let ok: bool8 = match depth > 0 && depth <= state.pending.length {
         true ->
             match state.pending[depth - 1].kind {
-                Operator::Call { first, argc, is_new } ->
+                Operator::Call { first, argc, is_new, is_super } ->
                     match argc < 0xffffffffffffffff {
                         true -> {
-                            state.pending[depth - 1].kind = Operator::Call { first: first, argc: argc + 1, is_new: is_new };
+                            state.pending[depth - 1].kind = Operator::Call {
+                                first: first,
+                                argc: argc + 1,
+                                is_new: is_new,
+                                is_super: is_super
+                            };
                             true
                         },
                         false -> false
@@ -831,13 +996,14 @@ public machine reduce(
                     match incoming {
                         Boundary::Close ->
                             match top.kind {
-                                Operator::Call { first, argc, is_new } ->
+                                Operator::Call { first, argc, is_new, is_super } ->
                                     match n < nodes.length && argc < 0xffffffffffffffff {
                                         true -> {
                                             nodes[n] = Node {
-                                                form: match is_new {
-                                                    true -> Form::New { argc: argc + 1 },
-                                                    false -> Form::Call { argc: argc + 1 }
+                                                form: match {
+                                                    is_super -> Form::SuperCall { argc: argc + 1 },
+                                                    is_new -> Form::New { argc: argc + 1 },
+                                                    _ -> Form::Call { argc: argc + 1 }
                                                 },
                                                 start: top.start,
                                                 stop: top.stop,
@@ -891,6 +1057,53 @@ public machine reduce(
                                             };
                                             state.count = n + 1;
                                             state.depth = depth - 1;
+                                            true
+                                        },
+                                        false -> false
+                                    },
+                                _ -> false
+                            },
+                        _ -> operand
+                    },
+                top.kind in Operator::SuperIndex ->
+                    match incoming {
+                        Boundary::CloseBracket ->
+                            match top.kind {
+                                Operator::SuperIndex { first } ->
+                                    match n < nodes.length {
+                                        true -> {
+                                            nodes[n] = Node {
+                                                form: Form::SuperIndex,
+                                                start: top.start,
+                                                stop: top.stop,
+                                                first: first
+                                            };
+                                            state.count = n + 1;
+                                            state.depth = depth - 1;
+                                            true
+                                        },
+                                        false -> false
+                                    },
+                                _ -> false
+                            },
+                        _ -> operand
+                    },
+                top.kind in Operator::ClassExtends ->
+                    match incoming {
+                        Boundary::ClassExtends ->
+                            match top.kind {
+                                Operator::ClassExtends { pc, first } ->
+                                    match n < nodes.length && state.class_ext_depth > 0 {
+                                        true -> {
+                                            nodes[n] = Node {
+                                                form: Form::ClassExpr { pc: pc, has_extends: true },
+                                                start: top.start,
+                                                stop: top.stop,
+                                                first: first
+                                            };
+                                            state.count = n + 1;
+                                            state.depth = depth - 1;
+                                            state.class_ext_depth = state.class_ext_depth - 1;
                                             true
                                         },
                                         false -> false
