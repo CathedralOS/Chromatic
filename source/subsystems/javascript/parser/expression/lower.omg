@@ -25,7 +25,8 @@ machine leaf(
         |lex|::Kind::Quoted { escaped as _, legacy as _ } -> true,
         |lex|::Kind::RegularExpression { close as _ } -> true,
         |lex|::Kind::Identifier { escaped as _ } ->
-            raw != "if" && raw != "throw" && raw != "var" && raw != "new" && raw != "import" && raw != "function" && raw != "return",
+            raw != "if" && raw != "throw" && raw != "var" && raw != "new" && raw != "import" && raw != "function" && raw != "return" && raw != "class"
+                && raw != "super",
         _ -> false
     }
 }
@@ -48,6 +49,75 @@ machine find_func_expr(
     found
 }
 
+machine find_class_expr(
+    pending: @[|list|::Span],
+    target_start: u64,
+    index: u64
+) -> u64
+    requires index <= pending.length
+    ensures result <= pending.length
+    terminates by pending.length - index
+    reaches none
+{
+    let found: u64 = match {
+        index == pending.length -> pending.length,
+        (pending[index].kind in |list|::Kind::ClassExprEnter) && pending[index].start == target_start -> index,
+        _ -> find_class_expr(pending, target_start, index + 1)
+    };
+    found
+}
+
+machine find_class_extends_at(
+    pending: @[|list|::Span],
+    idx: u64,
+    limit: u64
+) -> u64
+    requires idx <= limit, limit <= pending.length
+    ensures result <= pending.length
+    terminates by limit - idx
+    reaches none
+{
+    let found: u64 = match idx < limit {
+        false -> pending.length,
+        true -> {
+            let span: |list|::Span = pending[idx];
+            match span.kind {
+                |list|::Kind::ClassExtends -> idx,
+                |list|::Kind::ClassMethod -> pending.length,
+                |list|::Kind::ClassEnd -> pending.length,
+                |list|::Kind::FuncExprEnter ->
+                    match span.target > idx && span.target <= limit {
+                        true -> find_class_extends_at(pending, span.target, limit),
+                        false -> find_class_extends_at(pending, idx + 1, limit)
+                    },
+                |list|::Kind::ClassExprEnter ->
+                    match span.target > idx && span.target <= limit {
+                        true -> find_class_extends_at(pending, span.target, limit),
+                        false -> find_class_extends_at(pending, idx + 1, limit)
+                    },
+                _ -> find_class_extends_at(pending, idx + 1, limit)
+            }
+        }
+    };
+    found
+}
+
+machine find_class_extends(
+    pending: @[|list|::Span],
+    class_pc: u64
+) -> u64
+    requires class_pc < pending.length
+    ensures result <= pending.length
+    reaches none
+{
+    let raw_limit: u64 = pending[class_pc].target;
+    let limit: u64 = match raw_limit > class_pc && raw_limit <= pending.length {
+        true -> raw_limit,
+        false -> pending.length
+    };
+    find_class_extends_at(pending, class_pc + 1, limit)
+}
+
 machine read(
     source: @[u8],
     cursor: u64,
@@ -63,6 +133,11 @@ machine read(
     terminates by source.length - cursor
     reaches none
 {
+    let closing_class_ext: bool8 = !operand && !obj_key && |tree|::has_class_extends_at(state, cursor);
+    let closing_cls_stop: u64 = match closing_class_ext {
+        true -> |tree|::top_class_extends_cls_stop(state),
+        false -> 0
+    };
     let in_template: bool8 = !obj_key && |tree|::in_template_expr(state);
     let goal: |punct|::Goal = match {
         operand && !obj_key && in_template -> |punct|::Goal::RegExpOrTemplateTail,
@@ -81,11 +156,24 @@ machine read(
         true -> find_func_expr(pending, expr_offset + start, 0),
         false -> pending.length
     };
+    let maybe_class_pc: u64 = match operand && !obj_key && raw == "class" && start <= 0xffffffffffffffff - expr_offset {
+        true -> find_class_expr(pending, expr_offset + start, 0),
+        false -> pending.length
+    };
     let is_static_key: bool8 = (token.kind in |lex|::Kind::Identifier) || (token.kind in |lex|::Kind::Quoted) || match token.kind {
         |lex|::Kind::Numeric { form as _, bigint } -> !bigint,
         _ -> false
     };
     let result: Result = match {
+        closing_class_ext ->
+            match closing_cls_stop > cursor && closing_cls_stop <= source.length {
+                false -> Result::Limit,
+                true ->
+                    match |tree|::reduce(state, nodes, |tree|::Boundary::ClassExtends, budget) {
+                        true -> read(source, closing_cls_stop, false, false, false, expr_offset, pending, state, nodes),
+                        false -> Result::Limit
+                    }
+            },
         token.kind in |lex|::Kind::End -> {
             match {
                 operand || obj_key -> skip,
@@ -161,6 +249,67 @@ machine read(
                         false -> Result::Limit
                     }
                 }
+            }
+        },
+        maybe_class_pc < pending.length -> {
+            let cls_span: |list|::Span = pending[maybe_class_pc];
+            match cls_span.stop > expr_offset && cls_span.stop - expr_offset > cursor && cls_span.stop - expr_offset <= source.length {
+                false -> skip,
+                true -> {
+                    let rel_stop: u64 = cls_span.stop - expr_offset;
+                    let ext_pc: u64 = find_class_extends(pending, maybe_class_pc);
+                    match ext_pc < pending.length {
+                        false ->
+                            match |tree|::class_expr(state, nodes, maybe_class_pc, false, state.count, start, rel_stop) {
+                                true -> read(source, rel_stop, false, false, false, expr_offset, pending, state, nodes),
+                                false -> Result::Limit
+                            },
+                        true -> {
+                            let ext_span: |list|::Span = pending[ext_pc];
+                            match ext_span.start >= expr_offset && ext_span.stop >= ext_span.start && ext_span.stop <= cls_span.stop {
+                                false -> skip,
+                                true -> {
+                                    let rel_ext_start: u64 = ext_span.start - expr_offset;
+                                    let rel_ext_stop: u64 = ext_span.stop - expr_offset;
+                                    match rel_ext_start > cursor && rel_ext_start <= rel_ext_stop && rel_ext_stop < rel_stop && rel_ext_start <= source.length {
+                                        false -> skip,
+                                        true ->
+                                            match |tree|::open_class_extends(state, maybe_class_pc, start, rel_stop, rel_ext_stop) {
+                                                true -> read(source, rel_ext_start, true, false, false, expr_offset, pending, state, nodes),
+                                                false -> Result::Limit
+                                            }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        operand && raw == "super" -> {
+            let sep: |lex|::Token = |lex|::scan(source, stop, |trivia|::Goal::Script, |punct|::Goal::Div, false);
+            let sep_raw: @[u8] = @source[sep.start..sep.next];
+            match {
+                sep.next <= stop || sep.next > source.length -> skip,
+                sep_raw == "(" ->
+                    match |tree|::open_super_call(state, start, stop) {
+                        true -> read(source, sep.next, true, false, false, expr_offset, pending, state, nodes),
+                        false -> Result::Limit
+                    },
+                sep_raw == "[" ->
+                    match |tree|::open_super_index(state, start, stop) {
+                        true -> read(source, sep.next, true, false, false, expr_offset, pending, state, nodes),
+                        false -> Result::Limit
+                    },
+                sep_raw == "." -> {
+                    let prop: |lex|::Token = |lex|::scan(source, sep.next, |trivia|::Goal::Script, |punct|::Goal::Div, false);
+                    match {
+                        !(prop.kind in |lex|::Kind::Identifier) || prop.next <= sep.next || prop.next > source.length -> skip,
+                        !|tree|::super_member(state, nodes, prop.start, prop.next) -> Result::Limit,
+                        _ -> read(source, prop.next, false, false, false, expr_offset, pending, state, nodes)
+                    }
+                },
+                _ -> skip
             }
         },
         operand && raw == "(" ->
