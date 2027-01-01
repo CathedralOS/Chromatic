@@ -3,7 +3,8 @@ use {omega}/language/core/float/float_operations.omg;
 use subsystems/css/gradient.omg;
 use subsystems/css/size.omg;
 
-// Pure-Omega CSS Images Level 3 linear-gradient() geometry, stop-position
+// Pure-Omega CSS Images Level 3 linear-gradient(), repeating-linear-gradient(),
+// radial-gradient(), and repeating-radial-gradient() geometry, stop-position
 // fixup, and premultiplied sRGB pixel sampling. Deterministic across
 // native and Psi execution without external math libraries.
 
@@ -18,6 +19,11 @@ public data Sample [copy]
 
 public data Prepared [copy] {
     active: bool8;
+    is_radial: bool8;
+    repeating: bool8;
+    solid_degenerate: bool8;
+    solid: Sample;
+    degenerate_radial: bool8;
     pad_l: i64;
     pad_t: i64;
     pad_w: u64;
@@ -27,6 +33,9 @@ public data Prepared [copy] {
     ux: f64;
     uy: f64;
     half_len: f64;
+    rx: f64;
+    ry: f64;
+    scale_y: f64;
     count: u64;
     pos: [f64; 8];
     r: [f64; 8];
@@ -40,7 +49,20 @@ data TrigPair [copy] {
     cos_v: f64;
 }
 
+data RadiiPair [copy] {
+    rx: f64;
+    ry: f64;
+}
+
+data AvgAccum [copy] {
+    r: f64;
+    g: f64;
+    b: f64;
+    a: f64;
+}
+
 const PI: f64 = 3.14159265358979323846f64;
+const SQRT2: f64 = 1.41421356237309504880f64;
 
 machine abs_f64(
     x: f64
@@ -51,6 +73,59 @@ machine abs_f64(
         true -> -x,
         false -> x
     }
+}
+
+machine min_f64(
+    a: f64,
+    b: f64
+) -> f64
+    reaches none
+{
+    transition a <= b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine max_f64(
+    a: f64,
+    b: f64
+) -> f64
+    reaches none
+{
+    transition a >= b {
+        true -> a,
+        false -> b
+    }
+}
+
+// Pure IEEE-754 binary64 floor(x) via exact exponent/mantissa bit masking.
+machine floor_f64(
+    x: f64
+) -> f64
+    reaches none
+{
+    let bits: u64 = |ieee|::to_bits(x);
+    let exp: u64 = (bits >> 52u64) & 0x7ffu64;
+    let res: f64 = match {
+        exp >= 1075 -> x,
+        exp < 1023 ->
+            match x < 0.0f64 {
+                true -> -1.0f64,
+                false -> 0.0f64
+            },
+        _ -> {
+            let frac_bits: u64 = 1075 - exp;
+            let mask: u64 = (1u64 << frac_bits) - 1u64;
+            let frac: u64 = bits & mask;
+            let trunc: f64 = |ieee|::from_bits(bits - frac);
+            match x < 0.0f64 && frac != 0 {
+                true -> trunc - 1.0f64,
+                false -> trunc
+            }
+        }
+    };
+    res
 }
 
 // Taylor polynomial for sin(x) on [0, pi/4], error < 1e-14.
@@ -128,14 +203,8 @@ machine resolve_stop_px(
 ) -> f64
     reaches none
 {
-    let vmin: f64 = match vw <= vh {
-        true -> vw,
-        false -> vh
-    };
-    let vmax: f64 = match vw >= vh {
-        true -> vw,
-        false -> vh
-    };
+    let vmin: f64 = min_f64(vw, vh);
+    let vmax: f64 = max_f64(vw, vh);
     let result: f64 = match length {
         |size|::Length::Fixed { units } -> |float_operations|::F64::from_u32(units) / 64.0f64,
         |size|::Length::Percent { millionths } -> grad_len * (|float_operations|::F64::from_u32(millionths) / 100000000.0f64),
@@ -150,10 +219,91 @@ machine resolve_stop_px(
     result
 }
 
+machine resolve_pos_axis(
+    axis: |gradient|::PosAxis,
+    span: f64,
+    vw: f64,
+    vh: f64
+) -> f64
+    reaches none
+{
+    let off: f64 = resolve_stop_px(axis.offset, span, vw, vh);
+    transition axis.from_end {
+        true -> span - off,
+        false -> off
+    }
+}
+
+machine compute_radial_radii(
+    radial: @|gradient|::RadialSpec,
+    cx: f64,
+    cy: f64,
+    wf: f64,
+    hf: f64,
+    vw: f64,
+    vh: f64
+) -> RadiiPair
+    reaches none
+{
+    let dx_left: f64 = abs_f64(cx);
+    let dx_right: f64 = abs_f64(wf - cx);
+    let dy_top: f64 = abs_f64(cy);
+    let dy_bottom: f64 = abs_f64(hf - cy);
+    let dx_close: f64 = min_f64(dx_left, dx_right);
+    let dx_far: f64 = max_f64(dx_left, dx_right);
+    let dy_close: f64 = min_f64(dy_top, dy_bottom);
+    let dy_far: f64 = max_f64(dy_top, dy_bottom);
+    let is_circle: bool8 = radial.shape in |gradient|::RadialShape::Circle;
+    let res: RadiiPair = match radial.extent {
+        |gradient|::RadialExtent::ExplicitCircle { radius } -> {
+            let r: f64 = max_f64(0.0f64, resolve_stop_px(radius, 0.0f64, vw, vh));
+            RadiiPair { rx: r, ry: r }
+        },
+        |gradient|::RadialExtent::ExplicitEllipse { rx, ry } ->
+            RadiiPair {
+                rx: max_f64(0.0f64, resolve_stop_px(rx, wf, vw, vh)),
+                ry: max_f64(0.0f64, resolve_stop_px(ry, hf, vw, vh))
+            },
+        |gradient|::RadialExtent::ClosestSide ->
+            match is_circle {
+                true -> {
+                    let r: f64 = min_f64(dx_close, dy_close);
+                    RadiiPair { rx: r, ry: r }
+                },
+                false -> RadiiPair { rx: dx_close, ry: dy_close }
+            },
+        |gradient|::RadialExtent::FarthestSide ->
+            match is_circle {
+                true -> {
+                    let r: f64 = max_f64(dx_far, dy_far);
+                    RadiiPair { rx: r, ry: r }
+                },
+                false -> RadiiPair { rx: dx_far, ry: dy_far }
+            },
+        |gradient|::RadialExtent::ClosestCorner ->
+            match is_circle {
+                true -> {
+                    let r: f64 = |float_operations|::F64::square_root(dx_close * dx_close + dy_close * dy_close);
+                    RadiiPair { rx: r, ry: r }
+                },
+                false -> RadiiPair { rx: dx_close * SQRT2, ry: dy_close * SQRT2 }
+            },
+        |gradient|::RadialExtent::FarthestCorner ->
+            match is_circle {
+                true -> {
+                    let r: f64 = |float_operations|::F64::square_root(dx_far * dx_far + dy_far * dy_far);
+                    RadiiPair { rx: r, ry: r }
+                },
+                false -> RadiiPair { rx: dx_far * SQRT2, ry: dy_far * SQRT2 }
+            }
+    };
+    res
+}
+
 machine init_stops(
     prep: @mutable Prepared,
     has_pos: @mutable [bool8; 8],
-    grad: @|gradient|::LinearGradient,
+    grad: @|gradient|::Gradient,
     grad_len: f64,
     vw: f64,
     vh: f64,
@@ -302,113 +452,6 @@ machine distribute_unpositioned(
     }
 }
 
-public machine empty_prepared(
-) -> Prepared
-    reaches none
-{
-    Prepared {
-        active: false,
-        pad_l: 0,
-        pad_t: 0,
-        pad_w: 0,
-        pad_h: 0,
-        cx: 0.0f64,
-        cy: 0.0f64,
-        ux: 0.0f64,
-        uy: 1.0f64,
-        half_len: 0.0f64,
-        count: 0,
-        pos: [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64],
-        r: [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64],
-        g: [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64],
-        b: [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64],
-        a: [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64]
-    }
-}
-
-public machine prepare(
-    grad: @|gradient|::LinearGradient,
-    pad_l: i64,
-    pad_t: i64,
-    pad_w: u64,
-    pad_h: u64,
-    vw: u64,
-    vh: u64
-) -> Prepared
-    reaches none
-{
-    let count: u64 = grad.count as u64;
-    let result: Prepared = match {
-        !grad.active || count < 2 || count > 8 || pad_w == 0 || pad_h == 0 -> empty_prepared(),
-        _ -> {
-            let wf: f64 = |float_operations|::F64::from_u64(pad_w);
-            let hf: f64 = |float_operations|::F64::from_u64(pad_h);
-            let ux: f64 = match grad.direction {
-                |gradient|::Direction::Angle { microdeg } -> sin_cos_microdeg(microdeg).sin_v,
-                |gradient|::Direction::Corner { to_right, to_bottom as _ } -> {
-                    let diag: f64 = |float_operations|::F64::square_root(wf * wf + hf * hf);
-                    let sx: f64 = match to_right {
-                        true -> 1.0f64,
-                        false -> -1.0f64
-                    };
-                    (sx * hf) / diag
-                }
-            };
-            let uy: f64 = match grad.direction {
-                |gradient|::Direction::Angle { microdeg } -> -sin_cos_microdeg(microdeg).cos_v,
-                |gradient|::Direction::Corner { to_right as _, to_bottom } -> {
-                    let diag: f64 = |float_operations|::F64::square_root(wf * wf + hf * hf);
-                    let sy: f64 = match to_bottom {
-                        true -> 1.0f64,
-                        false -> -1.0f64
-                    };
-                    (sy * wf) / diag
-                }
-            };
-            let grad_len: f64 = match grad.direction {
-                |gradient|::Direction::Angle { microdeg as _ } -> abs_f64(wf * ux) + abs_f64(hf * uy),
-                |gradient|::Direction::Corner { to_right as _, to_bottom as _ } -> {
-                    let diag: f64 = |float_operations|::F64::square_root(wf * wf + hf * hf);
-                    (2.0f64 * wf * hf) / diag
-                }
-            };
-            mutable prep: Prepared = empty_prepared();
-            prep.active = true;
-            prep.pad_l = pad_l;
-            prep.pad_t = pad_t;
-            prep.pad_w = pad_w;
-            prep.pad_h = pad_h;
-            prep.cx = wf * 0.5f64;
-            prep.cy = hf * 0.5f64;
-            prep.ux = ux;
-            prep.uy = uy;
-            prep.half_len = grad_len * 0.5f64;
-            prep.count = count;
-            mutable has_pos: [bool8; 8];
-            init_stops(@mutable prep, @mutable has_pos, grad, grad_len, |float_operations|::F64::from_u64(vw), |float_operations|::F64::from_u64(vh), 0);
-            match !has_pos[0] {
-                true -> {
-                    prep.pos[0] = 0.0f64;
-                    has_pos[0] = true;
-                },
-                false -> {}
-            };
-            let last: u64 = count - 1;
-            match !has_pos[last] {
-                true -> {
-                    prep.pos[last] = grad_len;
-                    has_pos[last] = true;
-                },
-                false -> {}
-            };
-            enforce_monotonic(@mutable prep, @has_pos, 1, prep.pos[0]);
-            distribute_unpositioned(@mutable prep, @has_pos, count, 0);
-            prep
-        }
-    };
-    result
-}
-
 // Round a non-negative channel value in [0.0, 255.0] to u32 using exact
 // IEEE-754 binary64 exponent/mantissa extraction (no float-to-int cast).
 machine round_u8_u32(
@@ -437,6 +480,219 @@ machine round_u8_u32(
                     }
                 }
             }
+        }
+    };
+    result
+}
+
+// CSS Images 3 section 3.3.1: average premultiplied color across (count - 1)
+// equal segments when a repeating gradient collapses to zero repeat span.
+machine accumulate_equal_average(
+    prep: @Prepared,
+    index: u64,
+    acc: AvgAccum
+) -> AvgAccum
+    requires prep.count >= 2, prep.count <= 8, index <= prep.count
+    terminates by prep.count - index
+    reaches none
+{
+    let done: bool8 = index >= prep.count;
+    let next_acc: AvgAccum = match done {
+        true -> acc,
+        false -> {
+            let weight: f64 = match index == 0 || index == prep.count - 1 {
+                true -> 0.5f64,
+                false -> 1.0f64
+            };
+            AvgAccum {
+                r: acc.r + prep.r[index] * weight,
+                g: acc.g + prep.g[index] * weight,
+                b: acc.b + prep.b[index] * weight,
+                a: acc.a + prep.a[index] * weight
+            }
+        }
+    };
+    transition done {
+        true -> acc,
+        false -> accumulate_equal_average(prep, index + 1, next_acc)
+    }
+}
+
+machine average_stop_color(
+    prep: @Prepared
+) -> Sample
+    requires prep.count >= 2, prep.count <= 8
+    reaches none
+{
+    let acc: AvgAccum = accumulate_equal_average(prep, 0, AvgAccum { r: 0.0f64, g: 0.0f64, b: 0.0f64, a: 0.0f64 });
+    let segments: f64 = |float_operations|::F64::from_u64(prep.count - 1);
+    Sample {
+        red: round_u8_u32(acc.r / segments),
+        green: round_u8_u32(acc.g / segments),
+        blue: round_u8_u32(acc.b / segments),
+        alpha: round_u8_u32(acc.a / segments)
+    }
+}
+
+public machine empty_prepared(
+) -> Prepared
+    reaches none
+{
+    Prepared {
+        active: false,
+        is_radial: false,
+        repeating: false,
+        solid_degenerate: false,
+        solid: Sample { red: 0, green: 0, blue: 0, alpha: 0 },
+        degenerate_radial: false,
+        pad_l: 0,
+        pad_t: 0,
+        pad_w: 0,
+        pad_h: 0,
+        cx: 0.0f64,
+        cy: 0.0f64,
+        ux: 0.0f64,
+        uy: 1.0f64,
+        half_len: 0.0f64,
+        rx: 0.0f64,
+        ry: 0.0f64,
+        scale_y: 1.0f64,
+        count: 0,
+        pos: [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64],
+        r: [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64],
+        g: [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64],
+        b: [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64],
+        a: [0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64]
+    }
+}
+
+public machine prepare(
+    grad: @|gradient|::Gradient,
+    pad_l: i64,
+    pad_t: i64,
+    pad_w: u64,
+    pad_h: u64,
+    vw: u64,
+    vh: u64
+) -> Prepared
+    reaches none
+{
+    let count: u64 = grad.count as u64;
+    let result: Prepared = match {
+        !grad.active || count < 2 || count > 8 || pad_w == 0 || pad_h == 0 -> empty_prepared(),
+        _ -> {
+            let wf: f64 = |float_operations|::F64::from_u64(pad_w);
+            let hf: f64 = |float_operations|::F64::from_u64(pad_h);
+            let vwf: f64 = |float_operations|::F64::from_u64(vw);
+            let vhf: f64 = |float_operations|::F64::from_u64(vh);
+            let is_radial: bool8 = (grad.kind in |gradient|::Kind::Radial) || (grad.kind in |gradient|::Kind::RepeatingRadial);
+            let repeating: bool8 = (grad.kind in |gradient|::Kind::RepeatingLinear) || (grad.kind in |gradient|::Kind::RepeatingRadial);
+            mutable prep: Prepared = empty_prepared();
+            prep.active = true;
+            prep.is_radial = is_radial;
+            prep.repeating = repeating;
+            prep.pad_l = pad_l;
+            prep.pad_t = pad_t;
+            prep.pad_w = pad_w;
+            prep.pad_h = pad_h;
+            prep.count = count;
+            let grad_len: f64 = match is_radial {
+                false -> {
+                    let ux: f64 = match grad.direction {
+                        |gradient|::Direction::Angle { microdeg } -> sin_cos_microdeg(microdeg).sin_v,
+                        |gradient|::Direction::Corner { to_right, to_bottom as _ } -> {
+                            let diag: f64 = |float_operations|::F64::square_root(wf * wf + hf * hf);
+                            let sx: f64 = match to_right {
+                                true -> 1.0f64,
+                                false -> -1.0f64
+                            };
+                            (sx * hf) / diag
+                        }
+                    };
+                    let uy: f64 = match grad.direction {
+                        |gradient|::Direction::Angle { microdeg } -> -sin_cos_microdeg(microdeg).cos_v,
+                        |gradient|::Direction::Corner { to_right as _, to_bottom } -> {
+                            let diag: f64 = |float_operations|::F64::square_root(wf * wf + hf * hf);
+                            let sy: f64 = match to_bottom {
+                                true -> 1.0f64,
+                                false -> -1.0f64
+                            };
+                            (sy * wf) / diag
+                        }
+                    };
+                    let len: f64 = match grad.direction {
+                        |gradient|::Direction::Angle { microdeg as _ } -> abs_f64(wf * ux) + abs_f64(hf * uy),
+                        |gradient|::Direction::Corner { to_right as _, to_bottom as _ } -> {
+                            let diag: f64 = |float_operations|::F64::square_root(wf * wf + hf * hf);
+                            (2.0f64 * wf * hf) / diag
+                        }
+                    };
+                    prep.cx = wf * 0.5f64;
+                    prep.cy = hf * 0.5f64;
+                    prep.ux = ux;
+                    prep.uy = uy;
+                    prep.half_len = len * 0.5f64;
+                    len
+                },
+                true -> {
+                    let cx: f64 = resolve_pos_axis(grad.radial.cx, wf, vwf, vhf);
+                    let cy: f64 = resolve_pos_axis(grad.radial.cy, hf, vwf, vhf);
+                    let radii: RadiiPair = compute_radial_radii(@grad.radial, cx, cy, wf, hf, vwf, vhf);
+                    prep.cx = cx;
+                    prep.cy = cy;
+                    prep.rx = radii.rx;
+                    prep.ry = radii.ry;
+                    match radii.rx > 0.0f64 && radii.ry > 0.0f64 {
+                        true -> {
+                            prep.degenerate_radial = false;
+                            prep.scale_y = radii.rx / radii.ry;
+                            radii.rx
+                        },
+                        false -> {
+                            prep.degenerate_radial = true;
+                            prep.scale_y = 1.0f64;
+                            0.0f64
+                        }
+                    }
+                }
+            };
+            mutable has_pos: [bool8; 8];
+            init_stops(@mutable prep, @mutable has_pos, grad, grad_len, vwf, vhf, 0);
+            match !has_pos[0] {
+                true -> {
+                    prep.pos[0] = 0.0f64;
+                    has_pos[0] = true;
+                },
+                false -> {}
+            };
+            let last: u64 = count - 1;
+            match !has_pos[last] {
+                true -> {
+                    prep.pos[last] = grad_len;
+                    has_pos[last] = true;
+                },
+                false -> {}
+            };
+            enforce_monotonic(@mutable prep, @has_pos, 1, prep.pos[0]);
+            distribute_unpositioned(@mutable prep, @has_pos, count, 0);
+            let period: f64 = prep.pos[last] - prep.pos[0];
+            match {
+                repeating && (!(period > 0.0f64) || (is_radial && prep.degenerate_radial)) -> {
+                    prep.solid_degenerate = true;
+                    prep.solid = average_stop_color(@prep);
+                },
+                is_radial && prep.degenerate_radial -> {
+                    prep.solid_degenerate = true;
+                    prep.solid = Sample {
+                        red: round_u8_u32(prep.r[last]),
+                        green: round_u8_u32(prep.g[last]),
+                        blue: round_u8_u32(prep.b[last]),
+                        alpha: round_u8_u32(prep.a[last])
+                    };
+                },
+                _ -> {}
+            };
+            prep
         }
     };
     result
@@ -481,6 +737,28 @@ machine wrap_coord(
     }
 }
 
+machine wrap_repeating_d(
+    d: f64,
+    first_pos: f64,
+    last_pos: f64
+) -> f64
+    reaches none
+{
+    let period: f64 = last_pos - first_pos;
+    let offset: f64 = d - first_pos;
+    let q: f64 = floor_f64(offset / period);
+    let rem0: f64 = offset - q * period;
+    let rem1: f64 = match rem0 < 0.0f64 {
+        true -> rem0 + period,
+        false -> rem0
+    };
+    let rem: f64 = match rem1 >= period || rem1 < 0.0f64 {
+        true -> 0.0f64,
+        false -> rem1
+    };
+    first_pos + rem
+}
+
 public machine sample(
     prep: @Prepared,
     px: u64,
@@ -492,11 +770,24 @@ public machine sample(
     let result: Sample = match {
         !prep.active || prep.count < 2 || prep.count > 8 || prep.pad_w == 0 || prep.pad_h == 0 || prep.pad_w > 100000000 || prep.pad_h > 100000000 || prep.pad_l < -100000000 || prep.pad_l > 100000000 || prep.pad_t < -100000000 || prep.pad_t > 100000000 ->
             Sample { red: 0, green: 0, blue: 0, alpha: 0 },
+        prep.solid_degenerate -> prep.solid,
         _ -> {
             let lx: u64 = wrap_coord(px, prep.pad_l, prep.pad_w);
             let ly: u64 = wrap_coord(py, prep.pad_t, prep.pad_h);
-            let d: f64 = ((|float_operations|::F64::from_u64(lx) + 0.5f64) - prep.cx) * prep.ux + ((|float_operations|::F64::from_u64(ly) + 0.5f64) - prep.cy) * prep.uy + prep.half_len;
+            let dx: f64 = (|float_operations|::F64::from_u64(lx) + 0.5f64) - prep.cx;
+            let dy: f64 = (|float_operations|::F64::from_u64(ly) + 0.5f64) - prep.cy;
+            let raw_d: f64 = match prep.is_radial {
+                false -> dx * prep.ux + dy * prep.uy + prep.half_len,
+                true -> {
+                    let sy: f64 = dy * prep.scale_y;
+                    |float_operations|::F64::square_root(dx * dx + sy * sy)
+                }
+            };
             let last: u64 = prep.count - 1;
+            let d: f64 = match prep.repeating {
+                true -> wrap_repeating_d(raw_d, prep.pos[0], prep.pos[last]),
+                false -> raw_d
+            };
             match {
                 d < prep.pos[0] ->
                     Sample {

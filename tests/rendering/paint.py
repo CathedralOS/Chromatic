@@ -567,6 +567,50 @@ class BackgroundTests(unittest.TestCase):
         self.assertGreater(px(canvas_raw, 50, 100)[0], 250)
         self.assertGreater(px(canvas_raw, 50, 199)[2], 250)
 
+    def test_radial_and_repeating_gradients(self):
+        pixels = paint(
+            "<style>:root{--rg:radial-gradient(circle closest-side at 60px 40px, currentcolor 0% 50%, blue 50% 100%);}</style>"
+            + "<body style='margin:0;background:white'>"
+            + "<div style='width:200px;height:40px;background:repeating-linear-gradient(to right, red 0px 20px, blue 20px 40px)'></div>"
+            + "<div style='width:200px;height:80px;color:red;background-image:var(--rg)'></div>"
+            + "<div style='width:160px;height:120px;background:repeating-radial-gradient(circle at right 80px bottom 60px, red 0px 15px, blue 15px 30px)'></div>"
+            + "<div style='width:100px;height:60px;background:radial-gradient(circle 0px, red, blue)'></div>"
+            + "<div style='width:100px;height:60px;background:repeating-radial-gradient(circle 0px, red, blue)'></div>"
+            + "<div style='width:120px;height:100px;border:6px solid #222;border-radius:16px;background:lime radial-gradient(ellipse 60px 40px at 50% 50%, rgba(255,0,0,1), rgba(0,0,255,0))'></div>"
+            + "</body>"
+        )
+        px = lambda buf, x, y: buf[(y * WIDTH + x) * 3:(y * WIDTH + x) * 3 + 3]
+        # 1) repeating-linear-gradient hard stripes: [0..20) red, [20..40) blue, [40..60) red, [60..80) blue.
+        self.assertEqual(px(pixels, 10, 20), b"\xff\x00\x00")
+        self.assertEqual(px(pixels, 30, 20), b"\x00\x00\xff")
+        self.assertEqual(px(pixels, 50, 20), b"\xff\x00\x00")
+        self.assertEqual(px(pixels, 70, 20), b"\x00\x00\xff")
+        # 2) radial-gradient circle closest-side at (60, 40) on 200x80 (y=40..120): r=40, 50%=20px.
+        # Center (60, 80) is red; (70, 80) d=10 red; (90, 80) d=30 blue.
+        self.assertEqual(px(pixels, 60, 80), b"\xff\x00\x00")
+        self.assertEqual(px(pixels, 70, 80), b"\xff\x00\x00")
+        self.assertEqual(px(pixels, 90, 80), b"\x00\x00\xff")
+        # 3) repeating-radial-gradient 4-value position right 80px bottom 60px -> center (80, 60) in box (y=120..240 -> global (80, 180)).
+        # d=0.5 red, d=20.5 blue, d=35.5 (wraps to 5.5) red, d=50.5 (wraps to 20.5) blue.
+        self.assertEqual(px(pixels, 80, 180), b"\xff\x00\x00")
+        self.assertEqual(px(pixels, 100, 180), b"\x00\x00\xff")
+        self.assertEqual(px(pixels, 115, 180), b"\xff\x00\x00")
+        self.assertEqual(px(pixels, 130, 180), b"\x00\x00\xff")
+        # 4) Degenerate radial-gradient(circle 0px, red, blue) -> solid blue (last stop).
+        self.assertEqual(px(pixels, 50, 270), b"\x00\x00\xff")
+        # 5) Degenerate repeating-radial-gradient(circle 0px, red, blue) -> solid average (128, 0, 128).
+        self.assertEqual(px(pixels, 50, 330), b"\x80\x00\x80")
+        # 6) Rounded bordered premultiplied radial ellipse over lime (y=360..472): corner clipped white, center near red, outer lime.
+        self.assertEqual(px(pixels, 0, 360), WHITE)
+        r_c, g_c, b_c = px(pixels, 66, 416)
+        self.assertGreater(r_c, 248)
+        self.assertLess(g_c, 8)
+        self.assertEqual(b_c, 0)
+        r_e, g_e, b_e = px(pixels, 124, 416)
+        self.assertLess(r_e, 5)
+        self.assertGreater(g_e, 250)
+        self.assertEqual(b_e, 0)
+
     def test_reject_without_output(self):
         nested_layers = "<div style='opacity:0.5'>" * 9 + "</div>" * 9
         for source in ("", "<div>", DOCTYPE + "text", DOCTYPE + "<div style='width:50ch'>",
@@ -605,8 +649,12 @@ class BackgroundTests(unittest.TestCase):
                        DOCTYPE + "<div style='background-image:linear-gradient(red)'>",
                        DOCTYPE + "<div style='background-image:linear-gradient(to top bottom, red, blue)'>",
                        DOCTYPE + "<div style='background-image:linear-gradient(45, red, blue)'>",
-                       DOCTYPE + "<div style='background-image:radial-gradient(red, blue)'>",
-                       DOCTYPE + "<div style='background-image:repeating-linear-gradient(red, blue 10px)'>",
+                       DOCTYPE + "<div style='background-image:radial-gradient(50%, red, blue)'>",
+                       DOCTYPE + "<div style='background-image:radial-gradient(ellipse 50px, red, blue)'>",
+                       DOCTYPE + "<div style='background-image:radial-gradient(circle at top 20px, red, blue)'>",
+                       DOCTYPE + "<div style='background-image:repeating-linear-gradient(red)'>",
+                       DOCTYPE + "<div style='background-image:repeating-radial-gradient(circle, red)'>",
+                       DOCTYPE + "<div style='background-image:conic-gradient(red, blue)'>",
                        DOCTYPE + "<div style='background-image:url(x.png)'>",
                        DOCTYPE + "<div style='background-image:linear-gradient(red, blue), linear-gradient(lime, black)'>",
                        DOCTYPE + "<div style='background-image:linear-gradient(red, 50%, blue)'>",
