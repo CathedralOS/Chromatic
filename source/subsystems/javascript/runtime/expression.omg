@@ -46,14 +46,15 @@ public data Frame [copy] {
         argc: u64,
         written_argc: u64,
         is_spread: bool8,
+        is_new: bool8,
         callee: |primitive|::Value,
         arg_base: u64,
         has_receiver: bool8,
         receiver: |primitive|::Value,
         builtin: |builtins|::BuiltinKind
     );
-    case CallMethodObj(parent: u64, base: u64, argc: u64, arg_base: u64, is_index: bool8, callee_node: u64);
-    case CallMethodKey(parent: u64, base: u64, argc: u64, arg_base: u64, receiver: |primitive|::Value);
+    case CallMethodObj(parent: u64, base: u64, argc: u64, arg_base: u64, is_index: bool8, is_new: bool8, callee_node: u64);
+    case CallMethodKey(parent: u64, base: u64, argc: u64, arg_base: u64, is_new: bool8, receiver: |primitive|::Value);
     case Array(parent: u64, base: u64, arr_id: u64, elem_index: u64, count: u64, out_index: u64, is_spread: bool8);
     case Template(parent: u64, base: u64, acc_stop: u64, elem_index: u64, count: u64);
     case IndexObj(parent: u64, base: u64);
@@ -67,6 +68,7 @@ public data Frame [copy] {
     case ObjectSpread(parent: u64, base: u64, obj_id: u64, prop_index: u64, count: u64);
     case ObjAssignRhs(parent: u64, base: u64, obj_id: u64, key_start: u64, key_stop: u64, compound: bool8, left: |primitive|::Value);
     case RegExpAssignRhs(parent: u64, base: u64, re_id: u64);
+    case FuncProtoAssignRhs(parent: u64, base: u64, fn_id: u64);
     case DeleteIndexObj(parent: u64, base: u64);
     case DeleteIndexKey(parent: u64, base: u64, obj: |primitive|::Value);
     case UpdateObj(parent: u64, base: u64, is_index: bool8, target_node: u64);
@@ -144,6 +146,7 @@ public data StepResult [copy] {
         callee: |primitive|::Value,
         has_receiver: bool8,
         receiver: |primitive|::Value,
+        is_construct: bool8,
         arg_base: u64,
         argc: u64,
         node_count: u64,
@@ -161,7 +164,7 @@ data Step [copy] {
     case Return(value: |primitive|::Value);
     case ContinueFrame;
     case PushFrame(frame: Frame);
-    case SuspendCall(callee: |primitive|::Value, has_receiver: bool8, receiver: |primitive|::Value, arg_base: u64, argc: u64, offset: u64);
+    case SuspendCall(callee: |primitive|::Value, has_receiver: bool8, receiver: |primitive|::Value, is_construct: bool8, arg_base: u64, argc: u64, offset: u64);
     case SuspendKeepFrame(callee: |primitive|::Value, has_receiver: bool8, receiver: |primitive|::Value, arg_base: u64, argc: u64, offset: u64);
     case Stop(result: Result);
 }
@@ -1519,13 +1522,15 @@ machine enter<const Read: |text|::Decode>(
                 node.form in |tree|::Form::FuncExpr ->
                     match node.form {
                         |tree|::Form::FuncExpr { pc } -> {
+                            let is_arrow: bool8 = pc < pending.length && pending[pc].target > pc && pending[pc].target <= pending.length && (pending[pending[pc].target -1].kind in |list|::Kind::FuncEnd)
+                                && pending[pending[pc].target -1].start != 0;
                             let has_name: bool8 = pc < pending.length && pc + 1 < pending.length && (pending[pc + 1].kind in |list|::Kind::FuncExprName);
                             match has_name {
                                 true -> {
                                     let ns: |list|::Span = pending[pc + 1];
                                     match ns.stop > ns.start && ns.stop <= full_source.length {
                                         true ->
-                                            match |bindings|::make_closure(env, pc, true, @full_source[ns.start..ns.stop]) {
+                                            match |bindings|::make_closure(env, pc, true, @full_source[ns.start..ns.stop], is_arrow) {
                                                 |bindings|::ReadResult::Value { value as fn_val } -> Step::Return { value: fn_val },
                                                 |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
                                                 |bindings|::ReadResult::Limit -> limit
@@ -1534,7 +1539,7 @@ machine enter<const Read: |text|::Decode>(
                                     }
                                 },
                                 false ->
-                                    match |bindings|::make_closure(env, pc, false, "") {
+                                    match |bindings|::make_closure(env, pc, false, "", is_arrow) {
                                         |bindings|::ReadResult::Value { value as fn_val } -> Step::Return { value: fn_val },
                                         |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
                                         |bindings|::ReadResult::Limit -> limit
@@ -1567,6 +1572,7 @@ machine enter<const Read: |text|::Decode>(
                                                                 argc: argc,
                                                                 arg_base: arg_base,
                                                                 is_index: false,
+                                                                is_new: false,
                                                                 callee_node: callee_idx
                                                             };
                                                             Step::Enter { index: callee_idx - 1 }
@@ -1586,6 +1592,7 @@ machine enter<const Read: |text|::Decode>(
                                                                         argc: argc,
                                                                         arg_base: arg_base,
                                                                         is_index: true,
+                                                                        is_new: false,
                                                                         callee_node: callee_idx
                                                                     };
                                                                     Step::Enter { index: key_first - 1 }
@@ -1601,6 +1608,7 @@ machine enter<const Read: |text|::Decode>(
                                                         argc: argc,
                                                         written_argc: 0,
                                                         is_spread: false,
+                                                        is_new: false,
                                                         callee: |primitive|::Value::Undefined,
                                                         arg_base: arg_base,
                                                         has_receiver: false,
@@ -1610,6 +1618,35 @@ machine enter<const Read: |text|::Decode>(
                                                     Step::Enter { index: callee_idx }
                                                 }
                                             }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        |tree|::Form::New { argc } -> {
+                            let arg_base: u64 = $call_arg_count;
+                            match {
+                                arg_base > call_args.length -> limit,
+                                _ -> {
+                                    let callee_idx: u64 = child_root(nodes, index - 1, argc);
+                                    match callee_idx < index {
+                                        false -> limit,
+                                        true -> {
+                                            frames[depth] = Frame::Call {
+                                                parent: index,
+                                                base: $cursor,
+                                                arg_index: 0,
+                                                argc: argc,
+                                                written_argc: 0,
+                                                is_spread: false,
+                                                is_new: true,
+                                                callee: |primitive|::Value::Undefined,
+                                                arg_base: arg_base,
+                                                has_receiver: false,
+                                                receiver: |primitive|::Value::Undefined,
+                                                builtin: |builtins|::BuiltinKind::None
+                                            };
+                                            Step::Enter { index: callee_idx }
                                         }
                                     }
                                 }
@@ -2169,6 +2206,56 @@ machine finish_array_iter(
     step
 }
 
+data IterCallback {
+    case Ready(callee: |primitive|::Value, has_receiver: bool8, receiver: |primitive|::Value, argc: u64);
+    case Unsupported;
+    case Limit;
+}
+
+machine unwrap_iter_callback(
+    heap: @|heap|::Heap,
+    cb: |primitive|::Value,
+    has_this: bool8,
+    this_arg: |primitive|::Value,
+    call_args: @mutable [|primitive|::Value],
+    arg_base: u64,
+    cb_argc: u64,
+    depth: u64
+) -> IterCallback
+    terminates by depth
+    reaches none
+{
+    let result: IterCallback = match {
+        depth == 0 || arg_base > call_args.length || cb_argc > call_args.length - arg_base -> IterCallback::Limit,
+        _ ->
+            match cb {
+                |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } ->
+                    match |heap|::func_is_bound(heap, fn_id) {
+                        false -> IterCallback::Ready {
+                                callee: cb,
+                                has_receiver: has_this,
+                                receiver: this_arg,
+                                argc: cb_argc
+                            },
+                        true -> {
+                            let meta: |heap|::FuncMeta = |heap|::func_meta(heap, fn_id);
+                            let b_count: u64 = meta.bound_arg_count;
+                            match b_count > call_args.length - arg_base || cb_argc > call_args.length - arg_base - b_count {
+                                true -> IterCallback::Limit,
+                                false -> {
+                                    shift_args_right(call_args, arg_base, b_count, cb_argc);
+                                    copy_bound_into_args(heap, meta.bound_arg_start, b_count, call_args, arg_base, 0);
+                                    unwrap_iter_callback(heap, meta.target_fn, true, meta.bound_this, call_args, arg_base, cb_argc + b_count, depth - 1)
+                                }
+                            }
+                        }
+                    },
+                _ -> IterCallback::Unsupported
+            }
+    };
+    result
+}
+
 machine step_array_iter(
     env: @mutable |bindings|::Environment,
     env_units: @mutable [u16],
@@ -2378,35 +2465,44 @@ machine step_array_iter(
                                                             }
                                                     }
                                                 },
-                                                |primitive|::Value::Function { .. } -> {
-                                                    $call_arg_count = arg_base + cb_argc;
-                                                    $frame = Frame::ArrayIter {
-                                                        parent: parent,
-                                                        base: base,
-                                                        mode: mode,
-                                                        arr_id: arr_id,
-                                                        out_id: out_id,
-                                                        out_len: out_len,
-                                                        callback: callback,
-                                                        has_this: has_this,
-                                                        this_arg: this_arg,
-                                                        pos: next_pos,
-                                                        len: len,
-                                                        cur_index: cur_index,
-                                                        cur_elem: cur_val,
-                                                        acc: acc,
-                                                        has_acc: has_acc,
-                                                        arg_base: arg_base
-                                                    };
-                                                    Step::SuspendKeepFrame {
-                                                        callee: callback,
-                                                        has_receiver: has_this,
-                                                        receiver: this_arg,
-                                                        arg_base: arg_base,
-                                                        argc: cb_argc,
-                                                        offset: offset
-                                                    }
-                                                },
+                                                |primitive|::Value::Function { .. } ->
+                                                    match unwrap_iter_callback(@env.heap, callback, has_this, this_arg, call_args, arg_base, cb_argc, 16) {
+                                                        IterCallback::Limit -> Step::Stop { result: Result::Limit },
+                                                        IterCallback::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                                        IterCallback::Ready { callee as eff_cb, has_receiver as eff_has, receiver as eff_this, argc as eff_argc } ->
+                                                            match (eff_cb in |primitive|::Value::Function) && eff_argc <= call_args.length - arg_base {
+                                                                true -> {
+                                                                    $call_arg_count = arg_base + eff_argc;
+                                                                    $frame = Frame::ArrayIter {
+                                                                        parent: parent,
+                                                                        base: base,
+                                                                        mode: mode,
+                                                                        arr_id: arr_id,
+                                                                        out_id: out_id,
+                                                                        out_len: out_len,
+                                                                        callback: callback,
+                                                                        has_this: has_this,
+                                                                        this_arg: this_arg,
+                                                                        pos: next_pos,
+                                                                        len: len,
+                                                                        cur_index: cur_index,
+                                                                        cur_elem: cur_val,
+                                                                        acc: acc,
+                                                                        has_acc: has_acc,
+                                                                        arg_base: arg_base
+                                                                    };
+                                                                    Step::SuspendKeepFrame {
+                                                                        callee: eff_cb,
+                                                                        has_receiver: eff_has,
+                                                                        receiver: eff_this,
+                                                                        arg_base: arg_base,
+                                                                        argc: eff_argc,
+                                                                        offset: offset
+                                                                    }
+                                                                },
+                                                                false -> Step::Stop { result: Result::Unsupported { offset: offset } }
+                                                            }
+                                                    },
                                                 _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
                                             }
                                         }
@@ -2614,6 +2710,441 @@ machine start_array_iter(
     step
 }
 
+machine shift_args_left(
+    call_args: @mutable [|primitive|::Value],
+    arg_base: u64,
+    count: u64,
+    index: u64
+)
+    requires arg_base <= call_args.length, count < call_args.length - arg_base, index <= count
+    terminates by count - index
+    reaches none
+{
+    let more: bool8 = index < count;
+    match more {
+        true -> {
+            let next_index: u64 = index + 1;
+            match next_index < call_args.length - arg_base {
+                true -> {
+                    call_args[arg_base + index] = call_args[arg_base + next_index];
+                },
+                false -> {}
+            }
+        },
+        false -> {}
+    };
+    transition more {
+        true -> shift_args_left(call_args, arg_base, count, index + 1),
+        false -> {}
+    }
+}
+
+machine shift_args_right(
+    call_args: @mutable [|primitive|::Value],
+    arg_base: u64,
+    shift: u64,
+    rem: u64
+)
+    requires arg_base <= call_args.length, shift <= call_args.length - arg_base, rem <= call_args.length - arg_base - shift
+    terminates by rem
+    reaches none
+{
+    let more: bool8 = rem > 0;
+    match more {
+        true -> {
+            let pos: u64 = rem - 1;
+            call_args[arg_base + pos + shift] = call_args[arg_base + pos];
+        },
+        false -> {}
+    };
+    transition more {
+        true -> shift_args_right(call_args, arg_base, shift, rem - 1),
+        false -> {}
+    }
+}
+
+machine copy_bound_into_args(
+    heap: @|heap|::Heap,
+    bound_start: u64,
+    count: u64,
+    call_args: @mutable [|primitive|::Value],
+    arg_base: u64,
+    index: u64
+)
+    requires arg_base <= call_args.length, count <= call_args.length - arg_base, index <= count
+    terminates by count - index
+    reaches none
+{
+    let more: bool8 = index < count;
+    match more {
+        true -> {
+            call_args[arg_base + index] = |heap|::func_bound_arg(heap, bound_start, index);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_bound_into_args(heap, bound_start, count, call_args, arg_base, index + 1),
+        false -> {}
+    }
+}
+
+machine unpack_apply_array(
+    heap: @|heap|::Heap,
+    arr_id: u64,
+    len: u64,
+    call_args: @mutable [|primitive|::Value],
+    arg_base: u64,
+    index: u64
+) -> SpreadAppend
+    requires arg_base <= call_args.length, len <= call_args.length - arg_base, index <= len
+    terminates by len - index
+    reaches none
+{
+    let res: SpreadAppend = match index == len {
+        true -> SpreadAppend::Ready { next_index: len },
+        false ->
+            match |heap|::array_get_elem(heap, arr_id, index) {
+                |heap|::ElemResult::Unsupported -> SpreadAppend::Unsupported,
+                |heap|::ElemResult::Ready { elem } -> {
+                    call_args[arg_base + index] = match elem.present {
+                        true -> elem.value,
+                        false -> |primitive|::Value::Undefined
+                    };
+                    unpack_apply_array(heap, arr_id, len, call_args, arg_base, index + 1)
+                }
+            }
+    };
+    res
+}
+
+machine unpack_apply_object(
+    heap: @|heap|::Heap,
+    obj_id: u64,
+    len: u64,
+    call_args: @mutable [|primitive|::Value],
+    arg_base: u64,
+    index: u64
+) -> SpreadAppend
+    requires arg_base <= call_args.length, len <= call_args.length - arg_base, index <= len
+    terminates by len - index
+    reaches none
+{
+    let res: SpreadAppend = match index == len {
+        true -> SpreadAppend::Ready { next_index: len },
+        false -> {
+            let empty_units: [u16; 1] = [0];
+            mutable kbuf: [u16; 32];
+            match |heap|::to_property_key(|primitive|::Value::Number { number: |float_operations|::F64::from_u64(index) }, @empty_units[..0], @mutable kbuf[..]) {
+                |heap|::KeyBufResult::Ready { count as klen } ->
+                    match klen <= kbuf.length {
+                        false -> SpreadAppend::Limit,
+                        true ->
+                            match |heap|::object_get(heap, obj_id, @kbuf[..klen]) {
+                                |heap|::ReadResult::Value { value as elem_val } -> {
+                                    call_args[arg_base + index] = elem_val;
+                                    unpack_apply_object(heap, obj_id, len, call_args, arg_base, index + 1)
+                                },
+                                |heap|::ReadResult::Unsupported -> SpreadAppend::Unsupported,
+                                |heap|::ReadResult::Limit -> SpreadAppend::Limit
+                            }
+                    },
+                |heap|::KeyBufResult::Unsupported -> SpreadAppend::Unsupported,
+                |heap|::KeyBufResult::Limit -> SpreadAppend::Limit
+            }
+        }
+    };
+    res
+}
+
+machine unpack_apply_list(
+    heap: @|heap|::Heap,
+    env_units: @[u16],
+    arg_list: |primitive|::Value,
+    call_args: @mutable [|primitive|::Value],
+    arg_base: u64
+) -> SpreadAppend
+    requires arg_base <= call_args.length
+    reaches none
+{
+    let res: SpreadAppend = match arg_list {
+        |primitive|::Value::Undefined -> SpreadAppend::Ready { next_index: 0 },
+        |primitive|::Value::Null -> SpreadAppend::Ready { next_index: 0 },
+        |primitive|::Value::Array { id as arr_id } ->
+            match |heap|::array_len_u64(heap, arr_id) {
+                |heap|::ArrayLenResult::Unsupported -> SpreadAppend::Unsupported,
+                |heap|::ArrayLenResult::Ready { length } ->
+                    match length > call_args.length - arg_base {
+                        true -> SpreadAppend::Limit,
+                        false -> unpack_apply_array(heap, arr_id, length, call_args, arg_base, 0)
+                    }
+            },
+        |primitive|::Value::Object { id as obj_id } -> {
+            mutable lk: [u16; 6];
+            lk[0] = 108;
+            lk[1] = 101;
+            lk[2] = 110;
+            lk[3] = 103;
+            lk[4] = 116;
+            lk[5] = 104;
+            match |heap|::object_get(heap, obj_id, @lk[..]) {
+                |heap|::ReadResult::Limit -> SpreadAppend::Limit,
+                |heap|::ReadResult::Unsupported -> SpreadAppend::Unsupported,
+                |heap|::ReadResult::Value { value as len_val } ->
+                    match len_val {
+                        |primitive|::Value::Undefined -> SpreadAppend::Ready { next_index: 0 },
+                        |primitive|::Value::Null -> SpreadAppend::Ready { next_index: 0 },
+                        _ ->
+                            match |heap|::parse_length_value(len_val, env_units) {
+                                |heap|::LengthValue::Invalid -> SpreadAppend::Unsupported,
+                                |heap|::LengthValue::Valid { length } ->
+                                    match length > call_args.length - arg_base {
+                                        true -> SpreadAppend::Limit,
+                                        false -> unpack_apply_object(heap, obj_id, length, call_args, arg_base, 0)
+                                    }
+                            }
+                    }
+            }
+        },
+        _ -> SpreadAppend::Unsupported
+    };
+    res
+}
+
+machine is_constructible_builtin(
+    kind: u8
+) -> bool8
+    reaches none
+{
+    kind == |primitive|::BUILTIN_OBJECT || kind == |primitive|::BUILTIN_ARRAY || kind == |primitive|::BUILTIN_REGEXP
+}
+
+machine dispatch_call_step(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    callee: |primitive|::Value,
+    has_receiver: bool8,
+    receiver: |primitive|::Value,
+    builtin: |builtins|::BuiltinKind,
+    is_new: bool8,
+    call_args: @mutable [|primitive|::Value],
+    call_arg_count: @mutable u64,
+    arg_base: u64,
+    argc: u64,
+    units: @mutable [u16],
+    cursor: @mutable u64,
+    base: u64,
+    offset: u64,
+    depth: u64
+) -> Step
+    terminates by depth
+    reaches none
+{
+    let is_fn_call: bool8 = !is_new && match callee {
+        |primitive|::Value::Builtin { kind } -> kind == |primitive|::BUILTIN_FN_CALL,
+        _ -> false
+    };
+    let is_fn_apply: bool8 = !is_new && match callee {
+        |primitive|::Value::Builtin { kind } -> kind == |primitive|::BUILTIN_FN_APPLY,
+        _ -> false
+    };
+    let is_bound_fn: bool8 = match callee {
+        |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } -> |heap|::func_is_bound(@env.heap, fn_id),
+        _ -> false
+    };
+    let step: Step = match {
+        depth == 0 || arg_base > call_args.length || argc > call_args.length - arg_base -> Step::Stop { result: Result::Limit },
+        is_fn_call ->
+            match !has_receiver {
+                true -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                false -> {
+                    let target_this: |primitive|::Value = match argc > 0 {
+                        true -> call_args[arg_base],
+                        false -> |primitive|::Value::Undefined
+                    };
+                    let next_argc: u64 = match argc > 0 {
+                        true -> {
+                            shift_args_left(call_args, arg_base, argc - 1, 0);
+                            argc - 1
+                        },
+                        false -> 0
+                    };
+                    $call_arg_count = arg_base + next_argc;
+                    let next_builtin: |builtins|::BuiltinKind = match receiver {
+                        |primitive|::Value::Builtin { kind as bk } -> |builtins|::builtin_to_call_kind(bk),
+                        _ -> |builtins|::BuiltinKind::None
+                    };
+                    dispatch_call_step(
+                        env,
+                        env_units,
+                        receiver,
+                        true,
+                        target_this,
+                        next_builtin,
+                        false,
+                        call_args,
+                        call_arg_count,
+                        arg_base,
+                        next_argc,
+                        units,
+                        cursor,
+                        base,
+                        offset,
+                        depth - 1
+                    )
+                }
+            },
+        is_fn_apply ->
+            match !has_receiver {
+                true -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                false -> {
+                    let target_this: |primitive|::Value = match argc > 0 {
+                        true -> call_args[arg_base],
+                        false -> |primitive|::Value::Undefined
+                    };
+                    let arg_list: |primitive|::Value = match argc > 1 && 1 < call_args.length - arg_base {
+                        true -> call_args[arg_base + 1],
+                        false -> |primitive|::Value::Undefined
+                    };
+                    match unpack_apply_list(@env.heap, @env_units[..], arg_list, call_args, arg_base) {
+                        SpreadAppend::Limit -> Step::Stop { result: Result::Limit },
+                        SpreadAppend::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                        SpreadAppend::Ready { next_index as next_argc } ->
+                            match next_argc > call_args.length - arg_base {
+                                true -> Step::Stop { result: Result::Limit },
+                                false -> {
+                                    $call_arg_count = arg_base + next_argc;
+                                    let next_builtin: |builtins|::BuiltinKind = match receiver {
+                                        |primitive|::Value::Builtin { kind as bk } -> |builtins|::builtin_to_call_kind(bk),
+                                        _ -> |builtins|::BuiltinKind::None
+                                    };
+                                    dispatch_call_step(
+                                        env,
+                                        env_units,
+                                        receiver,
+                                        true,
+                                        target_this,
+                                        next_builtin,
+                                        false,
+                                        call_args,
+                                        call_arg_count,
+                                        arg_base,
+                                        next_argc,
+                                        units,
+                                        cursor,
+                                        base,
+                                        offset,
+                                        depth - 1
+                                    )
+                                }
+                            }
+                    }
+                }
+            },
+        is_bound_fn ->
+            match callee {
+                |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } -> {
+                    let meta: |heap|::FuncMeta = |heap|::func_meta(@env.heap, fn_id);
+                    let bcount: u64 = meta.bound_arg_count;
+                    match bcount > call_args.length - arg_base || argc > call_args.length - arg_base - bcount {
+                        true -> Step::Stop { result: Result::Limit },
+                        false -> {
+                            shift_args_right(call_args, arg_base, bcount, argc);
+                            copy_bound_into_args(@env.heap, meta.bound_arg_start, bcount, call_args, arg_base, 0);
+                            let next_argc: u64 = argc + bcount;
+                            $call_arg_count = arg_base + next_argc;
+                            let next_builtin: |builtins|::BuiltinKind = match meta.target_fn {
+                                |primitive|::Value::Builtin { kind as bk } -> |builtins|::builtin_to_call_kind(bk),
+                                _ -> |builtins|::BuiltinKind::None
+                            };
+                            let next_has_recv: bool8 = !is_new;
+                            let next_recv: |primitive|::Value = match is_new {
+                                true -> |primitive|::Value::Undefined,
+                                false -> meta.bound_this
+                            };
+                            dispatch_call_step(
+                                env,
+                                env_units,
+                                meta.target_fn,
+                                next_has_recv,
+                                next_recv,
+                                next_builtin,
+                                is_new,
+                                call_args,
+                                call_arg_count,
+                                arg_base,
+                                next_argc,
+                                units,
+                                cursor,
+                                base,
+                                offset,
+                                depth - 1
+                            )
+                        }
+                    }
+                },
+                _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
+            },
+        is_new ->
+            match callee {
+                |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } ->
+                    match |heap|::func_is_arrow(@env.heap, fn_id) {
+                        true -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                        false ->
+                            Step::SuspendCall {
+                                callee: callee,
+                                has_receiver: false,
+                                receiver: |primitive|::Value::Undefined,
+                                is_construct: true,
+                                arg_base: arg_base,
+                                argc: argc,
+                                offset: offset
+                            }
+                    },
+                |primitive|::Value::Builtin { kind as bk } ->
+                    match is_constructible_builtin(bk) && !(builtin in |builtins|::BuiltinKind::None) {
+                        false -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                        true -> {
+                            $call_arg_count = arg_base;
+                            match |builtins|::invoke (
+                                    builtin,
+                                    |primitive|::Value::Undefined,
+                                    @call_args[arg_base..arg_base + argc],
+                                    env,
+                                    env_units,
+                                    units,
+                                    cursor,
+                                    base
+                                ) {
+                                |builtins|::CallResult::Value { value as res } -> Step::Return { value: res },
+                                |builtins|::CallResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                |builtins|::CallResult::Limit -> Step::Stop { result: Result::Limit }
+                            }
+                        }
+                    },
+                _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
+            },
+        builtin in |builtins|::BuiltinKind::None ->
+            Step::SuspendCall {
+                callee: callee,
+                has_receiver: has_receiver,
+                receiver: receiver,
+                is_construct: false,
+                arg_base: arg_base,
+                argc: argc,
+                offset: offset
+            },
+        _ -> {
+            $call_arg_count = arg_base;
+            match |builtins|::invoke (builtin, receiver, @call_args[arg_base..arg_base + argc], env, env_units, units, cursor, base) {
+                |builtins|::CallResult::Value { value as res } -> Step::Return { value: res },
+                |builtins|::CallResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                |builtins|::CallResult::Limit -> Step::Stop { result: Result::Limit }
+            }
+        }
+    };
+    step
+}
+
 machine finish_call_step(
     env: @mutable |bindings|::Environment,
     env_units: @mutable [u16],
@@ -2621,7 +3152,8 @@ machine finish_call_step(
     has_receiver: bool8,
     receiver: |primitive|::Value,
     builtin: |builtins|::BuiltinKind,
-    call_args: @[|primitive|::Value],
+    is_new: bool8,
+    call_args: @mutable [|primitive|::Value],
     call_arg_count: @mutable u64,
     arg_base: u64,
     argc: u64,
@@ -2632,29 +3164,24 @@ machine finish_call_step(
 ) -> Step
     reaches none
 {
-    let step: Step = match builtin in |builtins|::BuiltinKind::None {
-        true -> Step::SuspendCall {
-                callee: callee,
-                has_receiver: has_receiver,
-                receiver: receiver,
-                arg_base: arg_base,
-                argc: argc,
-                offset: offset
-            },
-        false ->
-            match arg_base <= call_args.length && argc <= call_args.length - arg_base {
-                false -> Step::Stop { result: Result::Limit },
-                true -> {
-                    $call_arg_count = arg_base;
-                    match |builtins|::invoke (builtin, receiver, @call_args[arg_base..arg_base + argc], env, env_units, units, cursor, base) {
-                        |builtins|::CallResult::Value { value as res } -> Step::Return { value: res },
-                        |builtins|::CallResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
-                        |builtins|::CallResult::Limit -> Step::Stop { result: Result::Limit }
-                    }
-                }
-            }
-    };
-    step
+    dispatch_call_step(
+        env,
+        env_units,
+        callee,
+        has_receiver,
+        receiver,
+        builtin,
+        is_new,
+        call_args,
+        call_arg_count,
+        arg_base,
+        argc,
+        units,
+        cursor,
+        base,
+        offset,
+        16
+    )
 }
 
 machine start_call_args(
@@ -2669,8 +3196,9 @@ machine start_call_args(
     has_receiver: bool8,
     receiver: |primitive|::Value,
     builtin: |builtins|::BuiltinKind,
+    is_new: bool8,
     frame: @mutable Frame,
-    call_args: @[|primitive|::Value],
+    call_args: @mutable [|primitive|::Value],
     call_arg_count: @mutable u64,
     units: @mutable [u16],
     cursor: @mutable u64,
@@ -2681,7 +3209,24 @@ machine start_call_args(
 {
     $cursor = base;
     let step: Step = match argc == 0 {
-        true -> finish_call_step(env, env_units, callee, has_receiver, receiver, builtin, call_args, call_arg_count, arg_base, 0, units, cursor, base, offset),
+        true ->
+            finish_call_step(
+                env,
+                env_units,
+                callee,
+                has_receiver,
+                receiver,
+                builtin,
+                is_new,
+                call_args,
+                call_arg_count,
+                arg_base,
+                0,
+                units,
+                cursor,
+                base,
+                offset
+            ),
         false -> {
             let next_idx: u64 = child_root(nodes, index - 1, argc - 1);
             match next_idx < index {
@@ -2699,6 +3244,7 @@ machine start_call_args(
                                         argc: argc,
                                         written_argc: 0,
                                         is_spread: true,
+                                        is_new: is_new,
                                         callee: callee,
                                         arg_base: arg_base,
                                         has_receiver: has_receiver,
@@ -2716,6 +3262,7 @@ machine start_call_args(
                                 argc: argc,
                                 written_argc: 0,
                                 is_spread: false,
+                                is_new: is_new,
                                 callee: callee,
                                 arg_base: arg_base,
                                 has_receiver: has_receiver,
@@ -2731,6 +3278,145 @@ machine start_call_args(
     step
 }
 
+machine read_function_prop(
+    env: @mutable |bindings|::Environment,
+    fn_val: |primitive|::Value,
+    key: @[u16],
+    offset: u64
+) -> Step
+    reaches none
+{
+    let step: Step = match {
+        |heap|::units_eq_ascii(key, "prototype", 0) ->
+            match |heap|::get_or_init_func_proto(@mutable env.heap, fn_val) {
+                |heap|::ReadResult::Value { value as pv } -> Step::Return { value: pv },
+                |heap|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                |heap|::ReadResult::Limit -> Step::Stop { result: Result::Limit }
+            },
+        |heap|::units_eq_ascii(key, "call", 0) -> Step::Return {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_FN_CALL }
+            },
+        |heap|::units_eq_ascii(key, "apply", 0) -> Step::Return {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_FN_APPLY }
+            },
+        |heap|::units_eq_ascii(key, "bind", 0) -> Step::Return {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_FN_BIND }
+            },
+        |heap|::units_eq_ascii(key, "hasOwnProperty", 0) -> Step::Return {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_OBJ_PROTO_HAS_OWN }
+            },
+        |heap|::units_eq_ascii(key, "isPrototypeOf", 0) ->
+            Step::Return {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_OBJ_PROTO_IS_PROTO_OF }
+            },
+        |heap|::units_eq_ascii(key, "constructor", 0) -> Step::Return {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_FUNCTION }
+            },
+        _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
+    };
+    step
+}
+
+machine unwrap_bound_target(
+    heap: @|heap|::Heap,
+    fn_val: |primitive|::Value,
+    depth: u64
+) -> |primitive|::Value
+    terminates by depth
+    reaches none
+{
+    let target: |primitive|::Value = match depth == 0 {
+        true -> |primitive|::Value::Unsupported,
+        false ->
+            match fn_val {
+                |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } ->
+                    match |heap|::func_is_bound(heap, fn_id) {
+                        true -> unwrap_bound_target(heap, |heap|::func_meta(heap, fn_id).target_fn, depth - 1),
+                        false -> fn_val
+                    },
+                _ -> fn_val
+            }
+    };
+    target
+}
+
+// ECMA-262 section 13.10.2 InstanceofOperator / section 7.3.21 OrdinaryHasInstance.
+machine eval_instanceof(
+    env: @mutable |bindings|::Environment,
+    left: |primitive|::Value,
+    right: |primitive|::Value,
+    offset: u64
+) -> Step
+    reaches none
+{
+    let unwrapped: |primitive|::Value = unwrap_bound_target(@env.heap, right, 16);
+    let rhs_callable: bool8 = match unwrapped {
+        |primitive|::Value::Function { .. } -> true,
+        |primitive|::Value::Builtin { kind } -> !|primitive|::is_builtin_object(kind),
+        _ -> false
+    };
+    let lhs_is_obj: bool8 = (left in |primitive|::Value::Object) || (left in |primitive|::Value::Array) || (left in |primitive|::Value::Function)
+        || (left in |primitive|::Value::RegExp) || (left in |primitive|::Value::Builtin);
+    let step: Step = match {
+        !rhs_callable -> Step::Stop { result: Result::Unsupported { offset: offset } },
+        !lhs_is_obj -> Step::Return { value: |primitive|::Value::Boolean { flag: false } },
+        _ ->
+            match unwrapped {
+                |primitive|::Value::Builtin { kind } ->
+                    match kind {
+                        4 ->
+                            Step::Return {
+                                value: |primitive|::Value::Boolean {
+                                    flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::ObjectProto, left)
+                                }
+                            },
+                        3 ->
+                            Step::Return {
+                                value: |primitive|::Value::Boolean {
+                                    flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::ArrayProto, left)
+                                }
+                            },
+                        89 ->
+                            Step::Return {
+                                value: |primitive|::Value::Boolean {
+                                    flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::FunctionProto, left)
+                                }
+                            },
+                        10 ->
+                            Step::Return {
+                                value: |primitive|::Value::Boolean {
+                                    flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::RegExpProto, left)
+                                }
+                            },
+                        _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
+                    },
+                |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } ->
+                    match |heap|::func_is_arrow(@env.heap, fn_id) {
+                        true -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                        false ->
+                            match |heap|::get_or_init_func_proto(@mutable env.heap, unwrapped) {
+                                |heap|::ReadResult::Limit -> Step::Stop { result: Result::Limit },
+                                |heap|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                |heap|::ReadResult::Value { value as proto_val } ->
+                                    match |heap|::value_to_proto(proto_val) {
+                                        |heap|::ProtoResult::Ready { proto } ->
+                                            match proto in |heap|::Proto::Null {
+                                                true -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                                false ->
+                                                    Step::Return {
+                                                        value: |primitive|::Value::Boolean { flag: |heap|::is_prototype_in_chain(@env.heap, proto, left) }
+                                                    }
+                                            },
+                                        |heap|::ProtoResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } }
+                                    }
+                            }
+                    },
+                _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
+            }
+    };
+    step
+}
+
 machine resolve_method_call(
     env: @mutable |bindings|::Environment,
     env_units: @mutable [u16],
@@ -2739,12 +3425,13 @@ machine resolve_method_call(
     base: u64,
     argc: u64,
     arg_base: u64,
+    is_new: bool8,
     saved_recv: |primitive|::Value,
     key: @[u16],
     has_arr_index: bool8,
     arr_index: u64,
     frame: @mutable Frame,
-    call_args: @[|primitive|::Value],
+    call_args: @mutable [|primitive|::Value],
     call_arg_count: @mutable u64,
     units: @mutable [u16],
     cursor: @mutable u64,
@@ -2773,6 +3460,7 @@ machine resolve_method_call(
                         true,
                         saved_recv,
                         call_builtin,
+                        is_new,
                         frame,
                         call_args,
                         call_arg_count,
@@ -2784,11 +3472,42 @@ machine resolve_method_call(
                 |heap|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
                 |heap|::ReadResult::Limit -> Step::Stop { result: Result::Limit }
             },
+        |primitive|::Value::Function { .. } ->
+            match read_function_prop(env, saved_recv, key, offset) {
+                Step::Return { value as fn_val } -> {
+                    let call_builtin: |builtins|::BuiltinKind = match fn_val {
+                        |primitive|::Value::Builtin { kind as bk } -> |builtins|::builtin_to_call_kind(bk),
+                        _ -> |builtins|::BuiltinKind::None
+                    };
+                    start_call_args(
+                        env,
+                        env_units,
+                        nodes,
+                        index,
+                        base,
+                        argc,
+                        arg_base,
+                        fn_val,
+                        true,
+                        saved_recv,
+                        call_builtin,
+                        is_new,
+                        frame,
+                        call_args,
+                        call_arg_count,
+                        units,
+                        cursor,
+                        offset
+                    )
+                },
+                other -> other
+            },
         |primitive|::Value::Builtin { kind as ns_kind } ->
             match |builtins|::read_builtin_prop(ns_kind, key) {
                 |primitive|::Value::Builtin { kind as fn_kind } -> {
                     let call_builtin: |builtins|::BuiltinKind = |builtins|::builtin_to_call_kind(fn_kind);
-                    match !(call_builtin in |builtins|::BuiltinKind::None) {
+                    let is_meta_call: bool8 = fn_kind == |primitive|::BUILTIN_FN_CALL || fn_kind == |primitive|::BUILTIN_FN_APPLY;
+                    match !(call_builtin in |builtins|::BuiltinKind::None) || is_meta_call {
                         true ->
                             start_call_args(
                                 env,
@@ -2798,10 +3517,11 @@ machine resolve_method_call(
                                 base,
                                 argc,
                                 arg_base,
-                                |primitive|::Value::Undefined,
+                                |primitive|::Value::Builtin { kind: fn_kind },
                                 true,
                                 saved_recv,
                                 call_builtin,
+                                is_new,
                                 frame,
                                 call_args,
                                 call_arg_count,
@@ -2815,7 +3535,16 @@ machine resolve_method_call(
                 _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
             },
         |primitive|::Value::Array { id } -> {
-            let builtin: |builtins|::BuiltinKind = |builtins|::match_array_method(key);
+            let arr_builtin: |builtins|::BuiltinKind = |builtins|::match_array_method(key);
+            let builtin: |builtins|::BuiltinKind = match arr_builtin in |builtins|::BuiltinKind::None {
+                false -> arr_builtin,
+                true ->
+                    match {
+                        |heap|::units_eq_ascii(key, "hasOwnProperty", 0) -> |builtins|::BuiltinKind::ObjProtoHasOwn,
+                        |heap|::units_eq_ascii(key, "isPrototypeOf", 0) -> |builtins|::BuiltinKind::ObjProtoIsPrototypeOf,
+                        _ -> |builtins|::BuiltinKind::None
+                    }
+            };
             match !(builtin in |builtins|::BuiltinKind::None) {
                 true ->
                     start_call_args(
@@ -2830,6 +3559,7 @@ machine resolve_method_call(
                         true,
                         saved_recv,
                         builtin,
+                        is_new,
                         frame,
                         call_args,
                         call_arg_count,
@@ -2858,6 +3588,7 @@ machine resolve_method_call(
                                         true,
                                         saved_recv,
                                         call_builtin,
+                                        is_new,
                                         frame,
                                         call_args,
                                         call_arg_count,
@@ -2889,6 +3620,7 @@ machine resolve_method_call(
                         true,
                         saved_recv,
                         builtin,
+                        is_new,
                         frame,
                         call_args,
                         call_arg_count,
@@ -2900,7 +3632,16 @@ machine resolve_method_call(
             }
         },
         |primitive|::Value::RegExp { id as _ } -> {
-            let builtin: |builtins|::BuiltinKind = |builtins|::match_regexp_method(key);
+            let re_builtin: |builtins|::BuiltinKind = |builtins|::match_regexp_method(key);
+            let builtin: |builtins|::BuiltinKind = match re_builtin in |builtins|::BuiltinKind::None {
+                false -> re_builtin,
+                true ->
+                    match {
+                        |heap|::units_eq_ascii(key, "hasOwnProperty", 0) -> |builtins|::BuiltinKind::ObjProtoHasOwn,
+                        |heap|::units_eq_ascii(key, "isPrototypeOf", 0) -> |builtins|::BuiltinKind::ObjProtoIsPrototypeOf,
+                        _ -> |builtins|::BuiltinKind::None
+                    }
+            };
             match !(builtin in |builtins|::BuiltinKind::None) {
                 true ->
                     start_call_args(
@@ -2915,6 +3656,7 @@ machine resolve_method_call(
                         true,
                         saved_recv,
                         builtin,
+                        is_new,
                         frame,
                         call_args,
                         call_arg_count,
@@ -5225,6 +5967,7 @@ machine resume<const Read: |text|::Decode>(
         Frame::ObjectSpread { parent,.. } -> parent,
         Frame::ObjAssignRhs { parent,.. } -> parent,
         Frame::RegExpAssignRhs { parent,.. } -> parent,
+        Frame::FuncProtoAssignRhs { parent,.. } -> parent,
         Frame::DeleteIndexObj { parent,.. } -> parent,
         Frame::DeleteIndexKey { parent,.. } -> parent,
         Frame::UpdateObj { parent,.. } -> parent,
@@ -5654,6 +6397,21 @@ machine resume<const Read: |text|::Decode>(
                                             }
                                     }
                                 },
+                                |primitive|::Value::Function { .. } -> {
+                                    mutable kbuf: [u16; 64];
+                                    match |heap|::to_property_key(value, @units[..], @mutable kbuf[..]) {
+                                        |heap|::KeyBufResult::Limit -> limit,
+                                        |heap|::KeyBufResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                        |heap|::KeyBufResult::Ready { count as klen } ->
+                                            match klen > kbuf.length {
+                                                true -> limit,
+                                                false -> {
+                                                    $cursor = base;
+                                                    read_function_prop(env, obj, @kbuf[..klen], node.start)
+                                                }
+                                            }
+                                    }
+                                },
                                 |primitive|::Value::Builtin { kind as bk } -> {
                                     mutable kbuf: [u16; 64];
                                     match |heap|::to_property_key(value, @units[..], @mutable kbuf[..]) {
@@ -5849,6 +6607,46 @@ machine resume<const Read: |text|::Decode>(
                                             }
                                     }
                                 },
+                                |primitive|::Value::Function { pc as _, env_id as _, id } -> {
+                                    $cursor = base;
+                                    match is_index {
+                                        true ->
+                                            match lhs_node == 0 || lhs_node >= index {
+                                                true -> limit,
+                                                false -> {
+                                                    $frame = Frame::PropAssignKey { parent: index, base: base, obj: value, lhs_node: lhs_node };
+                                                    Step::Enter { index: lhs_node - 1 }
+                                                }
+                                            },
+                                        false ->
+                                            match lhs_node >= nodes.length {
+                                                true -> limit,
+                                                false -> {
+                                                    let lhs: |tree|::Node = nodes[lhs_node];
+                                                    match lhs.start > lhs.stop || lhs.stop > source.length {
+                                                        true -> limit,
+                                                        false -> {
+                                                            mutable kbuf: [u16; 64];
+                                                            match decode_member_key(@source[lhs.start..lhs.stop], @mutable kbuf[..]) {
+                                                                |heap|::KeyBufResult::Limit -> limit,
+                                                                |heap|::KeyBufResult::Unsupported ->
+                                                                    Step::Stop { result: Result::Unsupported { offset: lhs.start } },
+                                                                |heap|::KeyBufResult::Ready { count as klen } ->
+                                                                    match {
+                                                                        klen > kbuf.length -> limit,
+                                                                        op == "=" && |heap|::units_eq_ascii(@kbuf[..klen], "prototype", 0) -> {
+                                                                            $frame = Frame::FuncProtoAssignRhs { parent: index, base: base, fn_id: id };
+                                                                            Step::Enter { index: index - 1 }
+                                                                        },
+                                                                        _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
+                                                                    }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                    }
+                                },
                                 |primitive|::Value::RegExp { id } -> {
                                     $cursor = base;
                                     match is_index {
@@ -5938,6 +6736,23 @@ machine resume<const Read: |text|::Decode>(
                                             }
                                     }
                                 },
+                                |primitive|::Value::Function { pc as _, env_id as _, id } -> {
+                                    mutable kbuf: [u16; 64];
+                                    match |heap|::to_property_key(value, @units[..], @mutable kbuf[..]) {
+                                        |heap|::KeyBufResult::Limit -> limit,
+                                        |heap|::KeyBufResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                        |heap|::KeyBufResult::Ready { count as klen } ->
+                                            match {
+                                                klen > kbuf.length -> limit,
+                                                op == "=" && |heap|::units_eq_ascii(@kbuf[..klen], "prototype", 0) -> {
+                                                    $cursor = base;
+                                                    $frame = Frame::FuncProtoAssignRhs { parent: index, base: base, fn_id: id };
+                                                    Step::Enter { index: index - 1 }
+                                                },
+                                                _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
+                                            }
+                                    }
+                                },
                                 |primitive|::Value::RegExp { id } -> {
                                     mutable kbuf: [u16; 64];
                                     match |heap|::to_property_key(value, @units[..], @mutable kbuf[..]) {
@@ -5987,7 +6802,21 @@ machine resume<const Read: |text|::Decode>(
                                 |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
                                 |heap|::Outcome::Limit -> limit
                             },
-                        Frame::CallMethodObj { parent as _, base, argc, arg_base, is_index, callee_node } ->
+                        Frame::FuncProtoAssignRhs { parent as _, base, fn_id } ->
+                            match |bindings|::save_value(env, env_units, value, @units[..]) {
+                                |bindings|::ReadResult::Limit -> limit,
+                                |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                |bindings|::ReadResult::Value { value as saved_val } ->
+                                    match |heap|::set_func_proto(@mutable env.heap, fn_id, saved_val) {
+                                        |heap|::Outcome::Ready -> {
+                                            $cursor = base;
+                                            Step::Return { value: value }
+                                        },
+                                        |heap|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                        |heap|::Outcome::Limit -> limit
+                                    }
+                            },
+                        Frame::CallMethodObj { parent as _, base, argc, arg_base, is_index, is_new, callee_node } ->
                             match |bindings|::save_value(env, env_units, value, @units[..]) {
                                 |bindings|::ReadResult::Limit -> limit,
                                 |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
@@ -6003,6 +6832,7 @@ machine resume<const Read: |text|::Decode>(
                                                         base: base,
                                                         argc: argc,
                                                         arg_base: arg_base,
+                                                        is_new: is_new,
                                                         receiver: saved_recv
                                                     };
                                                     Step::Enter { index: callee_node - 1 }
@@ -6033,12 +6863,13 @@ machine resume<const Read: |text|::Decode>(
                                                                                 base,
                                                                                 argc,
                                                                                 arg_base,
+                                                                                is_new,
                                                                                 saved_recv,
                                                                                 @kbuf[..klen],
                                                                                 false,
                                                                                 0,
                                                                                 frame,
-                                                                                @call_args[..],
+                                                                                call_args,
                                                                                 call_arg_count,
                                                                                 units,
                                                                                 cursor,
@@ -6053,7 +6884,7 @@ machine resume<const Read: |text|::Decode>(
                                     }
                                 }
                             },
-                        Frame::CallMethodKey { parent as _, base, argc, arg_base, receiver } -> {
+                        Frame::CallMethodKey { parent as _, base, argc, arg_base, is_new, receiver } -> {
                             mutable kbuf: [u16; 64];
                             let arr_key: |heap|::KeyKind = |heap|::classify_key(value, @units[..]);
                             let has_arr_index: bool8 = arr_key in |heap|::KeyKind::Index;
@@ -6077,12 +6908,13 @@ machine resume<const Read: |text|::Decode>(
                                                 base,
                                                 argc,
                                                 arg_base,
+                                                is_new,
                                                 receiver,
                                                 @kbuf[..klen],
                                                 has_arr_index,
                                                 arr_index,
                                                 frame,
-                                                @call_args[..],
+                                                call_args,
                                                 call_arg_count,
                                                 units,
                                                 cursor,
@@ -6092,7 +6924,7 @@ machine resume<const Read: |text|::Decode>(
                                     }
                             }
                         },
-                        Frame::Call { parent as _, base, arg_index, argc, written_argc, is_spread, callee, arg_base, has_receiver, receiver, builtin } ->
+                        Frame::Call { parent as _, base, arg_index, argc, written_argc, is_spread, is_new, callee, arg_base, has_receiver, receiver, builtin } ->
                             match {
                                 arg_index == 0 -> {
                                     let call_builtin: |builtins|::BuiltinKind = match value {
@@ -6111,8 +6943,9 @@ machine resume<const Read: |text|::Decode>(
                                         false,
                                         |primitive|::Value::Undefined,
                                         call_builtin,
+                                        is_new,
                                         frame,
-                                        @call_args[..],
+                                        call_args,
                                         call_arg_count,
                                         units,
                                         cursor,
@@ -6165,6 +6998,7 @@ machine resume<const Read: |text|::Decode>(
                                                                                         argc: argc,
                                                                                         written_argc: next_written,
                                                                                         is_spread: true,
+                                                                                        is_new: is_new,
                                                                                         callee: callee,
                                                                                         arg_base: arg_base,
                                                                                         has_receiver: has_receiver,
@@ -6182,6 +7016,7 @@ machine resume<const Read: |text|::Decode>(
                                                                                 argc: argc,
                                                                                 written_argc: next_written,
                                                                                 is_spread: false,
+                                                                                is_new: is_new,
                                                                                 callee: callee,
                                                                                 arg_base: arg_base,
                                                                                 has_receiver: has_receiver,
@@ -6194,7 +7029,7 @@ machine resume<const Read: |text|::Decode>(
                                                             }
                                                         },
                                                         false ->
-                                                            match |builtins|::is_array_iter(builtin) {
+                                                            match !is_new && |builtins|::is_array_iter(builtin) {
                                                                 true ->
                                                                     start_array_iter(
                                                                         env,
@@ -6220,7 +7055,8 @@ machine resume<const Read: |text|::Decode>(
                                                                         has_receiver,
                                                                         receiver,
                                                                         builtin,
-                                                                        @call_args[..],
+                                                                        is_new,
+                                                                        call_args,
                                                                         call_arg_count,
                                                                         arg_base,
                                                                         next_written,
@@ -6303,8 +7139,12 @@ machine resume<const Read: |text|::Decode>(
                             }
                         },
                         Frame::Second { base, left,.. } ->
-                            match op == "in" {
-                                true ->
+                            match {
+                                op == "instanceof" -> {
+                                    $cursor = base;
+                                    eval_instanceof(env, left, value, node.start)
+                                },
+                                op == "in" ->
                                     match value {
                                         |primitive|::Value::Object { id } -> {
                                             mutable kbuf: [u16; 64];
@@ -6362,7 +7202,7 @@ machine resume<const Read: |text|::Decode>(
                                             },
                                         _ -> Step::Stop { result: Result::Unsupported { offset: node.start } }
                                     },
-                                false -> binary(op, left, value, units, cursor, base, node.start)
+                                _ -> binary(op, left, value, units, cursor, base, node.start)
                             },
                         Frame::First { base,.. } ->
                             match {
@@ -6380,6 +7220,21 @@ machine resume<const Read: |text|::Decode>(
                                                         false -> {
                                                             $cursor = base;
                                                             read_object_prop(env, @env_units[..], id, @kbuf[..klen], units, cursor, node.start)
+                                                        }
+                                                    }
+                                            }
+                                        },
+                                        |primitive|::Value::Function { .. } -> {
+                                            mutable kbuf: [u16; 64];
+                                            match decode_member_key(op, @mutable kbuf[..]) {
+                                                |heap|::KeyBufResult::Limit -> limit,
+                                                |heap|::KeyBufResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
+                                                |heap|::KeyBufResult::Ready { count as klen } ->
+                                                    match klen > kbuf.length {
+                                                        true -> limit,
+                                                        false -> {
+                                                            $cursor = base;
+                                                            read_function_prop(env, value, @kbuf[..klen], node.start)
                                                         }
                                                     }
                                             }
@@ -6561,11 +7416,12 @@ machine run<const Read: |text|::Decode>(
                         Result::Unsupported { offset } -> StepResult::Unsupported { offset: offset },
                         Result::Limit -> StepResult::Limit
                     },
-                Step::SuspendCall { callee, has_receiver, receiver, arg_base, argc, offset } ->
+                Step::SuspendCall { callee, has_receiver, receiver, is_construct, arg_base, argc, offset } ->
                     StepResult::Call {
                         callee: callee,
                         has_receiver: has_receiver,
                         receiver: receiver,
+                        is_construct: is_construct,
                         arg_base: arg_base,
                         argc: argc,
                         node_count: nodes.length,
@@ -6578,6 +7434,7 @@ machine run<const Read: |text|::Decode>(
                         callee: callee,
                         has_receiver: has_receiver,
                         receiver: receiver,
+                        is_construct: false,
                         arg_base: arg_base,
                         argc: argc,
                         node_count: nodes.length,

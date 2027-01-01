@@ -23,6 +23,7 @@ public data Form [copy] {
     case Assign;
     case Spread;
     case Call(argc: u64);
+    case New(argc: u64);
 }
 
 public data Node [copy] {
@@ -37,7 +38,8 @@ public data Node [copy] {
 public data Operator [copy] {
     case Group;
     case Template(first: u64, count: u64);
-    case Call(first: u64, argc: u64);
+    case Call(first: u64, argc: u64, is_new: bool8);
+    case New;
     case Array(first: u64, count: u64);
     case Object(first: u64, count: u64);
     case PropStatic(first: u64);
@@ -281,7 +283,7 @@ machine in_template_expr_at(
             match state.pending[depth - 1].kind {
                 Operator::Template { first as _, count as _ } -> true,
                 Operator::Group -> false,
-                Operator::Call { first as _, argc as _ } -> false,
+                Operator::Call { first as _, argc as _, is_new as _ } -> false,
                 Operator::Array { first as _, count as _ } -> false,
                 Operator::Object { first as _, count as _ } -> false,
                 Operator::ComputedKey { first as _ } -> false,
@@ -589,16 +591,29 @@ public machine open_call(
 {
     let n: u64 = state.count;
     let depth: u64 = state.depth;
-    let ok: bool8 = match n > 0 && n <= nodes.length && depth < state.pending.length {
+    let ok: bool8 = match n > 0 && n <= nodes.length && depth <= state.pending.length {
         true -> {
             let first: u64 = nodes[n - 1].first;
-            state.pending[depth] = Pending {
-                kind: Operator::Call { first: first, argc: 0 },
-                start: start,
-                stop: stop
-            };
-            state.depth = depth + 1;
-            true
+            let attach_new: bool8 = depth > 0 && (state.pending[depth - 1].kind in Operator::New);
+            match attach_new {
+                true -> {
+                    state.pending[depth - 1].kind = Operator::Call { first: first, argc: 0, is_new: true };
+                    true
+                },
+                false ->
+                    match depth < state.pending.length {
+                        true -> {
+                            state.pending[depth] = Pending {
+                                kind: Operator::Call { first: first, argc: 0, is_new: false },
+                                start: start,
+                                stop: stop
+                            };
+                            state.depth = depth + 1;
+                            true
+                        },
+                        false -> false
+                    }
+            }
         },
         false -> false
     };
@@ -617,9 +632,12 @@ public machine close_empty_call(
         true -> {
             let top: Pending = state.pending[depth - 1];
             match top.kind {
-                Operator::Call { first, argc } -> {
+                Operator::Call { first, argc, is_new } -> {
                     nodes[n] = Node {
-                        form: Form::Call { argc: argc },
+                        form: match is_new {
+                            true -> Form::New { argc: argc },
+                            false -> Form::Call { argc: argc }
+                        },
                         start: top.start,
                         stop: top.stop,
                         first: first
@@ -647,10 +665,10 @@ public machine push_comma(
     let ok: bool8 = match depth > 0 && depth <= state.pending.length {
         true ->
             match state.pending[depth - 1].kind {
-                Operator::Call { first, argc } ->
+                Operator::Call { first, argc, is_new } ->
                     match argc < 0xffffffffffffffff {
                         true -> {
-                            state.pending[depth - 1].kind = Operator::Call { first: first, argc: argc + 1 };
+                            state.pending[depth - 1].kind = Operator::Call { first: first, argc: argc + 1, is_new: is_new };
                             true
                         },
                         false -> false
@@ -691,15 +709,17 @@ machine emit(
     };
     let update_prefix: bool8 = op.kind in Operator::UpdatePrefix;
     let spread: bool8 = op.kind in Operator::Spread;
+    let bare_new: bool8 = op.kind in Operator::New;
     let ok: bool8 = match {
         n == 0 || n >= nodes.length -> false,
         _ -> {
             let right: u64 = nodes[n - 1].first;
             match {
                 right >= n -> false,
-                unary || update_prefix || spread -> {
+                unary || update_prefix || spread || bare_new -> {
                     nodes[n] = Node {
                         form: match {
+                            bare_new -> Form::New { argc: 0 },
                             spread -> Form::Spread,
                             update_prefix -> Form::UpdatePrefix,
                             _ -> Form::Prefix
@@ -811,11 +831,14 @@ public machine reduce(
                     match incoming {
                         Boundary::Close ->
                             match top.kind {
-                                Operator::Call { first, argc } ->
+                                Operator::Call { first, argc, is_new } ->
                                     match n < nodes.length && argc < 0xffffffffffffffff {
                                         true -> {
                                             nodes[n] = Node {
-                                                form: Form::Call { argc: argc + 1 },
+                                                form: match is_new {
+                                                    true -> Form::New { argc: argc + 1 },
+                                                    false -> Form::Call { argc: argc + 1 }
+                                                },
                                                 start: top.start,
                                                 stop: top.stop,
                                                 first: first
