@@ -7,6 +7,7 @@ use {chromatic_engine}/subsystems/text/outlines.omg;
 use {chromatic_engine}/subsystems/text/scan.omg;
 use {chromatic_engine}/subsystems/graphics/ink.omg;
 use {chromatic_engine}/subsystems/graphics/shadow_paint.omg;
+use {chromatic_engine}/subsystems/graphics/decoration_paint.omg;
 
 // Bounds of the control hull, in design units. Quadratic segments
 // cannot extend outside this hull, including at implied midpoints.
@@ -592,6 +593,146 @@ machine draw_shadow_layers(
     ok
 }
 
+machine latin_deco_line_end(
+    glyphs: @[|latin|::Placement],
+    line_no: u64,
+    i: u64
+) -> u64
+    requires i <= glyphs.length
+    ensures i <= result, result <= glyphs.length
+    terminates by glyphs.length - i
+    reaches none
+{
+    transition {
+        i == glyphs.length || glyphs[i].line != line_no -> i,
+        _ -> latin_deco_line_end(glyphs, line_no, i + 1)
+    }
+}
+
+machine paint_latin_decorations(
+    glyphs: @[|latin|::Placement],
+    box: |blocks|::Box,
+    style: |declarations|::Style,
+    over_pass: bool8,
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64,
+    i: u64
+) -> bool8
+    requires i <= glyphs.length, width <= 4096, height <= 4096
+    terminates by glyphs.length - i
+    reaches none
+{
+    let active: bool8 = match over_pass {
+        true -> style.deco_line_through,
+        false -> style.deco_underline || style.deco_overline
+    };
+    let ok: bool8 = match {
+        !active || i == glyphs.length -> true,
+        _ -> {
+            let stop: u64 = latin_deco_line_end(glyphs, glyphs[i].line, i + 1);
+            let last_idx: u64 = stop - 1;
+            match {
+                box.content_x > 2147483647 || box.content_y > 2147483647 || glyphs[i].line >= 256 -> false,
+                _ -> {
+                    let raw_x0: i64 = ((box.content_x as i64) * 8 + (glyphs[i].origin.x as i64)) / 512;
+                    let adv: i64 = match glyphs[last_idx].x_advance > 0 {
+                        true -> glyphs[last_idx].x_advance as i64,
+                        false -> 0
+                    };
+                    let raw_x1: i64 = ((box.content_x as i64) * 8 + (glyphs[last_idx].origin.x as i64) + adv + 256) / 512;
+                    let x0: u64 = match raw_x0 <= 0 {
+                        true -> 0,
+                        false -> raw_x0 as u64
+                    };
+                    let x1: u64 = match raw_x1 <= 0 {
+                        true -> 0,
+                        false -> raw_x1 as u64
+                    };
+                    let glyph_top: i64 = ((box.content_y / 64) as i64) + (glyphs[i].line as i64) * 20;
+                    let baseline: i64 = glyph_top + 17;
+                    let fs_units: u32 = |declarations|::font_size_units(style.font_size);
+                    let td: |declarations|::TextDecoration = style.text_decoration;
+                    let line_ok: bool8 = match over_pass {
+                        true -> {
+                            let lt_thick: u64 = |decoration_paint|::resolve_thickness_px(td.line_through_thickness, fs_units);
+                            let lt_top: i64 = glyph_top + 11 - ((lt_thick / 2) as i64);
+                            |decoration_paint|::paint_decoration_line(
+                                pixels,
+                                width,
+                                height,
+                                x0,
+                                x1,
+                                lt_top,
+                                lt_thick,
+                                false,
+                                td.line_through_style,
+                                box.content_clip,
+                                style.deco_line_through_color
+                            )
+                        },
+                        false -> {
+                            let over_ok: bool8 = match !style.deco_overline {
+                                true -> true,
+                                false -> {
+                                    let ov_thick: u64 = |decoration_paint|::resolve_thickness_px(td.overline_thickness, fs_units);
+                                    let ov_top: i64 = glyph_top - (ov_thick as i64);
+                                    |decoration_paint|::paint_decoration_line(
+                                        pixels,
+                                        width,
+                                        height,
+                                        x0,
+                                        x1,
+                                        ov_top,
+                                        ov_thick,
+                                        true,
+                                        td.overline_style,
+                                        box.content_clip,
+                                        style.deco_overline_color
+                                    )
+                                }
+                            };
+                            match !over_ok {
+                                true -> false,
+                                false ->
+                                    match !style.deco_underline {
+                                        true -> true,
+                                        false -> {
+                                            let ul_thick: u64 = |decoration_paint|::resolve_thickness_px(td.underline_thickness, fs_units);
+                                            let ul_top: i64 = match td.underline_offset_eff {
+                                                |declarations|::UnderlineOffset::Auto -> baseline + 1,
+                                                |declarations|::UnderlineOffset::Fixed { units as _ } ->
+                                                    baseline + |decoration_paint|::resolve_offset_px(td.underline_offset_eff)
+                                            };
+                                            |decoration_paint|::paint_decoration_line(
+                                                pixels,
+                                                width,
+                                                height,
+                                                x0,
+                                                x1,
+                                                ul_top,
+                                                ul_thick,
+                                                false,
+                                                td.underline_style,
+                                                box.content_clip,
+                                                style.deco_underline_color
+                                            )
+                                        }
+                                    }
+                            }
+                        }
+                    };
+                    match line_ok {
+                        false -> false,
+                        true -> paint_latin_decorations(glyphs, box, style, over_pass, pixels, width, height, stop)
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
 machine draw_run(
     font: @[u8; 759720],
     outline: @mutable |outlines|::Outline,
@@ -613,9 +754,17 @@ machine draw_run(
         true -> draw_shadow_layers(font, outline, glyphs, box, style, count, pixels, width, height),
         false -> true
     };
-    let ok: bool8 = match shadow_ok {
+    let under_ok: bool8 = match shadow_ok {
+        false -> false,
+        true -> paint_latin_decorations(glyphs, box, style, false, pixels, width, height, 0)
+    };
+    let ink_ok: bool8 = match under_ok {
         false -> false,
         true -> draw_shifted(font, outline, glyphs, box, style.foreground, 0, 0, 0.0f64, 0, pixels, width, height, 0)
+    };
+    let ok: bool8 = match ink_ok {
+        false -> false,
+        true -> paint_latin_decorations(glyphs, box, style, true, pixels, width, height, 0)
     };
     ok
 }

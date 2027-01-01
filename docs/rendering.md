@@ -357,18 +357,26 @@ and `min-height: auto`), replaced `<img>` elements (`<ratio>` overrides the
 natural ratio while `auto <ratio>` retains the natural ratio), `inline-block`,
 `position: absolute`/`fixed`, Flexbox row/column items, and CSS Grid items;
 negative ratios, units, missing denominators, and extra tokens fail closed with
-exit 65. CSS Text Decoration
-Level 3 `text-decoration` shorthand, `text-decoration-line` (`none`, `underline`,
-`overline`, `line-through` combinations), `text-decoration-color` (including
-`currentcolor`), `text-decoration-style` (`solid`), and `text-decoration-skip-ink`
-(`auto`/`none`) implement §3 ancestor decoration propagation (propagating to
-in-flow block descendants while stopping at `inline-block`, flex/grid containers
-or items, and `position: absolute`/`fixed`) and paint 2px lines on Ahem runs
-with `overline` and `underline` under glyphs and `line-through` over glyphs
-([declarations.omg](../source/subsystems/css/declarations.omg) and
-[raster.omg](../source/subsystems/graphics/raster.omg)); non-solid decoration
-styles (`double`, `dotted`, `dashed`, `wavy`), duplicate line tokens, and
-unknown keywords fail closed with exit 65. CSS Transforms Level 1/2 `transform` (`none`,
+exit 65. CSS Text Decoration Level 3/4 `text-decoration` 4-component shorthand
+(`<line> || <style> || <color> || <thickness>`), `text-decoration-line` (`none`,
+`underline`, `overline`, `line-through` combinations), `text-decoration-color`
+(including `currentcolor`), `text-decoration-style` (`solid`, `double`, `dotted`,
+`dashed`, `wavy`), `text-decoration-thickness` (`auto`, `from-font`, non-negative
+`<length-percentage>` including `em`/`rem`/`calc()` without viewport units),
+`text-underline-offset` (`auto`, signed `<length-percentage>` including
+`em`/`rem`/`calc()` without viewport units, inherited and preserved across
+`text-decoration` shorthands), and `text-decoration-skip-ink` (`auto`/`none`)
+implement §3 ancestor decoration propagation (propagating line, color, style,
+thickness, and effective underline offset to in-flow block descendants while
+stopping at `inline-block`, flex/grid containers or items, tables, and
+`position: absolute`/`fixed`) and paint all five styles on both Ahem and
+DejaVu Sans runs with `overline` and `underline` under glyphs and `line-through`
+over glyphs ([declarations.omg](../source/subsystems/css/declarations.omg),
+[decoration_paint.omg](../source/subsystems/graphics/decoration_paint.omg),
+[raster.omg](../source/subsystems/graphics/raster.omg), and
+[latin_paint.omg](../targets/text/latin_paint.omg)); duplicate line, style, or
+thickness tokens, negative `text-decoration-thickness`, viewport units on
+thickness or underline offset, and unknown keywords fail closed with exit 65. CSS Transforms Level 1/2 `transform` (`none`,
 `inherit`, `initial`, `unset`, `!important`, `var()`, and up to 8 chained
 functions: `translate()`, `translateX()`, `translateY()`, `translate3d(..., 0)`,
 non-negative `scale()`/`scaleX()`/`scaleY()` with numbers or percentages, and

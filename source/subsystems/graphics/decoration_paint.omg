@@ -1,0 +1,488 @@
+use {omega}/language/core/float/float_operations.omg;
+use subsystems/css/declarations.omg;
+use subsystems/graphics/shadow_paint.omg;
+use subsystems/layout/blocks.omg;
+
+// Pure-Omega CSS Text Decoration Level 3/4 line painter (solid, double,
+// dotted, dashed, wavy) with thickness, underline-offset, rounded-clip,
+// and alpha blending support. Zero libm, deterministic across native and Psi.
+
+const PI: f64 = 3.14159265358979323846f64;
+const HALF_PI: f64 = 1.57079632679489661923f64;
+const TWO_PI: f64 = 6.28318530717958647692f64;
+
+public machine resolve_thickness_px(
+    thickness: |declarations|::DecoThickness,
+    font_size_units: u32
+) -> u64
+    ensures result <= 64
+    reaches none
+{
+    let raw: u64 = match thickness {
+        |declarations|::DecoThickness::Auto -> {
+            let scaled: u64 = ((font_size_units as u64) + 320u64) / 640u64;
+            match scaled == 0 {
+                true -> 1,
+                false -> scaled
+            }
+        },
+        |declarations|::DecoThickness::FromFont -> {
+            let scaled: u64 = ((font_size_units as u64) + 320u64) / 640u64;
+            match scaled == 0 {
+                true -> 1,
+                false -> scaled
+            }
+        },
+        |declarations|::DecoThickness::Fixed { units } ->
+            match {
+                units == 0 -> 0,
+                units < 64 -> 1,
+                _ -> ((units as u64) + 32u64) / 64u64
+            }
+    };
+    let clamped: u64 = match raw > 64 {
+        true -> 64,
+        false -> raw
+    };
+    clamped
+}
+
+public machine resolve_offset_px(
+    offset: |declarations|::UnderlineOffset
+) -> i64
+    ensures result >= -256, result <= 256
+    reaches none
+{
+    let px: i64 = match offset {
+        |declarations|::UnderlineOffset::Auto -> 0,
+        |declarations|::UnderlineOffset::Fixed { units } -> {
+            let u: i64 = units as i64;
+            let rounded: i64 = match u >= 0 {
+                true -> (u + 32) / 64,
+                false -> -((-u + 32) / 64)
+            };
+            match {
+                rounded < -256 -> -256,
+                rounded > 256 -> 256,
+                _ -> rounded
+            }
+        }
+    };
+    px
+}
+
+machine double_gap(
+    thickness: u64
+) -> u64
+    requires thickness <= 64
+    ensures result <= 16
+    reaches none
+{
+    let g: u64 = thickness / 4;
+    let res: u64 = match g == 0 {
+        true -> 1,
+        false -> g
+    };
+    res
+}
+
+// Compute vertical band [band_top, band_bottom) for a decoration line.
+public data VerticalBand [copy] {
+    top: i64;
+    bottom: i64;
+}
+
+public machine decoration_band(
+    y_top: i64,
+    thickness: u64,
+    is_overline: bool8,
+    deco_style: |declarations|::TextDecoStyle
+) -> VerticalBand
+    reaches none
+{
+    let t_u: u64 = match thickness > 64 {
+        true -> 64,
+        false -> thickness
+    };
+    let y_clamped: i64 = match {
+        y_top < -1000000 -> -1000000,
+        y_top > 1000000 -> 1000000,
+        _ -> y_top
+    };
+    let t: i64 = t_u as i64;
+    let band: VerticalBand = match deco_style {
+        |declarations|::TextDecoStyle::Double -> {
+            let step: i64 = (t_u + double_gap(t_u)) as i64;
+            match is_overline {
+                true -> VerticalBand { top: y_clamped - step, bottom: y_clamped + t },
+                false -> VerticalBand { top: y_clamped, bottom: y_clamped + step + t }
+            }
+        },
+        |declarations|::TextDecoStyle::Wavy ->
+            match is_overline {
+                true -> VerticalBand { top: y_clamped - 2 * t - 1, bottom: y_clamped + t + 1 },
+                false -> VerticalBand { top: y_clamped - 1, bottom: y_clamped + 3 * t + 1 }
+            },
+        _ -> VerticalBand { top: y_clamped, bottom: y_clamped + t }
+    };
+    band
+}
+
+machine abs_f64(
+    x: f64
+) -> f64
+    reaches none
+{
+    transition x < 0.0f64 {
+        true -> -x,
+        false -> x
+    }
+}
+
+machine clamp_01(
+    x: f64
+) -> f64
+    reaches none
+{
+    transition {
+        x <= 0.0f64 -> 0.0f64,
+        x >= 1.0f64 -> 1.0f64,
+        _ -> x
+    }
+}
+
+// Taylor polynomial for sin(a) on [-pi/2, pi/2] (max error < 4e-6).
+machine sin_quarter(
+    a: f64
+) -> f64
+    reaches none
+{
+    let a2: f64 = a * a;
+    a * (1.0f64 - a2 * (0.16666666666666666f64 - a2 * (0.008333333333333333f64 - a2 * (0.0001984126984126984f64 - a2 * 0.0000027557319223985893f64))))
+}
+
+// Taylor polynomial for cos(a) on [-pi/2, pi/2] (max error < 2.5e-5).
+machine cos_quarter(
+    a: f64
+) -> f64
+    reaches none
+{
+    let a2: f64 = a * a;
+    1.0f64 - a2 * (0.5f64 - a2 * (0.041666666666666664f64 - a2 * (0.001388888888888889f64 - a2 * 0.0000248015873015873f64)))
+}
+
+// Anti-aliased coverage in [0.0, 1.0] for wavy decoration at pixel (px, py).
+machine wavy_cov(
+    px: u64,
+    py: u64,
+    x0: u64,
+    y_top: i64,
+    thickness: u64,
+    is_overline: bool8
+) -> f64
+    requires thickness >= 1, thickness <= 64, px >= x0
+    reaches none
+{
+    let t: f64 = |float_operations|::F64::from_u64(thickness);
+    let wl: f64 = 4.0f64 * t;
+    let dx_u: u64 = px - x0;
+    let wl_u: u64 = thickness * 4;
+    let rem_u: u64 = dx_u % wl_u;
+    let frac: f64 = (|float_operations|::F64::from_u64(rem_u) + 0.5f64) / wl;
+    // Map frac in [0, 1) to quarter-wave angle a in [-pi/2, pi/2] + cos sign.
+    let theta: f64 = frac * TWO_PI;
+    let sin_v: f64 = match {
+        theta <= HALF_PI -> sin_quarter(theta),
+        theta <= PI + HALF_PI -> sin_quarter(PI - theta),
+        _ -> sin_quarter(theta - TWO_PI)
+    };
+    let cos_v: f64 = match {
+        theta <= HALF_PI -> cos_quarter(theta),
+        theta <= PI + HALF_PI -> -cos_quarter(PI - theta),
+        _ -> cos_quarter(theta - TWO_PI)
+    };
+    let y_base: f64 = |float_operations|::F64::from_i64(y_top);
+    let center_y: f64 = match is_overline {
+        true -> y_base - 0.5f64 * t,
+        false -> y_base + 1.5f64 * t
+    };
+    let wy: f64 = center_y - t * sin_v;
+    let slope: f64 = -HALF_PI * cos_v;
+    let inv_norm: f64 = |float_operations|::F64::square_root(1.0f64 + slope * slope);
+    let fy: f64 = |float_operations|::F64::from_u64(py) + 0.5f64;
+    let dist: f64 = abs_f64(fy - wy) / inv_norm;
+    clamp_01(0.5f64 + 0.5f64 * t - dist)
+}
+
+public machine decoration_pixel_cov(
+    px: u64,
+    py: u64,
+    x0: u64,
+    x1: u64,
+    y_top: i64,
+    thickness: u64,
+    is_overline: bool8,
+    deco_style: |declarations|::TextDecoStyle
+) -> f64
+    reaches none
+{
+    let cov: f64 = match {
+        thickness == 0 || thickness > 64 || px < x0 || px >= x1 || py > 4096 || y_top < -1000000 || y_top > 1000000 -> 0.0f64,
+        _ -> {
+            let py_i: i64 = py as i64;
+            let t_i: i64 = thickness as i64;
+            let in_primary: bool8 = py_i >= y_top && py_i < y_top + t_i;
+            match deco_style {
+                |declarations|::TextDecoStyle::Solid ->
+                    match in_primary {
+                        true -> 1.0f64,
+                        false -> 0.0f64
+                    },
+                |declarations|::TextDecoStyle::Double -> {
+                    let step: i64 = (thickness + double_gap(thickness)) as i64;
+                    let y2: i64 = match is_overline {
+                        true -> y_top - step,
+                        false -> y_top + step
+                    };
+                    let in_second: bool8 = py_i >= y2 && py_i < y2 + t_i;
+                    match in_primary || in_second {
+                        true -> 1.0f64,
+                        false -> 0.0f64
+                    }
+                },
+                |declarations|::TextDecoStyle::Dotted ->
+                    match in_primary && ((px - x0) % (thickness * 2)) < thickness {
+                        true -> 1.0f64,
+                        false -> 0.0f64
+                    },
+                |declarations|::TextDecoStyle::Dashed -> {
+                    let dash_len: u64 = match thickness <= 2 {
+                        true -> thickness * 3,
+                        false -> thickness * 2
+                    };
+                    let gap_len: u64 = match thickness <= 2 {
+                        true -> thickness * 2,
+                        false -> thickness
+                    };
+                    let period: u64 = dash_len + gap_len;
+                    match in_primary && ((px - x0) % period) < dash_len {
+                        true -> 1.0f64,
+                        false -> 0.0f64
+                    }
+                },
+                |declarations|::TextDecoStyle::Wavy -> wavy_cov(px, py, x0, y_top, thickness, is_overline)
+            }
+        }
+    };
+    cov
+}
+
+machine blend_deco_pixel(
+    pixels: @mutable [u8],
+    offset: u64,
+    rgba: u32,
+    cov_byte: u32
+)
+    requires cov_byte <= 255
+    reaches none
+{
+    let alpha: u32 = rgba & 255u32;
+    let eff: u32 = match {
+        cov_byte == 0 || alpha == 0 -> 0u32,
+        cov_byte == 255 -> alpha,
+        alpha == 255 -> cov_byte,
+        _ -> (alpha * cov_byte + 127u32) / 255u32
+    };
+    match eff > 0 && pixels.length >= 3 && offset <= pixels.length - 3 {
+        true -> {
+            let r: u32 = (rgba >> 24) & 255u32;
+            let g: u32 = (rgba >> 16) & 255u32;
+            let b: u32 = (rgba >> 8) & 255u32;
+            match eff == 255 {
+                true -> {
+                    pixels[offset] = r as u8;
+                    pixels[offset + 1] = g as u8;
+                    pixels[offset + 2] = b as u8;
+                },
+                false -> {
+                    let inv: u32 = 255u32 - eff;
+                    pixels[offset] = (((r * eff + (pixels[offset] as u32) * inv + 127u32) / 255u32) & 255u32) as u8;
+                    pixels[offset + 1] = (((g * eff + (pixels[offset + 1] as u32) * inv + 127u32) / 255u32) & 255u32) as u8;
+                    pixels[offset + 2] = (((b * eff + (pixels[offset + 2] as u32) * inv + 127u32) / 255u32) & 255u32) as u8;
+                }
+            };
+        },
+        false -> {}
+    };
+}
+
+machine cov_to_byte(
+    cov: f64
+) -> u32
+    ensures result <= 255
+    reaches none
+{
+    |shadow_paint|::scale_alpha(255u32, cov)
+}
+
+machine paint_deco_row(
+    pixels: @mutable [u8],
+    width: u64,
+    py: u64,
+    px: u64,
+    stop_x: u64,
+    x0: u64,
+    x1: u64,
+    y_top: i64,
+    thickness: u64,
+    is_overline: bool8,
+    deco_style: |declarations|::TextDecoStyle,
+    round_clip: |blocks|::RoundedRect,
+    rgba: u32
+)
+    requires px <= stop_x, stop_x <= width, width <= 4096, py < 4096
+    terminates by stop_x - px
+    reaches none
+{
+    let more: bool8 = px < stop_x;
+    match more {
+        true -> {
+            let raw_cov: f64 = decoration_pixel_cov(px, py, x0, x1, y_top, thickness, is_overline, deco_style);
+            match raw_cov > 0.0f64 {
+                true -> {
+                    let clip_cov16: u32 = match round_clip.has_radius {
+                        true -> |blocks|::pixel_rounded_coverage_16(px, py, round_clip),
+                        false -> 16u32
+                    };
+                    match clip_cov16 > 0 {
+                        true -> {
+                            let scaled_cov: f64 = match clip_cov16 == 16 {
+                                true -> raw_cov,
+                                false -> raw_cov * (|float_operations|::F64::from_u64(clip_cov16 as u64) / 16.0f64)
+                            };
+                            let cov_byte: u32 = cov_to_byte(scaled_cov);
+                            let off: u64 = (py * width + px) * 3;
+                            blend_deco_pixel(pixels, off, rgba, cov_byte);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> paint_deco_row(pixels, width, py, px + 1, stop_x, x0, x1, y_top, thickness, is_overline, deco_style, round_clip, rgba),
+        false -> {}
+    }
+}
+
+machine paint_deco_rows(
+    pixels: @mutable [u8],
+    width: u64,
+    py: u64,
+    stop_y: u64,
+    rx0: u64,
+    rx1: u64,
+    x0: u64,
+    x1: u64,
+    y_top: i64,
+    thickness: u64,
+    is_overline: bool8,
+    deco_style: |declarations|::TextDecoStyle,
+    round_clip: |blocks|::RoundedRect,
+    rgba: u32
+)
+    requires py <= stop_y, stop_y <= 4096, rx0 <= rx1, rx1 <= width, width <= 4096
+    terminates by stop_y - py
+    reaches none
+{
+    let more: bool8 = py < stop_y;
+    match more {
+        true -> {
+            paint_deco_row(pixels, width, py, rx0, rx1, x0, x1, y_top, thickness, is_overline, deco_style, round_clip, rgba);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> paint_deco_rows(pixels, width, py + 1, stop_y, rx0, rx1, x0, x1, y_top, thickness, is_overline, deco_style, round_clip, rgba),
+        false -> {}
+    }
+}
+
+public machine paint_decoration_line(
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64,
+    x0: u64,
+    x1: u64,
+    y_top: i64,
+    thickness: u64,
+    is_overline: bool8,
+    deco_style: |declarations|::TextDecoStyle,
+    clip: |blocks|::Clip,
+    rgba: u32
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        width > 4096 || height > 4096 || pixels.length != width * height * 3 -> false,
+        thickness == 0 || x0 >= x1 || (rgba & 255u32) == 0 -> true,
+        _ -> {
+            let t: u64 = match thickness > 64 {
+                true -> 64,
+                false -> thickness
+            };
+            let cl: u64 = match clip.has_x && clip.left > x0 {
+                true -> clip.left,
+                false -> x0
+            };
+            let cr_raw: u64 = match clip.has_x && clip.right < x1 {
+                true -> clip.right,
+                false -> x1
+            };
+            let cr: u64 = match cr_raw > width {
+                true -> width,
+                false -> cr_raw
+            };
+            let band: VerticalBand = decoration_band(y_top, t, is_overline, deco_style);
+            let bt_clamped: u64 = match band.top <= 0 {
+                true -> 0,
+                false ->
+                    match (band.top as u64) > height {
+                        true -> height,
+                        false -> band.top as u64
+                    }
+            };
+            let bb_clamped: u64 = match band.bottom <= 0 {
+                true -> 0,
+                false ->
+                    match (band.bottom as u64) > height {
+                        true -> height,
+                        false -> band.bottom as u64
+                    }
+            };
+            let ct: u64 = match clip.has_y && clip.top > bt_clamped {
+                true -> clip.top,
+                false -> bt_clamped
+            };
+            let cb_raw: u64 = match clip.has_y && clip.bottom < bb_clamped {
+                true -> clip.bottom,
+                false -> bb_clamped
+            };
+            let cb: u64 = match cb_raw > height {
+                true -> height,
+                false -> cb_raw
+            };
+            match cl < cr && ct < cb {
+                false -> true,
+                true -> {
+                    paint_deco_rows(pixels, width, ct, cb, cl, cr, x0, x1, y_top, t, is_overline, deco_style, clip.round, rgba);
+                    true
+                }
+            }
+        }
+    };
+    ok
+}
