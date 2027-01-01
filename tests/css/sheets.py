@@ -366,8 +366,9 @@ class EmbeddedRules(unittest.TestCase):
                 @media (min-width: 600px) { :root { --accent: #112233; } }
               }
               @media screen {
-                @supports ((background-image: linear-gradient(red, blue))) { .g { color: var(--accent) } }
+                @supports ((background-image: linear-gradient(red, blue)) and (background-image: radial-gradient(circle closest-side at top left, red, blue)) and (background-image: repeating-linear-gradient(45deg, red, blue 10px)) and (background-image: repeating-radial-gradient(circle, red, blue 10px))) { .g { color: var(--accent) } }
               }
+              @supports (background-image: conic-gradient(red, blue)) { .g { color: red } }
               @supports not (content: "a}b") { .h { color: olive } }
             </style>
             <div class=a></div><div class=b></div><div class=c></div><div class=d></div>

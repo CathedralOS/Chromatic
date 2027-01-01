@@ -3,11 +3,19 @@ use subsystems/css/color.omg;
 use subsystems/css/size.omg;
 use subsystems/infra/ascii.omg;
 
-// CSS Images Level 3 linear-gradient() parsing and representation.
-// Bounded to MAX_STOPS color stops (including expanded CSS Images 4
-// double-position stops). Unsupported image functions, color hints,
-// color-space interpolation keywords, and multiple layers fail closed.
+// CSS Images Level 3 linear-gradient(), repeating-linear-gradient(),
+// radial-gradient(), and repeating-radial-gradient() parsing and
+// representation. Bounded to MAX_STOPS color stops (including expanded
+// CSS Images 4 double-position stops). Unsupported image functions, color
+// hints, color-space interpolation keywords, and multiple layers fail closed.
 public const MAX_STOPS: u64 = 8;
+
+public data Kind [copy] {
+    case Linear;
+    case RepeatingLinear;
+    case Radial;
+    case RepeatingRadial;
+}
 
 public data Direction [copy] {
     // Normalized clockwise angle in microdegrees [0, 360_000_000):
@@ -17,6 +25,32 @@ public data Direction [copy] {
     case Corner(to_right: bool8, to_bottom: bool8);
 }
 
+public data RadialShape [copy] {
+    case Circle;
+    case Ellipse;
+}
+
+public data RadialExtent [copy] {
+    case ClosestSide;
+    case FarthestSide;
+    case ClosestCorner;
+    case FarthestCorner;
+    case ExplicitCircle(radius: |size|::Length);
+    case ExplicitEllipse(rx: |size|::Length, ry: |size|::Length);
+}
+
+public data PosAxis [copy] {
+    from_end: bool8;
+    offset: |size|::Length;
+}
+
+public data RadialSpec [copy] {
+    shape: RadialShape;
+    extent: RadialExtent;
+    cx: PosAxis;
+    cy: PosAxis;
+}
+
 public data Stop [copy] {
     rgba: u32;
     is_currentcolor: bool8;
@@ -24,9 +58,11 @@ public data Stop [copy] {
     pos: |size|::Length;
 }
 
-public data LinearGradient [copy] {
+public data Gradient [copy] {
     active: bool8;
+    kind: Kind;
     direction: Direction;
+    radial: RadialSpec;
     count: u8;
     stops: [Stop; 8];
 }
@@ -35,7 +71,7 @@ public data SpecifiedImage [copy] {
     case Unset;
     case NoneVal;
     case Inherit;
-    case Gradient(grad: LinearGradient);
+    case Gradient(grad: Gradient);
 }
 
 public data ParsedImage [copy] {
@@ -63,7 +99,7 @@ data DirResult [copy] {
 
 data GradResult [copy] {
     ok: bool8;
-    grad: LinearGradient;
+    grad: Gradient;
 }
 
 data Split [copy] {
@@ -83,14 +119,32 @@ public machine empty_stop(
     }
 }
 
+public machine default_radial(
+) -> RadialSpec
+    reaches none
+{
+    let center: PosAxis = PosAxis {
+        from_end: false,
+        offset: |size|::Length::Percent { millionths: 50000000 }
+    };
+    RadialSpec {
+        shape: RadialShape::Ellipse,
+        extent: RadialExtent::FarthestCorner,
+        cx: center,
+        cy: center
+    }
+}
+
 public machine none_gradient(
-) -> LinearGradient
+) -> Gradient
     reaches none
 {
     let zero: Stop = empty_stop();
-    LinearGradient {
+    Gradient {
         active: false,
+        kind: Kind::Linear,
         direction: Direction::Angle { microdeg: 180000000 },
+        radial: default_radial(),
         count: 0,
         stops: [zero, zero, zero, zero, zero, zero, zero, zero]
     }
@@ -474,7 +528,7 @@ machine scan_comma(
 }
 
 machine parse_stop_into(
-    grad: @mutable LinearGradient,
+    grad: @mutable Gradient,
     segment: @[u8]
 ) -> bool8
     reaches none
@@ -557,7 +611,7 @@ machine parse_stop_into(
 }
 
 machine parse_stops(
-    grad: @mutable LinearGradient,
+    grad: @mutable Gradient,
     body: @[u8],
     cursor: u64
 ) -> bool8
@@ -576,54 +630,801 @@ machine parse_stops(
     ok
 }
 
-machine parse_linear_gradient(
-    token: @[u8]
+// --- Radial gradient prelude and CSS <position> parsing ---
+
+data PreludeTokens [copy] {
+    ok: bool8;
+    count: u64;
+    starts: [u64; 8];
+    ends: [u64; 8];
+}
+
+data AtScan [copy] {
+    ok: bool8;
+    has_at: bool8;
+    at_index: u64;
+}
+
+data ShapeSizeResult [copy] {
+    ok: bool8;
+    shape: RadialShape;
+    extent: RadialExtent;
+}
+
+data PosToken [copy] {
+    case Left;
+    case Right;
+    case Top;
+    case Bottom;
+    case Center;
+    case Len(length: |size|::Length);
+    case Invalid;
+}
+
+data PosResult [copy] {
+    ok: bool8;
+    cx: PosAxis;
+    cy: PosAxis;
+}
+
+data RadialPreludeResult [copy] {
+    ok: bool8;
+    spec: RadialSpec;
+}
+
+machine tokenize_prelude_loop(
+    segment: @[u8],
+    cursor: u64,
+    tokens: @mutable PreludeTokens
+) -> bool8
+    requires cursor <= segment.length, tokens.count <= 8
+    ensures tokens.count <= 8
+    terminates by segment.length - cursor
+    reaches none
+{
+    let start: u64 = |syntax|::skip(segment, cursor);
+    let ok: bool8 = match {
+        start == segment.length -> true,
+        tokens.count >= 8 -> false,
+        _ -> {
+            let stop: u64 = |syntax|::value_end(segment, start);
+            match stop <= start || stop > segment.length {
+                true -> false,
+                false -> {
+                    let idx: u64 = tokens.count;
+                    tokens.starts[idx] = start;
+                    tokens.ends[idx] = stop;
+                    tokens.count = idx + 1;
+                    tokenize_prelude_loop(segment, stop, tokens)
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine tokenize_prelude(
+    segment: @[u8]
+) -> PreludeTokens
+    ensures result.count <= 8
+    reaches none
+{
+    mutable tokens: PreludeTokens = PreludeTokens {
+        ok: false,
+        count: 0,
+        starts: [0, 0, 0, 0, 0, 0, 0, 0],
+        ends: [0, 0, 0, 0, 0, 0, 0, 0]
+    };
+    tokens.ok = tokenize_prelude_loop(segment, 0, @mutable tokens);
+    tokens
+}
+
+machine find_at_loop(
+    segment: @[u8],
+    tokens: @PreludeTokens,
+    idx: u64,
+    has_at: bool8,
+    at_index: u64
+) -> AtScan
+    requires idx <= 8, tokens.count <= 8, at_index <= 8
+    ensures result.at_index <= 8
+    terminates by 8 - idx
+    reaches none
+{
+    let res: AtScan = match idx >= tokens.count || idx >= 8 {
+        true -> AtScan { ok: true, has_at: has_at, at_index: at_index },
+        false -> {
+            let s: u64 = tokens.starts[idx];
+            let e: u64 = tokens.ends[idx];
+            match {
+                s > e || e > segment.length -> AtScan { ok: false, has_at: false, at_index: 0 },
+                equal_lower(@segment[s..e], "at") ->
+                    match has_at {
+                        true -> AtScan { ok: false, has_at: false, at_index: 0 },
+                        false -> find_at_loop(segment, tokens, idx + 1, true, idx)
+                    },
+                _ -> find_at_loop(segment, tokens, idx + 1, has_at, at_index)
+            }
+        }
+    };
+    res
+}
+
+// Shape codes: 0 = not a shape, 1 = circle, 2 = ellipse.
+machine radial_shape_code(
+    tok: @[u8]
+) -> u8
+    reaches none
+{
+    let code: u8 = match {
+        equal_lower(tok, "circle") -> 1,
+        equal_lower(tok, "ellipse") -> 2,
+        _ -> 0
+    };
+    code
+}
+
+// Extent keyword codes: 0 = none, 1 = closest-side, 2 = farthest-side,
+// 3 = closest-corner, 4 = farthest-corner.
+machine radial_extent_code(
+    tok: @[u8]
+) -> u8
+    reaches none
+{
+    let code: u8 = match {
+        equal_lower(tok, "closest-side") -> 1,
+        equal_lower(tok, "farthest-side") -> 2,
+        equal_lower(tok, "closest-corner") -> 3,
+        equal_lower(tok, "farthest-corner") -> 4,
+        _ -> 0
+    };
+    code
+}
+
+machine extent_from_code(
+    code: u8
+) -> RadialExtent
+    reaches none
+{
+    let ext: RadialExtent = match {
+        code == 1 -> RadialExtent::ClosestSide,
+        code == 2 -> RadialExtent::FarthestSide,
+        code == 3 -> RadialExtent::ClosestCorner,
+        _ -> RadialExtent::FarthestCorner
+    };
+    ext
+}
+
+machine shape_from_code(
+    code: u8
+) -> RadialShape
+    reaches none
+{
+    let shape: RadialShape = match code == 1 {
+        true -> RadialShape::Circle,
+        false -> RadialShape::Ellipse
+    };
+    shape
+}
+
+machine length_has_percent(
+    length: |size|::Length
+) -> bool8
+    reaches none
+{
+    let has_pct: bool8 = match length {
+        |size|::Length::Percent { millionths as _ } -> true,
+        |size|::Length::Calc { px as _, pct, vw as _, vh as _, vmin as _, vmax as _, em as _, rem as _ } -> pct != 0,
+        _ -> false
+    };
+    has_pct
+}
+
+machine parse_shape_size(
+    segment: @[u8],
+    tokens: @PreludeTokens,
+    pre_count: u64
+) -> ShapeSizeResult
+    requires tokens.count <= 8, pre_count <= tokens.count
+    reaches none
+{
+    let bad: ShapeSizeResult = ShapeSizeResult {
+        ok: false,
+        shape: RadialShape::Ellipse,
+        extent: RadialExtent::FarthestCorner
+    };
+    let res: ShapeSizeResult = match {
+        pre_count == 0 -> ShapeSizeResult {
+                ok: true,
+                shape: RadialShape::Ellipse,
+                extent: RadialExtent::FarthestCorner
+            },
+        pre_count == 1 -> {
+            let s0: u64 = tokens.starts[0];
+            let e0: u64 = tokens.ends[0];
+            match s0 > e0 || e0 > segment.length {
+                true -> bad,
+                false -> {
+                    let t0: @[u8] = @segment[s0..e0];
+                    let sc0: u8 = radial_shape_code(t0);
+                    let ec0: u8 = radial_extent_code(t0);
+                    match {
+                        sc0 != 0 -> ShapeSizeResult {
+                                ok: true,
+                                shape: shape_from_code(sc0),
+                                extent: RadialExtent::FarthestCorner
+                            },
+                        ec0 != 0 -> ShapeSizeResult {
+                                ok: true,
+                                shape: RadialShape::Ellipse,
+                                extent: extent_from_code(ec0)
+                            },
+                        _ ->
+                            match |size|::parse_length(t0) {
+                                |size|::Specified::Explicit { length as r } ->
+                                    match length_has_percent(r) {
+                                        true -> bad,
+                                        false -> ShapeSizeResult {
+                                                ok: true,
+                                                shape: RadialShape::Circle,
+                                                extent: RadialExtent::ExplicitCircle { radius: r }
+                                            }
+                                    },
+                                _ -> bad
+                            }
+                    }
+                }
+            }
+        },
+        pre_count == 2 -> {
+            let s0: u64 = tokens.starts[0];
+            let e0: u64 = tokens.ends[0];
+            let s1: u64 = tokens.starts[1];
+            let e1: u64 = tokens.ends[1];
+            match s0 > e0 || e0 > segment.length || s1 > e1 || e1 > segment.length {
+                true -> bad,
+                false -> {
+                    let t0: @[u8] = @segment[s0..e0];
+                    let t1: @[u8] = @segment[s1..e1];
+                    let sc0: u8 = radial_shape_code(t0);
+                    let sc1: u8 = radial_shape_code(t1);
+                    let ec0: u8 = radial_extent_code(t0);
+                    let ec1: u8 = radial_extent_code(t1);
+                    match {
+                        sc0 != 0 && ec1 != 0 -> ShapeSizeResult {
+                                ok: true,
+                                shape: shape_from_code(sc0),
+                                extent: extent_from_code(ec1)
+                            },
+                        ec0 != 0 && sc1 != 0 -> ShapeSizeResult {
+                                ok: true,
+                                shape: shape_from_code(sc1),
+                                extent: extent_from_code(ec0)
+                            },
+                        sc0 == 1 ->
+                            match |size|::parse_length(t1) {
+                                |size|::Specified::Explicit { length as r } ->
+                                    match length_has_percent(r) {
+                                        true -> bad,
+                                        false -> ShapeSizeResult {
+                                                ok: true,
+                                                shape: RadialShape::Circle,
+                                                extent: RadialExtent::ExplicitCircle { radius: r }
+                                            }
+                                    },
+                                _ -> bad
+                            },
+                        sc1 == 1 ->
+                            match |size|::parse_length(t0) {
+                                |size|::Specified::Explicit { length as r } ->
+                                    match length_has_percent(r) {
+                                        true -> bad,
+                                        false -> ShapeSizeResult {
+                                                ok: true,
+                                                shape: RadialShape::Circle,
+                                                extent: RadialExtent::ExplicitCircle { radius: r }
+                                            }
+                                    },
+                                _ -> bad
+                            },
+                        sc0 == 0 && sc1 == 0 && ec0 == 0 && ec1 == 0 ->
+                            match |size|::parse_length(t0) {
+                                |size|::Specified::Explicit { length as rx } ->
+                                    match |size|::parse_length(t1) {
+                                        |size|::Specified::Explicit { length as ry } ->
+                                            ShapeSizeResult {
+                                                ok: true,
+                                                shape: RadialShape::Ellipse,
+                                                extent: RadialExtent::ExplicitEllipse { rx: rx, ry: ry }
+                                            },
+                                        _ -> bad
+                                    },
+                                _ -> bad
+                            },
+                        _ -> bad
+                    }
+                }
+            }
+        },
+        pre_count == 3 -> {
+            let s0: u64 = tokens.starts[0];
+            let e0: u64 = tokens.ends[0];
+            let s1: u64 = tokens.starts[1];
+            let e1: u64 = tokens.ends[1];
+            let s2: u64 = tokens.starts[2];
+            let e2: u64 = tokens.ends[2];
+            match s0 > e0 || e0 > segment.length || s1 > e1 || e1 > segment.length || s2 > e2 || e2 > segment.length {
+                true -> bad,
+                false -> {
+                    let t0: @[u8] = @segment[s0..e0];
+                    let t1: @[u8] = @segment[s1..e1];
+                    let t2: @[u8] = @segment[s2..e2];
+                    let sc0: u8 = radial_shape_code(t0);
+                    let sc2: u8 = radial_shape_code(t2);
+                    match {
+                        sc0 == 2 ->
+                            match |size|::parse_length(t1) {
+                                |size|::Specified::Explicit { length as rx } ->
+                                    match |size|::parse_length(t2) {
+                                        |size|::Specified::Explicit { length as ry } ->
+                                            ShapeSizeResult {
+                                                ok: true,
+                                                shape: RadialShape::Ellipse,
+                                                extent: RadialExtent::ExplicitEllipse { rx: rx, ry: ry }
+                                            },
+                                        _ -> bad
+                                    },
+                                _ -> bad
+                            },
+                        sc2 == 2 ->
+                            match |size|::parse_length(t0) {
+                                |size|::Specified::Explicit { length as rx } ->
+                                    match |size|::parse_length(t1) {
+                                        |size|::Specified::Explicit { length as ry } ->
+                                            ShapeSizeResult {
+                                                ok: true,
+                                                shape: RadialShape::Ellipse,
+                                                extent: RadialExtent::ExplicitEllipse { rx: rx, ry: ry }
+                                            },
+                                        _ -> bad
+                                    },
+                                _ -> bad
+                            },
+                        _ -> bad
+                    }
+                }
+            }
+        },
+        _ -> bad
+    };
+    res
+}
+
+machine classify_pos_token(
+    tok: @[u8]
+) -> PosToken
+    reaches none
+{
+    let res: PosToken = match {
+        equal_lower(tok, "left") -> PosToken::Left,
+        equal_lower(tok, "right") -> PosToken::Right,
+        equal_lower(tok, "top") -> PosToken::Top,
+        equal_lower(tok, "bottom") -> PosToken::Bottom,
+        equal_lower(tok, "center") -> PosToken::Center,
+        _ ->
+            match |size|::parse_signed_length(tok) {
+                |size|::Specified::Explicit { length } -> PosToken::Len { length: length },
+                _ -> PosToken::Invalid
+            }
+    };
+    res
+}
+
+machine pos_axis_zero(
+) -> PosAxis
+    reaches none
+{
+    PosAxis { from_end: false, offset: |size|::Length::Fixed { units: 0 } }
+}
+
+machine pos_axis_center(
+) -> PosAxis
+    reaches none
+{
+    PosAxis {
+        from_end: false,
+        offset: |size|::Length::Percent { millionths: 50000000 }
+    }
+}
+
+machine pos_axis_end_zero(
+) -> PosAxis
+    reaches none
+{
+    PosAxis { from_end: true, offset: |size|::Length::Fixed { units: 0 } }
+}
+
+machine is_horiz_edge(
+    pt: PosToken
+) -> bool8
+    reaches none
+{
+    (pt in PosToken::Left) || (pt in PosToken::Right)
+}
+
+machine is_vert_edge(
+    pt: PosToken
+) -> bool8
+    reaches none
+{
+    (pt in PosToken::Top) || (pt in PosToken::Bottom)
+}
+
+machine horiz_axis_from_tok(
+    pt: PosToken
+) -> PosAxis
+    reaches none
+{
+    let ax: PosAxis = match pt {
+        PosToken::Left -> pos_axis_zero(),
+        PosToken::Right -> pos_axis_end_zero(),
+        PosToken::Center -> pos_axis_center(),
+        PosToken::Len { length } -> PosAxis { from_end: false, offset: length },
+        _ -> pos_axis_center()
+    };
+    ax
+}
+
+machine vert_axis_from_tok(
+    pt: PosToken
+) -> PosAxis
+    reaches none
+{
+    let ax: PosAxis = match pt {
+        PosToken::Top -> pos_axis_zero(),
+        PosToken::Bottom -> pos_axis_end_zero(),
+        PosToken::Center -> pos_axis_center(),
+        PosToken::Len { length } -> PosAxis { from_end: false, offset: length },
+        _ -> pos_axis_center()
+    };
+    ax
+}
+
+machine edge_axis_with_len(
+    edge: PosToken,
+    length: |size|::Length
+) -> PosAxis
+    reaches none
+{
+    let from_end: bool8 = (edge in PosToken::Right) || (edge in PosToken::Bottom);
+    PosAxis { from_end: from_end, offset: length }
+}
+
+machine read_pos_token(
+    segment: @[u8],
+    tokens: @PreludeTokens,
+    idx: u64
+) -> PosToken
+    requires tokens.count <= 8
+    reaches none
+{
+    let res: PosToken = match idx >= tokens.count || idx >= 8 {
+        true -> PosToken::Invalid,
+        false -> {
+            let s: u64 = tokens.starts[idx];
+            let e: u64 = tokens.ends[idx];
+            match s > e || e > segment.length {
+                true -> PosToken::Invalid,
+                false -> classify_pos_token(@segment[s..e])
+            }
+        }
+    };
+    res
+}
+
+machine parse_radial_position(
+    segment: @[u8],
+    tokens: @PreludeTokens,
+    pos_start: u64,
+    pos_count: u64
+) -> PosResult
+    requires tokens.count <= 8, pos_start <= tokens.count, pos_count <= tokens.count - pos_start
+    reaches none
+{
+    let center: PosAxis = pos_axis_center();
+    let bad: PosResult = PosResult { ok: false, cx: center, cy: center };
+    let res: PosResult = match {
+        pos_count == 1 -> {
+            let p0: PosToken = read_pos_token(segment, tokens, pos_start);
+            match p0 {
+                PosToken::Left -> PosResult { ok: true, cx: pos_axis_zero(), cy: center },
+                PosToken::Right -> PosResult { ok: true, cx: pos_axis_end_zero(), cy: center },
+                PosToken::Top -> PosResult { ok: true, cx: center, cy: pos_axis_zero() },
+                PosToken::Bottom -> PosResult { ok: true, cx: center, cy: pos_axis_end_zero() },
+                PosToken::Center -> PosResult { ok: true, cx: center, cy: center },
+                PosToken::Len { length } -> PosResult {
+                        ok: true,
+                        cx: PosAxis { from_end: false, offset: length },
+                        cy: center
+                    },
+                PosToken::Invalid -> bad
+            }
+        },
+        pos_count == 2 -> {
+            let p0: PosToken = read_pos_token(segment, tokens, pos_start);
+            let p1: PosToken = read_pos_token(segment, tokens, pos_start + 1);
+            let p0_ok_x: bool8 = is_horiz_edge(p0) || (p0 in PosToken::Center) || (p0 in PosToken::Len);
+            let p1_ok_y: bool8 = is_vert_edge(p1) || (p1 in PosToken::Center) || (p1 in PosToken::Len);
+            let both_kw: bool8 = !(p0 in PosToken::Len) && !(p1 in PosToken::Len) && !(p0 in PosToken::Invalid) && !(p1 in PosToken::Invalid);
+            match {
+                (p0 in PosToken::Invalid) || (p1 in PosToken::Invalid) -> bad,
+                p0_ok_x && p1_ok_y -> PosResult {
+                        ok: true,
+                        cx: horiz_axis_from_tok(p0),
+                        cy: vert_axis_from_tok(p1)
+                    },
+                both_kw && is_vert_edge(p0) && (is_horiz_edge(p1) || (p1 in PosToken::Center)) ->
+                    PosResult {
+                        ok: true,
+                        cx: horiz_axis_from_tok(p1),
+                        cy: vert_axis_from_tok(p0)
+                    },
+                _ -> bad
+            }
+        },
+        pos_count == 3 -> {
+            let p0: PosToken = read_pos_token(segment, tokens, pos_start);
+            let p1: PosToken = read_pos_token(segment, tokens, pos_start + 1);
+            let p2: PosToken = read_pos_token(segment, tokens, pos_start + 2);
+            match {
+                (p0 in PosToken::Invalid) || (p1 in PosToken::Invalid) || (p2 in PosToken::Invalid) -> bad,
+                p1 in PosToken::Len -> {
+                    let l1: |size|::Length = match p1 {
+                        PosToken::Len { length } -> length,
+                        _ -> |size|::Length::Fixed { units: 0 }
+                    };
+                    match {
+                        is_horiz_edge(p0) && (is_vert_edge(p2) || (p2 in PosToken::Center)) ->
+                            PosResult {
+                                ok: true,
+                                cx: edge_axis_with_len(p0, l1),
+                                cy: vert_axis_from_tok(p2)
+                            },
+                        is_vert_edge(p0) && (is_horiz_edge(p2) || (p2 in PosToken::Center)) ->
+                            PosResult {
+                                ok: true,
+                                cx: horiz_axis_from_tok(p2),
+                                cy: edge_axis_with_len(p0, l1)
+                            },
+                        _ -> bad
+                    }
+                },
+                p2 in PosToken::Len -> {
+                    let l2: |size|::Length = match p2 {
+                        PosToken::Len { length } -> length,
+                        _ -> |size|::Length::Fixed { units: 0 }
+                    };
+                    match {
+                        is_horiz_edge(p1) && (is_vert_edge(p0) || (p0 in PosToken::Center)) ->
+                            PosResult {
+                                ok: true,
+                                cx: edge_axis_with_len(p1, l2),
+                                cy: vert_axis_from_tok(p0)
+                            },
+                        is_vert_edge(p1) && (is_horiz_edge(p0) || (p0 in PosToken::Center)) ->
+                            PosResult {
+                                ok: true,
+                                cx: horiz_axis_from_tok(p0),
+                                cy: edge_axis_with_len(p1, l2)
+                            },
+                        _ -> bad
+                    }
+                },
+                _ -> bad
+            }
+        },
+        pos_count == 4 -> {
+            let p0: PosToken = read_pos_token(segment, tokens, pos_start);
+            let p1: PosToken = read_pos_token(segment, tokens, pos_start + 1);
+            let p2: PosToken = read_pos_token(segment, tokens, pos_start + 2);
+            let p3: PosToken = read_pos_token(segment, tokens, pos_start + 3);
+            match (p1 in PosToken::Len) && (p3 in PosToken::Len) {
+                false -> bad,
+                true -> {
+                    let l1: |size|::Length = match p1 {
+                        PosToken::Len { length } -> length,
+                        _ -> |size|::Length::Fixed { units: 0 }
+                    };
+                    let l3: |size|::Length = match p3 {
+                        PosToken::Len { length } -> length,
+                        _ -> |size|::Length::Fixed { units: 0 }
+                    };
+                    match {
+                        is_horiz_edge(p0) && is_vert_edge(p2) -> PosResult {
+                                ok: true,
+                                cx: edge_axis_with_len(p0, l1),
+                                cy: edge_axis_with_len(p2, l3)
+                            },
+                        is_vert_edge(p0) && is_horiz_edge(p2) -> PosResult {
+                                ok: true,
+                                cx: edge_axis_with_len(p2, l3),
+                                cy: edge_axis_with_len(p0, l1)
+                            },
+                        _ -> bad
+                    }
+                }
+            }
+        },
+        _ -> bad
+    };
+    res
+}
+
+machine parse_radial_prelude(
+    segment: @[u8],
+    tokens: @PreludeTokens
+) -> RadialPreludeResult
+    requires tokens.count <= 8
+    reaches none
+{
+    let def: RadialSpec = default_radial();
+    let bad: RadialPreludeResult = RadialPreludeResult { ok: false, spec: def };
+    let res: RadialPreludeResult = match !tokens.ok || tokens.count == 0 {
+        true -> bad,
+        false -> {
+            let at_scan: AtScan = find_at_loop(segment, tokens, 0, false, 0);
+            match {
+                !at_scan.ok -> bad,
+                !at_scan.has_at -> {
+                    let ss: ShapeSizeResult = parse_shape_size(segment, tokens, tokens.count);
+                    match !ss.ok {
+                        true -> bad,
+                        false -> RadialPreludeResult {
+                                ok: true,
+                                spec: RadialSpec { shape: ss.shape, extent: ss.extent, cx: def.cx, cy: def.cy }
+                            }
+                    }
+                },
+                at_scan.at_index >= tokens.count -> bad,
+                _ -> {
+                    let at_i: u64 = at_scan.at_index;
+                    let ss: ShapeSizeResult = parse_shape_size(segment, tokens, at_i);
+                    match !ss.ok {
+                        true -> bad,
+                        false -> {
+                            let pos_start: u64 = at_i + 1;
+                            let pos_count: u64 = tokens.count - pos_start;
+                            let pos: PosResult = parse_radial_position(segment, tokens, pos_start, pos_count);
+                            match !pos.ok {
+                                true -> bad,
+                                false -> RadialPreludeResult {
+                                        ok: true,
+                                        spec: RadialSpec { shape: ss.shape, extent: ss.extent, cx: pos.cx, cy: pos.cy }
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+machine is_radial_prelude_start(
+    tok0: @[u8]
+) -> bool8
+    reaches none
+{
+    radial_shape_code(tok0) != 0 || radial_extent_code(tok0) != 0 || equal_lower(tok0, "at") || (|size|::parse_signed_length(tok0) in |size|::Specified::Explicit)
+}
+
+machine parse_linear_body(
+    body: @[u8],
+    kind: Kind
 ) -> GradResult
     reaches none
 {
-    let zero: LinearGradient = none_gradient();
-    let result: GradResult = match {
-        token.length < 17 || token[token.length - 1] != 41 -> GradResult { ok: false, grad: zero },
-        !equal_lower(@token[..16], "linear-gradient(") -> GradResult { ok: false, grad: zero },
-        _ -> {
-            let body: @[u8] = @token[16..token.length - 1];
-            let first: Split = scan_comma(body, 0, false, 0);
-            match !first.ok || first.stop == body.length || first.stop + 1 == body.length {
-                true -> GradResult { ok: false, grad: zero },
+    let zero: Gradient = none_gradient();
+    let first: Split = scan_comma(body, 0, false, 0);
+    let result: GradResult = match !first.ok || first.stop == body.length || first.stop + 1 == body.length {
+        true -> GradResult { ok: false, grad: zero },
+        false -> {
+            mutable grad: Gradient = none_gradient();
+            grad.kind = kind;
+            let seg0: @[u8] = @body[..first.stop];
+            let dir: DirResult = parse_direction(seg0);
+            let parsed_ok: bool8 = match dir.ok {
+                true -> {
+                    grad.direction = dir.direction;
+                    parse_stops(@mutable grad, body, first.stop + 1)
+                },
                 false -> {
-                    mutable grad: LinearGradient = none_gradient();
-                    let seg0: @[u8] = @body[..first.stop];
-                    let dir: DirResult = parse_direction(seg0);
-                    let parsed_ok: bool8 = match dir.ok {
-                        true -> {
-                            grad.direction = dir.direction;
-                            parse_stops(@mutable grad, body, first.stop + 1)
-                        },
-                        false -> {
-                            // If first arg starts with "to" it was a malformed direction, not a color.
-                            let s0: u64 = |syntax|::skip(seg0, 0);
-                            let e0: u64 = |syntax|::token_end(seg0, s0);
-                            match equal_lower(@seg0[s0..e0], "to") {
-                                true -> false,
-                                false -> parse_stops(@mutable grad, body, 0)
-                            }
-                        }
-                    };
-                    match parsed_ok && (grad.count as u64) >= 2 {
-                        true -> {
-                            grad.active = true;
-                            GradResult { ok: true, grad: grad }
-                        },
-                        false -> GradResult { ok: false, grad: zero }
+                    // If first arg starts with "to" it was a malformed direction, not a color.
+                    let s0: u64 = |syntax|::skip(seg0, 0);
+                    let e0: u64 = |syntax|::token_end(seg0, s0);
+                    match equal_lower(@seg0[s0..e0], "to") {
+                        true -> false,
+                        false -> parse_stops(@mutable grad, body, 0)
                     }
                 }
+            };
+            match parsed_ok && (grad.count as u64) >= 2 {
+                true -> {
+                    grad.active = true;
+                    GradResult { ok: true, grad: grad }
+                },
+                false -> GradResult { ok: false, grad: zero }
             }
         }
     };
     result
 }
 
-// Parse one image token: none or linear-gradient(...).
+machine parse_radial_body(
+    body: @[u8],
+    kind: Kind
+) -> GradResult
+    reaches none
+{
+    let zero: Gradient = none_gradient();
+    let first: Split = scan_comma(body, 0, false, 0);
+    let result: GradResult = match !first.ok || first.stop == body.length || first.stop + 1 == body.length {
+        true -> GradResult { ok: false, grad: zero },
+        false -> {
+            mutable grad: Gradient = none_gradient();
+            grad.kind = kind;
+            let seg0: @[u8] = @body[..first.stop];
+            let tokens: PreludeTokens = tokenize_prelude(seg0);
+            let s0: u64 = tokens.starts[0];
+            let e0: u64 = tokens.ends[0];
+            let has_prelude: bool8 = match tokens.ok && tokens.count > 0 && s0 <= e0 && e0 <= seg0.length {
+                true -> is_radial_prelude_start(@seg0[s0..e0]),
+                false -> false
+            };
+            let parsed_ok: bool8 = match has_prelude {
+                true -> {
+                    let prel: RadialPreludeResult = parse_radial_prelude(seg0, @tokens);
+                    match prel.ok {
+                        false -> false,
+                        true -> {
+                            grad.radial = prel.spec;
+                            parse_stops(@mutable grad, body, first.stop + 1)
+                        }
+                    }
+                },
+                false -> parse_stops(@mutable grad, body, 0)
+            };
+            match parsed_ok && (grad.count as u64) >= 2 {
+                true -> {
+                    grad.active = true;
+                    GradResult { ok: true, grad: grad }
+                },
+                false -> GradResult { ok: false, grad: zero }
+            }
+        }
+    };
+    result
+}
+
+machine parse_gradient(
+    token: @[u8]
+) -> GradResult
+    reaches none
+{
+    let zero: Gradient = none_gradient();
+    let result: GradResult = match {
+        token.length < 17 || token[token.length - 1] != 41 -> GradResult { ok: false, grad: zero },
+        equal_lower(@token[..16], "linear-gradient(") -> parse_linear_body(@token[16..token.length - 1], Kind::Linear),
+        equal_lower(@token[..16], "radial-gradient(") -> parse_radial_body(@token[16..token.length - 1], Kind::Radial),
+        token.length >= 27 && equal_lower(@token[..26], "repeating-linear-gradient(") -> parse_linear_body(@token[26..token.length - 1], Kind::RepeatingLinear),
+        token.length >= 27 && equal_lower(@token[..26], "repeating-radial-gradient(") -> parse_radial_body(@token[26..token.length - 1], Kind::RepeatingRadial),
+        _ -> GradResult { ok: false, grad: zero }
+    };
+    result
+}
+
+// Parse one image token: none or a CSS Images 3 gradient function.
 machine parse_image_token(
     token: @[u8]
 ) -> ParsedImage
@@ -632,7 +1433,7 @@ machine parse_image_token(
     let result: ParsedImage = match {
         equal_lower(token, "none") -> ParsedImage { ok: true, value: SpecifiedImage::NoneVal, important: false },
         _ -> {
-            let grad: GradResult = parse_linear_gradient(token);
+            let grad: GradResult = parse_gradient(token);
             match grad.ok {
                 true -> ParsedImage {
                         ok: true,
@@ -671,7 +1472,7 @@ public machine parse_background_image(
                 important: important
             },
         _ -> {
-            let grad: GradResult = parse_linear_gradient(tok);
+            let grad: GradResult = parse_gradient(tok);
             match grad.ok {
                 true -> ParsedImage {
                         ok: true,
@@ -780,7 +1581,7 @@ public machine parse_background_shorthand(
 }
 
 machine resolve_stops(
-    grad: @mutable LinearGradient,
+    grad: @mutable Gradient,
     foreground: u32,
     font_size: u32,
     root_font_size: u32,
@@ -817,20 +1618,53 @@ machine resolve_stops(
     }
 }
 
+machine resolve_radial_spec(
+    spec: RadialSpec,
+    font_size: u32,
+    root_font_size: u32
+) -> RadialSpec
+    reaches none
+{
+    let extent: RadialExtent = match spec.extent {
+        RadialExtent::ExplicitCircle { radius } -> RadialExtent::ExplicitCircle {
+                radius: |size|::resolve_signed_font_units(radius, font_size, root_font_size)
+            },
+        RadialExtent::ExplicitEllipse { rx, ry } ->
+            RadialExtent::ExplicitEllipse {
+                rx: |size|::resolve_signed_font_units(rx, font_size, root_font_size),
+                ry: |size|::resolve_signed_font_units(ry, font_size, root_font_size)
+            },
+        _ -> spec.extent
+    };
+    RadialSpec {
+        shape: spec.shape,
+        extent: extent,
+        cx: PosAxis {
+            from_end: spec.cx.from_end,
+            offset: |size|::resolve_signed_font_units(spec.cx.offset, font_size, root_font_size)
+        },
+        cy: PosAxis {
+            from_end: spec.cy.from_end,
+            offset: |size|::resolve_signed_font_units(spec.cy.offset, font_size, root_font_size)
+        }
+    }
+}
+
 public machine resolve(
     spec: SpecifiedImage,
-    parent: LinearGradient,
+    parent: Gradient,
     foreground: u32,
     font_size: u32,
     root_font_size: u32
-) -> LinearGradient
+) -> Gradient
     reaches none
 {
-    let result: LinearGradient = match spec {
+    let result: Gradient = match spec {
         SpecifiedImage::Inherit -> parent,
         SpecifiedImage::Gradient { grad } -> {
-            mutable resolved: LinearGradient = grad;
+            mutable resolved: Gradient = grad;
             resolve_stops(@mutable resolved, foreground, font_size, root_font_size, 0);
+            resolved.radial = resolve_radial_spec(resolved.radial, font_size, root_font_size);
             resolved
         },
         _ -> none_gradient()
