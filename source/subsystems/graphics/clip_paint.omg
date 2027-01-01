@@ -1,0 +1,1001 @@
+use {omega}/language/core/float/float.omg as ieee;
+use {omega}/language/core/float/float_operations.omg;
+use subsystems/css/clip_path.omg;
+use subsystems/css/declarations.omg;
+use subsystems/css/size.omg;
+use subsystems/layout/blocks.omg;
+
+// Pure-Omega CSS Masking Level 1 `clip-path` geometry preparation and
+// per-pixel coverage evaluator for `inset()`, `circle()`, `ellipse()`,
+// `polygon()`, and `<geometry-box>`. Deterministic across native and Psi.
+
+const SQRT2: f64 = 1.41421356237309504880f64;
+
+public data PreparedClip [copy] {
+    active: bool8;
+    always_empty: bool8;
+    kind: |clip_path|::ShapeKind;
+    // Bounding box of clipped region in CSS pixels.
+    bb_x0: f64;
+    bb_y0: f64;
+    bb_x1: f64;
+    bb_y1: f64;
+    // Rounded rectangle parameters (for Inset and BoxOnly).
+    x0: f64;
+    y0: f64;
+    x1: f64;
+    y1: f64;
+    has_radius: bool8;
+    r_tl_x: f64;
+    r_tl_y: f64;
+    r_tr_x: f64;
+    r_tr_y: f64;
+    r_br_x: f64;
+    r_br_y: f64;
+    r_bl_x: f64;
+    r_bl_y: f64;
+    // Circle / Ellipse center and radii.
+    cx: f64;
+    cy: f64;
+    rx: f64;
+    ry: f64;
+    // Polygon fill rule and resolved vertices in CSS pixels.
+    even_odd: bool8;
+    poly_count: u8;
+    poly_x: [f64; 16];
+    poly_y: [f64; 16];
+}
+
+data RectF [copy] {
+    x0: f64;
+    y0: f64;
+    x1: f64;
+    y1: f64;
+}
+
+machine abs_f64(
+    x: f64
+) -> f64
+    reaches none
+{
+    transition x < 0.0f64 {
+        true -> -x,
+        false -> x
+    }
+}
+
+machine min_f64(
+    a: f64,
+    b: f64
+) -> f64
+    reaches none
+{
+    transition a <= b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine max_f64(
+    a: f64,
+    b: f64
+) -> f64
+    reaches none
+{
+    transition a >= b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine round_u8(
+    v: f64
+) -> u8
+    reaches none
+{
+    let result: u8 = match {
+        !(v > 0.0f64) -> 0u8,
+        v >= 254.5f64 -> 255u8,
+        _ -> {
+            let shifted: f64 = v + 0.5f64;
+            let bits: u64 = |ieee|::to_bits(shifted);
+            let exp: u64 = (bits >> 52u64) & 0x7ffu64;
+            match {
+                exp < 1023 -> 0u8,
+                exp >= 1031 -> 255u8,
+                _ -> {
+                    let mant: u64 = (bits & 0x000fffffffffffffu64) | 0x0010000000000000u64;
+                    let shift: u64 = 1075 - exp;
+                    let n: u64 = mant >> shift;
+                    match n > 255 {
+                        true -> 255u8,
+                        false -> n as u8
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine u64_to_f64(
+    n: u64
+) -> f64
+    reaches none
+{
+    |float_operations|::F64::from_u64(n)
+}
+
+machine i64_to_f64(
+    n: i64
+) -> f64
+    reaches none
+{
+    |float_operations|::F64::from_i64(n)
+}
+
+// Resolve a CSS Length (after em/rem resolution) to CSS pixels against `basis` and viewport.
+machine resolve_length_f64(
+    length: |size|::Length,
+    basis: f64,
+    vw: f64,
+    vh: f64
+) -> f64
+    reaches none
+{
+    let vmin: f64 = min_f64(vw, vh);
+    let vmax: f64 = max_f64(vw, vh);
+    let px: f64 = match length {
+        |size|::Length::Fixed { units } -> u64_to_f64(units as u64) / 64.0f64,
+        |size|::Length::Percent { millionths } -> basis * (u64_to_f64(millionths as u64) / 100000000.0f64),
+        |size|::Length::Vw { millionths } -> vw * (u64_to_f64(millionths as u64) / 100000000.0f64),
+        |size|::Length::Vh { millionths } -> vh * (u64_to_f64(millionths as u64) / 100000000.0f64),
+        |size|::Length::Vmin { millionths } -> vmin * (u64_to_f64(millionths as u64) / 100000000.0f64),
+        |size|::Length::Vmax { millionths } -> vmax * (u64_to_f64(millionths as u64) / 100000000.0f64),
+        |size|::Length::Calc { px as cpx, pct, vw as cvw, vh as cvh, vmin as cvmin, vmax as cvmax, em as _, rem as _ } ->
+            i64_to_f64(cpx as i64) / 64.0f64 + basis * (i64_to_f64(pct as i64) / 100000000.0f64) + vw * (i64_to_f64(cvw as i64) / 100000000.0f64) + vh * (i64_to_f64(cvh as i64) / 100000000.0f64) + vmin * (i64_to_f64(cvmin as i64) / 100000000.0f64) + vmax * (i64_to_f64(cvmax as i64) / 100000000.0f64),
+        _ -> 0.0f64
+    };
+    px
+}
+
+machine resolve_axis_f64(
+    axis: |clip_path|::PosAxis,
+    origin: f64,
+    span: f64,
+    vw: f64,
+    vh: f64
+) -> f64
+    reaches none
+{
+    let offset: f64 = resolve_length_f64(axis.length, span, vw, vh);
+    transition axis.from_end {
+        true -> origin + span - offset,
+        false -> origin + offset
+    }
+}
+
+machine scaled_border_f64(
+    border_units: u32,
+    tf_scale: i64,
+    has_tf: bool8
+) -> f64
+    reaches none
+{
+    let base: f64 = u64_to_f64(border_units as u64) / 64.0f64;
+    let res: f64 = match has_tf {
+        false -> base,
+        true -> {
+            let abs_scale: f64 = abs_f64(i64_to_f64(tf_scale)) / 1000000.0f64;
+            base * abs_scale
+        }
+    };
+    res
+}
+
+machine compute_ref_box(
+    ref_box: |clip_path|::RefBox,
+    style: |declarations|::Style,
+    box: |blocks|::Box
+) -> RectF
+    reaches none
+{
+    let bx0: f64 = u64_to_f64(box.x) / 64.0f64;
+    let by0: f64 = u64_to_f64(box.y) / 64.0f64;
+    let bx1: f64 = bx0 + u64_to_f64(box.width) / 64.0f64;
+    let by1: f64 = by0 + u64_to_f64(box.height) / 64.0f64;
+    let rect: RectF = match ref_box {
+        |clip_path|::RefBox::BorderBox -> RectF { x0: bx0, y0: by0, x1: bx1, y1: by1 },
+        |clip_path|::RefBox::PaddingBox -> {
+            let bt: f64 = scaled_border_f64(style.border_top_width, box.tf_sy, box.has_transform);
+            let br: f64 = scaled_border_f64(style.border_right_width, box.tf_sx, box.has_transform);
+            let bb: f64 = scaled_border_f64(style.border_bottom_width, box.tf_sy, box.has_transform);
+            let bl: f64 = scaled_border_f64(style.border_left_width, box.tf_sx, box.has_transform);
+            let px0: f64 = bx0 + bl;
+            let py0: f64 = by0 + bt;
+            let px1: f64 = max_f64(px0, bx1 - br);
+            let py1: f64 = max_f64(py0, by1 - bb);
+            RectF { x0: px0, y0: py0, x1: px1, y1: py1 }
+        },
+        |clip_path|::RefBox::ContentBox -> {
+            let cx0: f64 = u64_to_f64(box.content_x) / 64.0f64;
+            let cy0: f64 = u64_to_f64(box.content_y) / 64.0f64;
+            let cx1: f64 = cx0 + u64_to_f64(box.content_width) / 64.0f64;
+            let cy1: f64 = cy0 + u64_to_f64(box.content_height) / 64.0f64;
+            RectF { x0: cx0, y0: cy0, x1: cx1, y1: cy1 }
+        },
+        |clip_path|::RefBox::MarginBox -> {
+            let mt: f64 = u64_to_f64(box.margin_top) / 64.0f64;
+            let mr: f64 = u64_to_f64(box.margin_right) / 64.0f64;
+            let mb: f64 = u64_to_f64(box.margin_bottom) / 64.0f64;
+            let ml: f64 = u64_to_f64(box.margin_left) / 64.0f64;
+            RectF { x0: bx0 - ml, y0: by0 - mt, x1: bx1 + mr, y1: by1 + mb }
+        }
+    };
+    rect
+}
+
+machine empty_prepared(
+    active: bool8,
+    always_empty: bool8
+) -> PreparedClip
+    reaches none
+{
+    let z: [f64; 16] = [
+        0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64
+    ];
+    PreparedClip {
+        active: active,
+        always_empty: always_empty,
+        kind: |clip_path|::ShapeKind::None,
+        bb_x0: 0.0f64,
+        bb_y0: 0.0f64,
+        bb_x1: 0.0f64,
+        bb_y1: 0.0f64,
+        x0: 0.0f64,
+        y0: 0.0f64,
+        x1: 0.0f64,
+        y1: 0.0f64,
+        has_radius: false,
+        r_tl_x: 0.0f64,
+        r_tl_y: 0.0f64,
+        r_tr_x: 0.0f64,
+        r_tr_y: 0.0f64,
+        r_br_x: 0.0f64,
+        r_br_y: 0.0f64,
+        r_bl_x: 0.0f64,
+        r_bl_y: 0.0f64,
+        cx: 0.0f64,
+        cy: 0.0f64,
+        rx: 0.0f64,
+        ry: 0.0f64,
+        even_odd: false,
+        poly_count: 0,
+        poly_x: z,
+        poly_y: z
+    }
+}
+
+machine scale_radii_factor(
+    w: f64,
+    h: f64,
+    tl_x: f64,
+    tl_y: f64,
+    tr_x: f64,
+    tr_y: f64,
+    br_x: f64,
+    br_y: f64,
+    bl_x: f64,
+    bl_y: f64
+) -> f64
+    reaches none
+{
+    let f0: f64 = 1.0f64;
+    let s_top: f64 = tl_x + tr_x;
+    let f1: f64 = match s_top > w && s_top > 0.0f64 {
+        true -> min_f64(f0, w / s_top),
+        false -> f0
+    };
+    let s_bot: f64 = bl_x + br_x;
+    let f2: f64 = match s_bot > w && s_bot > 0.0f64 {
+        true -> min_f64(f1, w / s_bot),
+        false -> f1
+    };
+    let s_left: f64 = tl_y + bl_y;
+    let f3: f64 = match s_left > h && s_left > 0.0f64 {
+        true -> min_f64(f2, h / s_left),
+        false -> f2
+    };
+    let s_right: f64 = tr_y + br_y;
+    let f4: f64 = match s_right > h && s_right > 0.0f64 {
+        true -> min_f64(f3, h / s_right),
+        false -> f3
+    };
+    f4
+}
+
+machine make_rounded_prepared(
+    kind: |clip_path|::ShapeKind,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    raw_tl_x: f64,
+    raw_tl_y: f64,
+    raw_tr_x: f64,
+    raw_tr_y: f64,
+    raw_br_x: f64,
+    raw_br_y: f64,
+    raw_bl_x: f64,
+    raw_bl_y: f64
+) -> PreparedClip
+    reaches none
+{
+    let res: PreparedClip = match x1 <= x0 || y1 <= y0 {
+        true -> empty_prepared(true, true),
+        false -> {
+            let w: f64 = x1 - x0;
+            let h: f64 = y1 - y0;
+            let tl_x0: f64 = max_f64(0.0f64, raw_tl_x);
+            let tl_y0: f64 = max_f64(0.0f64, raw_tl_y);
+            let tr_x0: f64 = max_f64(0.0f64, raw_tr_x);
+            let tr_y0: f64 = max_f64(0.0f64, raw_tr_y);
+            let br_x0: f64 = max_f64(0.0f64, raw_br_x);
+            let br_y0: f64 = max_f64(0.0f64, raw_br_y);
+            let bl_x0: f64 = max_f64(0.0f64, raw_bl_x);
+            let bl_y0: f64 = max_f64(0.0f64, raw_bl_y);
+            let factor: f64 = scale_radii_factor(w, h, tl_x0, tl_y0, tr_x0, tr_y0, br_x0, br_y0, bl_x0, bl_y0);
+            let tl_x: f64 = tl_x0 * factor;
+            let tl_y: f64 = tl_y0 * factor;
+            let tr_x: f64 = tr_x0 * factor;
+            let tr_y: f64 = tr_y0 * factor;
+            let br_x: f64 = br_x0 * factor;
+            let br_y: f64 = br_y0 * factor;
+            let bl_x: f64 = bl_x0 * factor;
+            let bl_y: f64 = bl_y0 * factor;
+            let has_r: bool8 = (tl_x > 0.0f64 && tl_y > 0.0f64) || (tr_x > 0.0f64 && tr_y > 0.0f64) || (br_x > 0.0f64 && br_y > 0.0f64) || (bl_x > 0.0f64
+                && bl_y > 0.0f64);
+            let base: PreparedClip = empty_prepared(true, false);
+            PreparedClip {
+                active: true,
+                always_empty: false,
+                kind: kind,
+                bb_x0: x0,
+                bb_y0: y0,
+                bb_x1: x1,
+                bb_y1: y1,
+                x0: x0,
+                y0: y0,
+                x1: x1,
+                y1: y1,
+                has_radius: has_r,
+                r_tl_x: tl_x,
+                r_tl_y: tl_y,
+                r_tr_x: tr_x,
+                r_tr_y: tr_y,
+                r_br_x: br_x,
+                r_br_y: br_y,
+                r_bl_x: bl_x,
+                r_bl_y: bl_y,
+                cx: 0.0f64,
+                cy: 0.0f64,
+                rx: 0.0f64,
+                ry: 0.0f64,
+                even_odd: false,
+                poly_count: 0,
+                poly_x: base.poly_x,
+                poly_y: base.poly_y
+            }
+        }
+    };
+    res
+}
+
+machine resolve_poly_vertices(
+    clip: |clip_path|::ClipPath,
+    ref_rect: RectF,
+    vw: f64,
+    vh: f64,
+    index: u64,
+    xs: @mutable [f64; 16],
+    ys: @mutable [f64; 16]
+)
+    requires index <= 16
+    terminates by 16 - index
+    reaches none
+{
+    let done: bool8 = index >= 16 || index >= (clip.poly_count as u64);
+    match done {
+        true -> {},
+        false -> {
+            let ref_w: f64 = max_f64(0.0f64, ref_rect.x1 - ref_rect.x0);
+            let ref_h: f64 = max_f64(0.0f64, ref_rect.y1 - ref_rect.y0);
+            xs[index] = ref_rect.x0 + resolve_length_f64(clip.poly_x[index], ref_w, vw, vh);
+            ys[index] = ref_rect.y0 + resolve_length_f64(clip.poly_y[index], ref_h, vw, vh);
+        }
+    };
+    transition done {
+        true -> {},
+        false -> resolve_poly_vertices(clip, ref_rect, vw, vh, index + 1, xs, ys)
+    }
+}
+
+machine poly_bounds(
+    xs: @[f64; 16],
+    ys: @[f64; 16],
+    count: u64,
+    index: u64,
+    cur: RectF
+) -> RectF
+    requires count <= 16, index <= count
+    terminates by count - index
+    reaches none
+{
+    let res: RectF = match index == count {
+        true -> cur,
+        false ->
+            poly_bounds(
+                xs,
+                ys,
+                count,
+                index + 1,
+                RectF {
+                    x0: min_f64(cur.x0, xs[index]),
+                    y0: min_f64(cur.y0, ys[index]),
+                    x1: max_f64(cur.x1, xs[index]),
+                    y1: max_f64(cur.y1, ys[index])
+                }
+            )
+    };
+    res
+}
+
+public machine prepare_clip_path(
+    style: |declarations|::Style,
+    box: |blocks|::Box,
+    viewport_w: u64,
+    viewport_h: u64
+) -> PreparedClip
+    reaches none
+{
+    let clip: |clip_path|::ClipPath = style.clip_path;
+    let vw: f64 = u64_to_f64(viewport_w);
+    let vh: f64 = u64_to_f64(viewport_h);
+    let result: PreparedClip = match !clip.active {
+        true -> empty_prepared(false, false),
+        false -> {
+            let ref_rect: RectF = compute_ref_box(clip.ref_box, style, box);
+            let ref_w: f64 = max_f64(0.0f64, ref_rect.x1 - ref_rect.x0);
+            let ref_h: f64 = max_f64(0.0f64, ref_rect.y1 - ref_rect.y0);
+            match clip.kind {
+                |clip_path|::ShapeKind::BoxOnly -> {
+                    // Clip to the reference box with element border-radius adjusted inward.
+                    let bw: f64 = u64_to_f64(box.width) / 64.0f64;
+                    let bh: f64 = u64_to_f64(box.height) / 64.0f64;
+                    let bx0: f64 = u64_to_f64(box.x) / 64.0f64;
+                    let by0: f64 = u64_to_f64(box.y) / 64.0f64;
+                    let bx1: f64 = bx0 + bw;
+                    let by1: f64 = by0 + bh;
+                    let inset_l: f64 = ref_rect.x0 - bx0;
+                    let inset_t: f64 = ref_rect.y0 - by0;
+                    let inset_r: f64 = bx1 - ref_rect.x1;
+                    let inset_b: f64 = by1 - ref_rect.y1;
+                    let raw_tl_x: f64 = resolve_length_f64(style.border_top_left_radius.x, bw, vw, vh);
+                    let raw_tl_y: f64 = resolve_length_f64(style.border_top_left_radius.y, bh, vw, vh);
+                    let raw_tr_x: f64 = resolve_length_f64(style.border_top_right_radius.x, bw, vw, vh);
+                    let raw_tr_y: f64 = resolve_length_f64(style.border_top_right_radius.y, bh, vw, vh);
+                    let raw_br_x: f64 = resolve_length_f64(style.border_bottom_right_radius.x, bw, vw, vh);
+                    let raw_br_y: f64 = resolve_length_f64(style.border_bottom_right_radius.y, bh, vw, vh);
+                    let raw_bl_x: f64 = resolve_length_f64(style.border_bottom_left_radius.x, bw, vw, vh);
+                    let raw_bl_y: f64 = resolve_length_f64(style.border_bottom_left_radius.y, bh, vw, vh);
+                    let factor: f64 = scale_radii_factor(bw, bh, raw_tl_x, raw_tl_y, raw_tr_x, raw_tr_y, raw_br_x, raw_br_y, raw_bl_x, raw_bl_y);
+                    let adj_tl_x: f64 = max_f64(0.0f64, raw_tl_x * factor - inset_l);
+                    let adj_tl_y: f64 = max_f64(0.0f64, raw_tl_y * factor - inset_t);
+                    let adj_tr_x: f64 = max_f64(0.0f64, raw_tr_x * factor - inset_r);
+                    let adj_tr_y: f64 = max_f64(0.0f64, raw_tr_y * factor - inset_t);
+                    let adj_br_x: f64 = max_f64(0.0f64, raw_br_x * factor - inset_r);
+                    let adj_br_y: f64 = max_f64(0.0f64, raw_br_y * factor - inset_b);
+                    let adj_bl_x: f64 = max_f64(0.0f64, raw_bl_x * factor - inset_l);
+                    let adj_bl_y: f64 = max_f64(0.0f64, raw_bl_y * factor - inset_b);
+                    make_rounded_prepared(
+                        |clip_path|::ShapeKind::BoxOnly,
+                        ref_rect.x0,
+                        ref_rect.y0,
+                        ref_rect.x1,
+                        ref_rect.y1,
+                        adj_tl_x,
+                        adj_tl_y,
+                        adj_tr_x,
+                        adj_tr_y,
+                        adj_br_x,
+                        adj_br_y,
+                        adj_bl_x,
+                        adj_bl_y
+                    )
+                },
+                |clip_path|::ShapeKind::Inset -> {
+                    let top: f64 = resolve_length_f64(clip.in_top, ref_h, vw, vh);
+                    let right: f64 = resolve_length_f64(clip.in_right, ref_w, vw, vh);
+                    let bottom: f64 = resolve_length_f64(clip.in_bottom, ref_h, vw, vh);
+                    let left: f64 = resolve_length_f64(clip.in_left, ref_w, vw, vh);
+                    let x0: f64 = ref_rect.x0 + left;
+                    let y0: f64 = ref_rect.y0 + top;
+                    let x1: f64 = ref_rect.x1 - right;
+                    let y1: f64 = ref_rect.y1 - bottom;
+                    match x1 <= x0 || y1 <= y0 {
+                        true -> empty_prepared(true, true),
+                        false ->
+                            match !clip.has_round {
+                                true ->
+                                    make_rounded_prepared(
+                                        |clip_path|::ShapeKind::Inset,
+                                        x0,
+                                        y0,
+                                        x1,
+                                        y1,
+                                        0.0f64,
+                                        0.0f64,
+                                        0.0f64,
+                                        0.0f64,
+                                        0.0f64,
+                                        0.0f64,
+                                        0.0f64,
+                                        0.0f64
+                                    ),
+                                false -> {
+                                    // Per CSS Shapes 1, round radii percentages resolve against the reference box.
+                                    let iw: f64 = ref_w;
+                                    let ih: f64 = ref_h;
+                                    make_rounded_prepared(
+                                        |clip_path|::ShapeKind::Inset,
+                                        x0,
+                                        y0,
+                                        x1,
+                                        y1,
+                                        resolve_length_f64(clip.r_tl_x, iw, vw, vh),
+                                        resolve_length_f64(clip.r_tl_y, ih, vw, vh),
+                                        resolve_length_f64(clip.r_tr_x, iw, vw, vh),
+                                        resolve_length_f64(clip.r_tr_y, ih, vw, vh),
+                                        resolve_length_f64(clip.r_br_x, iw, vw, vh),
+                                        resolve_length_f64(clip.r_br_y, ih, vw, vh),
+                                        resolve_length_f64(clip.r_bl_x, iw, vw, vh),
+                                        resolve_length_f64(clip.r_bl_y, ih, vw, vh)
+                                    )
+                                }
+                            }
+                    }
+                },
+                |clip_path|::ShapeKind::Circle -> {
+                    let cx: f64 = resolve_axis_f64(clip.cx, ref_rect.x0, ref_w, vw, vh);
+                    let cy: f64 = resolve_axis_f64(clip.cy, ref_rect.y0, ref_h, vw, vh);
+                    let dx0: f64 = abs_f64(cx - ref_rect.x0);
+                    let dx1: f64 = abs_f64(ref_rect.x1 - cx);
+                    let dy0: f64 = abs_f64(cy - ref_rect.y0);
+                    let dy1: f64 = abs_f64(ref_rect.y1 - cy);
+                    let r: f64 = match clip.rx {
+                        |clip_path|::ShapeRadius::ClosestSide -> min_f64(min_f64(dx0, dx1), min_f64(dy0, dy1)),
+                        |clip_path|::ShapeRadius::FarthestSide -> max_f64(max_f64(dx0, dx1), max_f64(dy0, dy1)),
+                        |clip_path|::ShapeRadius::Length { value } -> {
+                            let diag: f64 = |float_operations|::F64::square_root(ref_w * ref_w + ref_h * ref_h) / SQRT2;
+                            max_f64(0.0f64, resolve_length_f64(value, diag, vw, vh))
+                        }
+                    };
+                    match r <= 0.0f64 {
+                        true -> empty_prepared(true, true),
+                        false -> {
+                            let base: PreparedClip = empty_prepared(true, false);
+                            PreparedClip {
+                                active: true,
+                                always_empty: false,
+                                kind: |clip_path|::ShapeKind::Circle,
+                                bb_x0: cx - r,
+                                bb_y0: cy - r,
+                                bb_x1: cx + r,
+                                bb_y1: cy + r,
+                                x0: 0.0f64,
+                                y0: 0.0f64,
+                                x1: 0.0f64,
+                                y1: 0.0f64,
+                                has_radius: false,
+                                r_tl_x: 0.0f64,
+                                r_tl_y: 0.0f64,
+                                r_tr_x: 0.0f64,
+                                r_tr_y: 0.0f64,
+                                r_br_x: 0.0f64,
+                                r_br_y: 0.0f64,
+                                r_bl_x: 0.0f64,
+                                r_bl_y: 0.0f64,
+                                cx: cx,
+                                cy: cy,
+                                rx: r,
+                                ry: r,
+                                even_odd: false,
+                                poly_count: 0,
+                                poly_x: base.poly_x,
+                                poly_y: base.poly_y
+                            }
+                        }
+                    }
+                },
+                |clip_path|::ShapeKind::Ellipse -> {
+                    let cx: f64 = resolve_axis_f64(clip.cx, ref_rect.x0, ref_w, vw, vh);
+                    let cy: f64 = resolve_axis_f64(clip.cy, ref_rect.y0, ref_h, vw, vh);
+                    let dx0: f64 = abs_f64(cx - ref_rect.x0);
+                    let dx1: f64 = abs_f64(ref_rect.x1 - cx);
+                    let dy0: f64 = abs_f64(cy - ref_rect.y0);
+                    let dy1: f64 = abs_f64(ref_rect.y1 - cy);
+                    let rx: f64 = match clip.rx {
+                        |clip_path|::ShapeRadius::ClosestSide -> min_f64(dx0, dx1),
+                        |clip_path|::ShapeRadius::FarthestSide -> max_f64(dx0, dx1),
+                        |clip_path|::ShapeRadius::Length { value } -> max_f64(0.0f64, resolve_length_f64(value, ref_w, vw, vh))
+                    };
+                    let ry: f64 = match clip.ry {
+                        |clip_path|::ShapeRadius::ClosestSide -> min_f64(dy0, dy1),
+                        |clip_path|::ShapeRadius::FarthestSide -> max_f64(dy0, dy1),
+                        |clip_path|::ShapeRadius::Length { value } -> max_f64(0.0f64, resolve_length_f64(value, ref_h, vw, vh))
+                    };
+                    match rx <= 0.0f64 || ry <= 0.0f64 {
+                        true -> empty_prepared(true, true),
+                        false -> {
+                            let base: PreparedClip = empty_prepared(true, false);
+                            PreparedClip {
+                                active: true,
+                                always_empty: false,
+                                kind: |clip_path|::ShapeKind::Ellipse,
+                                bb_x0: cx - rx,
+                                bb_y0: cy - ry,
+                                bb_x1: cx + rx,
+                                bb_y1: cy + ry,
+                                x0: 0.0f64,
+                                y0: 0.0f64,
+                                x1: 0.0f64,
+                                y1: 0.0f64,
+                                has_radius: false,
+                                r_tl_x: 0.0f64,
+                                r_tl_y: 0.0f64,
+                                r_tr_x: 0.0f64,
+                                r_tr_y: 0.0f64,
+                                r_br_x: 0.0f64,
+                                r_br_y: 0.0f64,
+                                r_bl_x: 0.0f64,
+                                r_bl_y: 0.0f64,
+                                cx: cx,
+                                cy: cy,
+                                rx: rx,
+                                ry: ry,
+                                even_odd: false,
+                                poly_count: 0,
+                                poly_x: base.poly_x,
+                                poly_y: base.poly_y
+                            }
+                        }
+                    }
+                },
+                |clip_path|::ShapeKind::Polygon ->
+                    match clip.poly_count < 3 || clip.poly_count > 16 {
+                        true -> empty_prepared(true, true),
+                        false -> {
+                            let base: PreparedClip = empty_prepared(true, false);
+                            mutable xs: [f64; 16] = base.poly_x;
+                            mutable ys: [f64; 16] = base.poly_y;
+                            resolve_poly_vertices(clip, ref_rect, vw, vh, 0, @mutable xs, @mutable ys);
+                            let count: u64 = clip.poly_count as u64;
+                            let init_bb: RectF = RectF { x0: xs[0], y0: ys[0], x1: xs[0], y1: ys[0] };
+                            let bb: RectF = poly_bounds(@xs, @ys, count, 1, init_bb);
+                            match bb.x1 <= bb.x0 || bb.y1 <= bb.y0 {
+                                true -> empty_prepared(true, true),
+                                false ->
+                                    PreparedClip {
+                                        active: true,
+                                        always_empty: false,
+                                        kind: |clip_path|::ShapeKind::Polygon,
+                                        bb_x0: bb.x0,
+                                        bb_y0: bb.y0,
+                                        bb_x1: bb.x1,
+                                        bb_y1: bb.y1,
+                                        x0: 0.0f64,
+                                        y0: 0.0f64,
+                                        x1: 0.0f64,
+                                        y1: 0.0f64,
+                                        has_radius: false,
+                                        r_tl_x: 0.0f64,
+                                        r_tl_y: 0.0f64,
+                                        r_tr_x: 0.0f64,
+                                        r_tr_y: 0.0f64,
+                                        r_br_x: 0.0f64,
+                                        r_br_y: 0.0f64,
+                                        r_bl_x: 0.0f64,
+                                        r_bl_y: 0.0f64,
+                                        cx: 0.0f64,
+                                        cy: 0.0f64,
+                                        rx: 0.0f64,
+                                        ry: 0.0f64,
+                                        even_odd: clip.fill_rule in |clip_path|::FillRule::EvenOdd,
+                                        poly_count: clip.poly_count,
+                                        poly_x: xs,
+                                        poly_y: ys
+                                    }
+                            }
+                        }
+                    },
+                |clip_path|::ShapeKind::None -> empty_prepared(false, false)
+            }
+        }
+    };
+    result
+}
+
+machine point_in_rounded_rect(
+    prep: @PreparedClip,
+    sx: f64,
+    sy: f64
+) -> bool8
+    reaches none
+{
+    let inside: bool8 = match sx < prep.x0 || sx > prep.x1 || sy < prep.y0 || sy > prep.y1 {
+        true -> false,
+        false ->
+            match !prep.has_radius {
+                true -> true,
+                false -> {
+                    // Top-left corner
+                    let tl_ok: bool8 = match prep.r_tl_x > 0.0f64 && prep.r_tl_y > 0.0f64 && sx < prep.x0 + prep.r_tl_x && sy < prep.y0 + prep.r_tl_y {
+                        true -> {
+                            let dx: f64 = (prep.x0 + prep.r_tl_x - sx) / prep.r_tl_x;
+                            let dy: f64 = (prep.y0 + prep.r_tl_y - sy) / prep.r_tl_y;
+                            dx * dx + dy * dy <= 1.0f64
+                        },
+                        false -> true
+                    };
+                    // Top-right corner
+                    let tr_ok: bool8 = match tl_ok && prep.r_tr_x > 0.0f64 && prep.r_tr_y > 0.0f64 && sx > prep.x1 - prep.r_tr_x && sy < prep.y0 + prep.r_tr_y {
+                        true -> {
+                            let dx: f64 = (sx - (prep.x1 - prep.r_tr_x)) / prep.r_tr_x;
+                            let dy: f64 = (prep.y0 + prep.r_tr_y - sy) / prep.r_tr_y;
+                            dx * dx + dy * dy <= 1.0f64
+                        },
+                        false -> tl_ok
+                    };
+                    // Bottom-right corner
+                    let br_ok: bool8 = match tr_ok && prep.r_br_x > 0.0f64 && prep.r_br_y > 0.0f64 && sx > prep.x1 - prep.r_br_x && sy > prep.y1 - prep.r_br_y {
+                        true -> {
+                            let dx: f64 = (sx - (prep.x1 - prep.r_br_x)) / prep.r_br_x;
+                            let dy: f64 = (sy - (prep.y1 - prep.r_br_y)) / prep.r_br_y;
+                            dx * dx + dy * dy <= 1.0f64
+                        },
+                        false -> tr_ok
+                    };
+                    // Bottom-left corner
+                    match br_ok && prep.r_bl_x > 0.0f64 && prep.r_bl_y > 0.0f64 && sx < prep.x0 + prep.r_bl_x && sy > prep.y1 - prep.r_bl_y {
+                        true -> {
+                            let dx: f64 = (prep.x0 + prep.r_bl_x - sx) / prep.r_bl_x;
+                            let dy: f64 = (sy - (prep.y1 - prep.r_bl_y)) / prep.r_bl_y;
+                            dx * dx + dy * dy <= 1.0f64
+                        },
+                        false -> br_ok
+                    }
+                }
+            }
+    };
+    inside
+}
+
+machine point_in_ellipse(
+    prep: @PreparedClip,
+    sx: f64,
+    sy: f64
+) -> bool8
+    reaches none
+{
+    let dx: f64 = (sx - prep.cx) / prep.rx;
+    let dy: f64 = (sy - prep.cy) / prep.ry;
+    dx * dx + dy * dy <= 1.0f64
+}
+
+machine poly_even_odd_loop(
+    prep: @PreparedClip,
+    sx: f64,
+    sy: f64,
+    count: u64,
+    index: u64,
+    inside: bool8
+) -> bool8
+    requires count >= 3, count <= 16, index <= count
+    terminates by count - index
+    reaches none
+{
+    let res: bool8 = match index == count {
+        true -> inside,
+        false -> {
+            let prev: u64 = match index == 0 {
+                true -> count - 1,
+                false -> index - 1
+            };
+            let yi: f64 = prep.poly_y[index];
+            let yj: f64 = prep.poly_y[prev];
+            let xi: f64 = prep.poly_x[index];
+            let xj: f64 = prep.poly_x[prev];
+            let crosses: bool8 = (yi > sy) != (yj > sy);
+            let toggled: bool8 = match crosses {
+                false -> inside,
+                true -> {
+                    let x_int: f64 = xi + (sy - yi) * (xj - xi) / (yj - yi);
+                    match sx < x_int {
+                        true -> !inside,
+                        false -> inside
+                    }
+                }
+            };
+            poly_even_odd_loop(prep, sx, sy, count, index + 1, toggled)
+        }
+    };
+    res
+}
+
+machine poly_nonzero_loop(
+    prep: @PreparedClip,
+    sx: f64,
+    sy: f64,
+    count: u64,
+    index: u64,
+    winding: i32
+) -> bool8
+    requires count >= 3, count <= 16, index <= count
+    terminates by count - index
+    reaches none
+{
+    let res: bool8 = match index == count {
+        true -> winding != 0,
+        false -> {
+            let next_i: u64 = match index + 1 == count {
+                true -> 0,
+                false -> index + 1
+            };
+            let xi: f64 = prep.poly_x[index];
+            let yi: f64 = prep.poly_y[index];
+            let xj: f64 = prep.poly_x[next_i];
+            let yj: f64 = prep.poly_y[next_i];
+            let delta: i32 = match {
+                yi <= sy && yj > sy -> {
+                    let cross: f64 = (xj - xi) * (sy - yi) - (sx - xi) * (yj - yi);
+                    match cross > 0.0f64 {
+                        true -> 1,
+                        false -> 0
+                    }
+                },
+                yi > sy && yj <= sy -> {
+                    let cross: f64 = (xj - xi) * (sy - yi) - (sx - xi) * (yj - yi);
+                    match cross < 0.0f64 {
+                        true -> -1,
+                        false -> 0
+                    }
+                },
+                _ -> 0
+            };
+            let next_w: i32 = match winding > - 1000 && winding < 1000 {
+                true -> winding + delta,
+                false -> winding
+            };
+            poly_nonzero_loop(prep, sx, sy, count, index + 1, next_w)
+        }
+    };
+    res
+}
+
+machine point_in_shape(
+    prep: @PreparedClip,
+    sx: f64,
+    sy: f64
+) -> bool8
+    reaches none
+{
+    let inside: bool8 = match prep.kind {
+        |clip_path|::ShapeKind::BoxOnly -> point_in_rounded_rect(prep, sx, sy),
+        |clip_path|::ShapeKind::Inset -> point_in_rounded_rect(prep, sx, sy),
+        |clip_path|::ShapeKind::Circle -> point_in_ellipse(prep, sx, sy),
+        |clip_path|::ShapeKind::Ellipse -> point_in_ellipse(prep, sx, sy),
+        |clip_path|::ShapeKind::Polygon -> {
+            let count: u64 = prep.poly_count as u64;
+            match count >= 3 && count <= 16 {
+                false -> false,
+                true ->
+                    match prep.even_odd {
+                        true -> poly_even_odd_loop(prep, sx, sy, count, 0, false),
+                        false -> poly_nonzero_loop(prep, sx, sy, count, 0, 0)
+                    }
+            }
+        },
+        _ -> true
+    };
+    inside
+}
+
+machine sample_row(
+    prep: @PreparedClip,
+    px: f64,
+    sy: f64,
+    col: u8,
+    hits: u32
+) -> u32
+    requires col <= 4, hits <= 16
+    ensures result <= 16
+    terminates by 4 - col
+    reaches none
+{
+    let total: u32 = match col == 4 {
+        true -> hits,
+        false -> {
+            let ox: f64 = (u64_to_f64(col as u64) + 0.5f64) * 0.25f64;
+            let next_hits: u32 = match hits < 16 && point_in_shape(prep, px + ox, sy) {
+                true -> hits + 1,
+                false -> hits
+            };
+            sample_row(prep, px, sy, col + 1, next_hits)
+        }
+    };
+    total
+}
+
+machine sample_4x4(
+    prep: @PreparedClip,
+    px: f64,
+    py: f64,
+    row: u8,
+    hits: u32
+) -> u32
+    requires row <= 4, hits <= 16
+    ensures result <= 16
+    terminates by 4 - row
+    reaches none
+{
+    let total: u32 = match row == 4 {
+        true -> hits,
+        false -> {
+            let oy: f64 = (u64_to_f64(row as u64) + 0.5f64) * 0.25f64;
+            let next_hits: u32 = sample_row(prep, px, py + oy, 0, hits);
+            sample_4x4(prep, px, py, row + 1, next_hits)
+        }
+    };
+    total
+}
+
+// Compute 0..255 clip-path coverage for integer pixel `(px_u, py_u)` occupying
+// `[px_u, px_u + 1) x [py_u, py_u + 1)` in CSS pixels.
+public machine pixel_coverage(
+    prep: @PreparedClip,
+    px_u: u64,
+    py_u: u64
+) -> u8
+    reaches none
+{
+    let px: f64 = u64_to_f64(px_u);
+    let py: f64 = u64_to_f64(py_u);
+    let cov: u8 = match {
+        !prep.active -> 255u8,
+        prep.always_empty -> 0u8,
+        // Quick reject outside shape bounding box.
+        px + 1.0f64 <= prep.bb_x0 || px >= prep.bb_x1 || py + 1.0f64 <= prep.bb_y0 || py >= prep.bb_y1 -> 0u8,
+        // Exact analytic coverage for unrounded Inset / BoxOnly.
+        ((prep.kind in |clip_path|::ShapeKind::Inset) || (prep.kind in |clip_path|::ShapeKind::BoxOnly)) && !prep.has_radius -> {
+            let ox: f64 = min_f64(px + 1.0f64, prep.x1) - max_f64(px, prep.x0);
+            let oy: f64 = min_f64(py + 1.0f64, prep.y1) - max_f64(py, prep.y0);
+            match ox <= 0.0f64 || oy <= 0.0f64 {
+                true -> 0u8,
+                false ->
+                    match ox >= 1.0f64 && oy >= 1.0f64 {
+                        true -> 255u8,
+                        false -> round_u8(ox * oy * 255.0f64)
+                    }
+            }
+        },
+        // Fast full-interior check for convex shapes (rounded rect, circle, ellipse).
+        !(prep.kind in |clip_path|::ShapeKind::Polygon) && point_in_shape(prep, px, py) && point_in_shape(prep, px + 1.0f64, py) && point_in_shape(prep, px, py + 1.0f64) && point_in_shape(prep, px + 1.0f64, py + 1.0f64) ->
+            255u8,
+        // 4x4 stratified supersampling on curved / polygon pixels.
+        _ -> {
+            let hits: u32 = sample_4x4(prep, px, py, 0, 0);
+            ((hits * 255u32 + 8u32) / 16u32) as u8
+        }
+    };
+    cov
+}

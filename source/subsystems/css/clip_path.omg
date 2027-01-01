@@ -1,0 +1,1488 @@
+use subsystems/css/size.omg;
+use subsystems/css/syntax.omg;
+use subsystems/infra/ascii.omg;
+
+// Pure-Omega CSS Masking Level 1 `clip-path` parser and computed-value
+// resolver supporting `none`, `<geometry-box>` (`border-box`, `padding-box`,
+// `content-box`, `margin-box`), and `<basic-shape>` (`inset()`, `circle()`,
+// `ellipse()`, `polygon()`). Bounded to 16 polygon vertices; unsupported or
+// malformed declarations fail closed.
+
+public data RefBox [copy] {
+    case BorderBox;
+    case PaddingBox;
+    case ContentBox;
+    case MarginBox;
+}
+
+public data FillRule [copy] {
+    case NonZero;
+    case EvenOdd;
+}
+
+public data ShapeRadius [copy] {
+    case ClosestSide;
+    case FarthestSide;
+    case Length(value: |size|::Length);
+}
+
+public data PosAxis [copy] {
+    from_end: bool8;
+    length: |size|::Length;
+}
+
+public data ShapeKind [copy] {
+    case None;
+    case BoxOnly;
+    case Inset;
+    case Circle;
+    case Ellipse;
+    case Polygon;
+}
+
+public data ClipPath [copy] {
+    active: bool8;
+    ref_box: RefBox;
+    kind: ShapeKind;
+    // Inset edges (top, right, bottom, left) and optional rounded corners.
+    in_top: |size|::Length;
+    in_right: |size|::Length;
+    in_bottom: |size|::Length;
+    in_left: |size|::Length;
+    has_round: bool8;
+    r_tl_x: |size|::Length;
+    r_tl_y: |size|::Length;
+    r_tr_x: |size|::Length;
+    r_tr_y: |size|::Length;
+    r_br_x: |size|::Length;
+    r_br_y: |size|::Length;
+    r_bl_x: |size|::Length;
+    r_bl_y: |size|::Length;
+    // Circle / Ellipse center and radii.
+    cx: PosAxis;
+    cy: PosAxis;
+    rx: ShapeRadius;
+    ry: ShapeRadius;
+    // Polygon fill rule and vertices (up to 16).
+    fill_rule: FillRule;
+    poly_count: u8;
+    poly_x: [|size|::Length; 16];
+    poly_y: [|size|::Length; 16];
+}
+
+public data SpecifiedClipPath [copy] {
+    case Unset;
+    case Inherit;
+    case Initial;
+    case Value(value: ClipPath);
+}
+
+public data ParsedClipPath [copy] {
+    ok: bool8;
+    value: SpecifiedClipPath;
+    important: bool8;
+}
+
+data AxisPair [copy] {
+    ok: bool8;
+    cx: PosAxis;
+    cy: PosAxis;
+}
+
+data PosToken [copy] {
+    start: u64;
+    stop: u64;
+}
+
+data PosAxisKind [copy] {
+    case Invalid;
+    case Center;
+    case Left;
+    case Right;
+    case Top;
+    case Bottom;
+    case Length(value: |size|::Length);
+}
+
+data RadiiQuad [copy] {
+    ok: bool8;
+    tl: |size|::Length;
+    tr: |size|::Length;
+    br: |size|::Length;
+    bl: |size|::Length;
+    next: u64;
+}
+
+data PolyState [copy] {
+    ok: bool8;
+    count: u8;
+    xs: [|size|::Length; 16];
+    ys: [|size|::Length; 16];
+}
+
+data RefBoxParse [copy] {
+    found: bool8;
+    box: RefBox;
+}
+
+data ShapeParse [copy] {
+    ok: bool8;
+    value: ClipPath;
+}
+
+machine zero_len(
+) -> |size|::Length
+    reaches none
+{
+    |size|::Length::Fixed { units: 0 }
+}
+
+machine pct_len(
+    millionths: u32
+) -> |size|::Length
+    reaches none
+{
+    |size|::Length::Percent { millionths: millionths }
+}
+
+machine center_axis(
+) -> PosAxis
+    reaches none
+{
+    PosAxis { from_end: false, length: pct_len(50000000) }
+}
+
+public machine none_clip_path(
+) -> ClipPath
+    reaches none
+{
+    let z: |size|::Length = zero_len();
+    let c: PosAxis = center_axis();
+    ClipPath {
+        active: false,
+        ref_box: RefBox::BorderBox,
+        kind: ShapeKind::None,
+        in_top: z,
+        in_right: z,
+        in_bottom: z,
+        in_left: z,
+        has_round: false,
+        r_tl_x: z,
+        r_tl_y: z,
+        r_tr_x: z,
+        r_tr_y: z,
+        r_br_x: z,
+        r_br_y: z,
+        r_bl_x: z,
+        r_bl_y: z,
+        cx: c,
+        cy: c,
+        rx: ShapeRadius::ClosestSide,
+        ry: ShapeRadius::ClosestSide,
+        fill_rule: FillRule::NonZero,
+        poly_count: 0,
+        poly_x: [z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z],
+        poly_y: [z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z]
+    }
+}
+
+machine equal_lower(
+    token: @[u8],
+    expected: @[u8]
+) -> bool8
+    reaches none
+{
+    |ascii|::matches_lower(token, expected, 0)
+}
+
+machine skip_ws(
+    input: @[u8],
+    index: u64
+) -> u64
+    requires index <= input.length
+    ensures index <= result, result <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    |syntax|::skip(input, index)
+}
+
+machine scan_paren_end(
+    input: @[u8],
+    index: u64,
+    depth: u64
+) -> u64
+    requires index <= input.length
+    ensures index <= result, result <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    let stop: u64 = match {
+        index == input.length || depth == 0 -> index,
+        input[index] == 40 ->
+            match depth < 64 {
+                true -> scan_paren_end(input, index + 1, depth + 1),
+                false -> input.length
+            },
+        input[index] == 41 -> scan_paren_end(input, index + 1, depth - 1),
+        _ -> scan_paren_end(input, index + 1, depth)
+    };
+    stop
+}
+
+// Scan one component token stopping at whitespace, comment start, comma, slash, or '!'.
+// Keeps balanced parentheses (e.g., calc(...), inset(...)) intact.
+machine scan_token_end(
+    input: @[u8],
+    index: u64,
+    stop_comma: bool8,
+    stop_slash: bool8
+) -> u64
+    requires index <= input.length
+    ensures index <= result, result <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    let stop: u64 = match {
+        index == input.length -> index,
+        |ascii|::space(input[index]) -> index,
+        input[index] == 33 -> index,
+        stop_comma && input[index] == 44 -> index,
+        stop_slash && input[index] == 47 -> index,
+        index + 1 < input.length && input[index] == 47 && input[index + 1] == 42 -> index,
+        input[index] == 40 -> scan_paren_end(input, index + 1, 1),
+        input[index] == 41 -> index,
+        _ -> scan_token_end(input, index + 1, stop_comma, stop_slash)
+    };
+    stop
+}
+
+// Verify balanced closing ')' at end of function token `name(...)`.
+machine find_func_open(
+    token: @[u8],
+    index: u64
+) -> u64
+    requires index <= token.length
+    ensures index <= result, result <= token.length
+    terminates by token.length - index
+    reaches none
+{
+    transition {
+        index == token.length -> token.length,
+        token[index] == 40 -> index,
+        _ -> find_func_open(token, index + 1)
+    }
+}
+
+machine parse_ref_box_token(
+    token: @[u8]
+) -> RefBoxParse
+    reaches none
+{
+    let res: RefBoxParse = match {
+        equal_lower(token, "border-box") -> RefBoxParse { found: true, box: RefBox::BorderBox },
+        equal_lower(token, "padding-box") -> RefBoxParse { found: true, box: RefBox::PaddingBox },
+        equal_lower(token, "content-box") -> RefBoxParse { found: true, box: RefBox::ContentBox },
+        equal_lower(token, "margin-box") -> RefBoxParse { found: true, box: RefBox::MarginBox },
+        _ -> RefBoxParse { found: false, box: RefBox::BorderBox }
+    };
+    res
+}
+
+// Check trailing `!important` starting at `index`.
+data ImpTail [copy] {
+    ok: bool8;
+    important: bool8;
+}
+
+machine parse_important_tail(
+    input: @[u8],
+    index: u64
+) -> ImpTail
+    requires index <= input.length
+    reaches none
+{
+    let start: u64 = skip_ws(input, index);
+    let tail: ImpTail = match {
+        start == input.length -> ImpTail { ok: true, important: false },
+        input[start] != 33 -> ImpTail { ok: false, important: false },
+        _ -> {
+            let word_start: u64 = skip_ws(input, start + 1);
+            let word_end: u64 = scan_token_end(input, word_start, false, false);
+            let after: u64 = skip_ws(input, word_end);
+            match after == input.length && equal_lower(@input[word_start..word_end], "important") {
+                true -> ImpTail { ok: true, important: true },
+                false -> ImpTail { ok: false, important: false }
+            }
+        }
+    };
+    tail
+}
+
+// Parse a non-negative <length-percentage> (rejecting negative numbers / negative const calc).
+machine parse_nonneg_lp(
+    token: @[u8]
+) -> |size|::Specified
+    reaches none
+{
+    |size|::parse_length(token)
+}
+
+// Parse a signed <length-percentage> (allowing negative numbers / calc).
+machine parse_signed_lp(
+    token: @[u8]
+) -> |size|::Specified
+    reaches none
+{
+    |size|::parse_signed_length(token)
+}
+
+// Parse 1..4 non-negative corner radii stopping at '/' or end of input.
+machine parse_radii_quad(
+    input: @[u8],
+    index: u64,
+    count: u8,
+    r0: |size|::Length,
+    r1: |size|::Length,
+    r2: |size|::Length,
+    r3: |size|::Length
+) -> RadiiQuad
+    requires index <= input.length
+    ensures result.next <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    let start: u64 = skip_ws(input, index);
+    let res: RadiiQuad = match {
+        start == input.length || input[start] == 47 ->
+            match count {
+                1 -> RadiiQuad { ok: true, tl: r0, tr: r0, br: r0, bl: r0, next: start },
+                2 -> RadiiQuad { ok: true, tl: r0, tr: r1, br: r0, bl: r1, next: start },
+                3 -> RadiiQuad { ok: true, tl: r0, tr: r1, br: r2, bl: r1, next: start },
+                4 -> RadiiQuad { ok: true, tl: r0, tr: r1, br: r2, bl: r3, next: start },
+                _ -> RadiiQuad { ok: false, tl: r0, tr: r0, br: r0, bl: r0, next: start }
+            },
+        count >= 4 -> RadiiQuad { ok: false, tl: r0, tr: r0, br: r0, bl: r0, next: start },
+        _ -> {
+            let stop: u64 = scan_token_end(input, start, true, true);
+            match stop <= start {
+                true -> RadiiQuad { ok: false, tl: r0, tr: r0, br: r0, bl: r0, next: start },
+                false ->
+                    match parse_nonneg_lp(@input[start..stop]) {
+                        |size|::Specified::Explicit { length } ->
+                            match count {
+                                0 -> parse_radii_quad(input, stop, 1, length, r1, r2, r3),
+                                1 -> parse_radii_quad(input, stop, 2, r0, length, r2, r3),
+                                2 -> parse_radii_quad(input, stop, 3, r0, r1, length, r3),
+                                _ -> parse_radii_quad(input, stop, 4, r0, r1, r2, length)
+                            },
+                        _ -> RadiiQuad { ok: false, tl: r0, tr: r0, br: r0, bl: r0, next: start }
+                    }
+            }
+        }
+    };
+    res
+}
+
+machine parse_inset_edges(
+    input: @[u8],
+    index: u64,
+    count: u8,
+    e0: |size|::Length,
+    e1: |size|::Length,
+    e2: |size|::Length,
+    e3: |size|::Length
+) -> ShapeParse
+    requires index <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    let base: ClipPath = none_clip_path();
+    let fail: ShapeParse = ShapeParse { ok: false, value: base };
+    let start: u64 = skip_ws(input, index);
+    let res: ShapeParse = match start == input.length {
+        true ->
+            match count {
+                1 ->
+                    ShapeParse {
+                        ok: true,
+                        value: ClipPath {
+                            active: true,
+                            ref_box: RefBox::BorderBox,
+                            kind: ShapeKind::Inset,
+                            in_top: e0,
+                            in_right: e0,
+                            in_bottom: e0,
+                            in_left: e0,
+                            has_round: false,
+                            r_tl_x: base.r_tl_x,
+                            r_tl_y: base.r_tl_y,
+                            r_tr_x: base.r_tr_x,
+                            r_tr_y: base.r_tr_y,
+                            r_br_x: base.r_br_x,
+                            r_br_y: base.r_br_y,
+                            r_bl_x: base.r_bl_x,
+                            r_bl_y: base.r_bl_y,
+                            cx: base.cx,
+                            cy: base.cy,
+                            rx: base.rx,
+                            ry: base.ry,
+                            fill_rule: base.fill_rule,
+                            poly_count: 0,
+                            poly_x: base.poly_x,
+                            poly_y: base.poly_y
+                        }
+                    },
+                2 ->
+                    ShapeParse {
+                        ok: true,
+                        value: ClipPath {
+                            active: true,
+                            ref_box: RefBox::BorderBox,
+                            kind: ShapeKind::Inset,
+                            in_top: e0,
+                            in_right: e1,
+                            in_bottom: e0,
+                            in_left: e1,
+                            has_round: false,
+                            r_tl_x: base.r_tl_x,
+                            r_tl_y: base.r_tl_y,
+                            r_tr_x: base.r_tr_x,
+                            r_tr_y: base.r_tr_y,
+                            r_br_x: base.r_br_x,
+                            r_br_y: base.r_br_y,
+                            r_bl_x: base.r_bl_x,
+                            r_bl_y: base.r_bl_y,
+                            cx: base.cx,
+                            cy: base.cy,
+                            rx: base.rx,
+                            ry: base.ry,
+                            fill_rule: base.fill_rule,
+                            poly_count: 0,
+                            poly_x: base.poly_x,
+                            poly_y: base.poly_y
+                        }
+                    },
+                3 ->
+                    ShapeParse {
+                        ok: true,
+                        value: ClipPath {
+                            active: true,
+                            ref_box: RefBox::BorderBox,
+                            kind: ShapeKind::Inset,
+                            in_top: e0,
+                            in_right: e1,
+                            in_bottom: e2,
+                            in_left: e1,
+                            has_round: false,
+                            r_tl_x: base.r_tl_x,
+                            r_tl_y: base.r_tl_y,
+                            r_tr_x: base.r_tr_x,
+                            r_tr_y: base.r_tr_y,
+                            r_br_x: base.r_br_x,
+                            r_br_y: base.r_br_y,
+                            r_bl_x: base.r_bl_x,
+                            r_bl_y: base.r_bl_y,
+                            cx: base.cx,
+                            cy: base.cy,
+                            rx: base.rx,
+                            ry: base.ry,
+                            fill_rule: base.fill_rule,
+                            poly_count: 0,
+                            poly_x: base.poly_x,
+                            poly_y: base.poly_y
+                        }
+                    },
+                4 ->
+                    ShapeParse {
+                        ok: true,
+                        value: ClipPath {
+                            active: true,
+                            ref_box: RefBox::BorderBox,
+                            kind: ShapeKind::Inset,
+                            in_top: e0,
+                            in_right: e1,
+                            in_bottom: e2,
+                            in_left: e3,
+                            has_round: false,
+                            r_tl_x: base.r_tl_x,
+                            r_tl_y: base.r_tl_y,
+                            r_tr_x: base.r_tr_x,
+                            r_tr_y: base.r_tr_y,
+                            r_br_x: base.r_br_x,
+                            r_br_y: base.r_br_y,
+                            r_bl_x: base.r_bl_x,
+                            r_bl_y: base.r_bl_y,
+                            cx: base.cx,
+                            cy: base.cy,
+                            rx: base.rx,
+                            ry: base.ry,
+                            fill_rule: base.fill_rule,
+                            poly_count: 0,
+                            poly_x: base.poly_x,
+                            poly_y: base.poly_y
+                        }
+                    },
+                _ -> fail
+            },
+        false -> {
+            let stop: u64 = scan_token_end(input, start, true, true);
+            match stop <= start {
+                true -> fail,
+                false ->
+                    match equal_lower(@input[start..stop], "round") {
+                        true ->
+                            match count == 0 {
+                                true -> fail,
+                                false -> {
+                                    let z: |size|::Length = zero_len();
+                                    let horiz: RadiiQuad = parse_radii_quad(input, stop, 0, z, z, z, z);
+                                    match !horiz.ok {
+                                        true -> fail,
+                                        false -> {
+                                            let top: |size|::Length = e0;
+                                            let right: |size|::Length = match count >= 2 {
+                                                true -> e1,
+                                                false -> e0
+                                            };
+                                            let bottom: |size|::Length = match count >= 3 {
+                                                true -> e2,
+                                                false -> e0
+                                            };
+                                            let left: |size|::Length = match {
+                                                count == 4 -> e3,
+                                                count >= 2 -> e1,
+                                                _ -> e0
+                                            };
+                                            let after_h: u64 = skip_ws(input, horiz.next);
+                                            match after_h == input.length {
+                                                true ->
+                                                    ShapeParse {
+                                                        ok: true,
+                                                        value: ClipPath {
+                                                            active: true,
+                                                            ref_box: RefBox::BorderBox,
+                                                            kind: ShapeKind::Inset,
+                                                            in_top: top,
+                                                            in_right: right,
+                                                            in_bottom: bottom,
+                                                            in_left: left,
+                                                            has_round: true,
+                                                            r_tl_x: horiz.tl,
+                                                            r_tl_y: horiz.tl,
+                                                            r_tr_x: horiz.tr,
+                                                            r_tr_y: horiz.tr,
+                                                            r_br_x: horiz.br,
+                                                            r_br_y: horiz.br,
+                                                            r_bl_x: horiz.bl,
+                                                            r_bl_y: horiz.bl,
+                                                            cx: base.cx,
+                                                            cy: base.cy,
+                                                            rx: base.rx,
+                                                            ry: base.ry,
+                                                            fill_rule: base.fill_rule,
+                                                            poly_count: 0,
+                                                            poly_x: base.poly_x,
+                                                            poly_y: base.poly_y
+                                                        }
+                                                    },
+                                                false ->
+                                                    match input[after_h] == 47 {
+                                                        false -> fail,
+                                                        true -> {
+                                                            let vert: RadiiQuad = parse_radii_quad(input, after_h + 1, 0, z, z, z, z);
+                                                            let after_v: u64 = skip_ws(input, vert.next);
+                                                            match vert.ok && after_v == input.length {
+                                                                true ->
+                                                                    ShapeParse {
+                                                                        ok: true,
+                                                                        value: ClipPath {
+                                                                            active: true,
+                                                                            ref_box: RefBox::BorderBox,
+                                                                            kind: ShapeKind::Inset,
+                                                                            in_top: top,
+                                                                            in_right: right,
+                                                                            in_bottom: bottom,
+                                                                            in_left: left,
+                                                                            has_round: true,
+                                                                            r_tl_x: horiz.tl,
+                                                                            r_tl_y: vert.tl,
+                                                                            r_tr_x: horiz.tr,
+                                                                            r_tr_y: vert.tr,
+                                                                            r_br_x: horiz.br,
+                                                                            r_br_y: vert.br,
+                                                                            r_bl_x: horiz.bl,
+                                                                            r_bl_y: vert.bl,
+                                                                            cx: base.cx,
+                                                                            cy: base.cy,
+                                                                            rx: base.rx,
+                                                                            ry: base.ry,
+                                                                            fill_rule: base.fill_rule,
+                                                                            poly_count: 0,
+                                                                            poly_x: base.poly_x,
+                                                                            poly_y: base.poly_y
+                                                                        }
+                                                                    },
+                                                                false -> fail
+                                                            }
+                                                        }
+                                                    }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        false ->
+                            match count >= 4 {
+                                true -> fail,
+                                false ->
+                                    match parse_signed_lp(@input[start..stop]) {
+                                        |size|::Specified::Explicit { length } ->
+                                            match count {
+                                                0 -> parse_inset_edges(input, stop, 1, length, e1, e2, e3),
+                                                1 -> parse_inset_edges(input, stop, 2, e0, length, e2, e3),
+                                                2 -> parse_inset_edges(input, stop, 3, e0, e1, length, e3),
+                                                _ -> parse_inset_edges(input, stop, 4, e0, e1, e2, length)
+                                            },
+                                        _ -> fail
+                                    }
+                            }
+                    }
+            }
+        }
+    };
+    res
+}
+
+machine classify_pos_token(
+    token: @[u8]
+) -> PosAxisKind
+    reaches none
+{
+    let kind: PosAxisKind = match {
+        equal_lower(token, "center") -> PosAxisKind::Center,
+        equal_lower(token, "left") -> PosAxisKind::Left,
+        equal_lower(token, "right") -> PosAxisKind::Right,
+        equal_lower(token, "top") -> PosAxisKind::Top,
+        equal_lower(token, "bottom") -> PosAxisKind::Bottom,
+        _ ->
+            match parse_signed_lp(token) {
+                |size|::Specified::Explicit { length } -> PosAxisKind::Length { value: length },
+                _ -> PosAxisKind::Invalid
+            }
+    };
+    kind
+}
+
+machine pos_is_horiz_edge(
+    k: PosAxisKind
+) -> bool8
+    reaches none
+{
+    (k in PosAxisKind::Left) || (k in PosAxisKind::Right)
+}
+
+machine pos_is_vert_edge(
+    k: PosAxisKind
+) -> bool8
+    reaches none
+{
+    (k in PosAxisKind::Top) || (k in PosAxisKind::Bottom)
+}
+
+machine pos_kw_to_axis(
+    k: PosAxisKind
+) -> PosAxis
+    reaches none
+{
+    let res: PosAxis = match k {
+        PosAxisKind::Left -> PosAxis { from_end: false, length: zero_len() },
+        PosAxisKind::Top -> PosAxis { from_end: false, length: zero_len() },
+        PosAxisKind::Right -> PosAxis { from_end: false, length: pct_len(100000000) },
+        PosAxisKind::Bottom -> PosAxis { from_end: false, length: pct_len(100000000) },
+        PosAxisKind::Length { value } -> PosAxis { from_end: false, length: value },
+        _ -> center_axis()
+    };
+    res
+}
+
+machine pos_edge_offset_to_axis(
+    edge: PosAxisKind,
+    offset: |size|::Length
+) -> PosAxis
+    reaches none
+{
+    let from_end: bool8 = (edge in PosAxisKind::Right) || (edge in PosAxisKind::Bottom);
+    PosAxis { from_end: from_end, length: offset }
+}
+
+machine parse_position_tokens(
+    input: @[u8],
+    index: u64,
+    count: u8,
+    t0: PosToken,
+    t1: PosToken,
+    t2: PosToken,
+    t3: PosToken
+) -> AxisPair
+    requires index <= input.length, t0.start <= t0.stop, t0.stop <= input.length, t1.start <= t1.stop, t1.stop <= input.length, t2.start <= t2.stop, t2.stop <= input.length, t3.start <= t3.stop, t3.stop <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    let c: PosAxis = center_axis();
+    let fail: AxisPair = AxisPair { ok: false, cx: c, cy: c };
+    let start: u64 = skip_ws(input, index);
+    let result: AxisPair = match start == input.length {
+        false ->
+            match count >= 4 {
+                true -> fail,
+                false -> {
+                    let stop: u64 = scan_token_end(input, start, true, true);
+                    match stop <= start {
+                        true -> fail,
+                        false -> {
+                            let tok: PosToken = PosToken { start: start, stop: stop };
+                            match count {
+                                0 -> parse_position_tokens(input, stop, 1, tok, t1, t2, t3),
+                                1 -> parse_position_tokens(input, stop, 2, t0, tok, t2, t3),
+                                2 -> parse_position_tokens(input, stop, 3, t0, t1, tok, t3),
+                                _ -> parse_position_tokens(input, stop, 4, t0, t1, t2, tok)
+                            }
+                        }
+                    }
+                }
+            },
+        true ->
+            match count {
+                1 -> {
+                    let k0: PosAxisKind = classify_pos_token(@input[t0.start..t0.stop]);
+                    match k0 {
+                        PosAxisKind::Invalid -> fail,
+                        PosAxisKind::Top -> AxisPair { ok: true, cx: c, cy: pos_kw_to_axis(k0) },
+                        PosAxisKind::Bottom -> AxisPair { ok: true, cx: c, cy: pos_kw_to_axis(k0) },
+                        _ -> AxisPair { ok: true, cx: pos_kw_to_axis(k0), cy: c }
+                    }
+                },
+                2 -> {
+                    let k0: PosAxisKind = classify_pos_token(@input[t0.start..t0.stop]);
+                    let k1: PosAxisKind = classify_pos_token(@input[t1.start..t1.stop]);
+                    match {
+                        (k0 in PosAxisKind::Invalid) || (k1 in PosAxisKind::Invalid) -> fail,
+                        // Reject two horizontal edges or two vertical edges.
+                        pos_is_horiz_edge(k0) && pos_is_horiz_edge(k1) -> fail,
+                        pos_is_vert_edge(k0) && pos_is_vert_edge(k1) -> fail,
+                        // Two keywords with vertical first -> swap (e.g. `top left`, `bottom center`).
+                        pos_is_vert_edge(k0) && (pos_is_horiz_edge(k1) || (k1 in PosAxisKind::Center)) ->
+                            AxisPair { ok: true, cx: pos_kw_to_axis(k1), cy: pos_kw_to_axis(k0) },
+                        // Reject `<vert-edge> <length>` or `<length> <horiz-edge>`.
+                        pos_is_vert_edge(k0) || pos_is_horiz_edge(k1) -> fail,
+                        _ -> AxisPair { ok: true, cx: pos_kw_to_axis(k0), cy: pos_kw_to_axis(k1) }
+                    }
+                },
+                3 -> {
+                    let k0: PosAxisKind = classify_pos_token(@input[t0.start..t0.stop]);
+                    let k1: PosAxisKind = classify_pos_token(@input[t1.start..t1.stop]);
+                    let k2: PosAxisKind = classify_pos_token(@input[t2.start..t2.stop]);
+                    match {
+                        // (<h_edge> <len>) (<v_edge> | center)
+                        pos_is_horiz_edge(k0) && (k1 in PosAxisKind::Length) && (pos_is_vert_edge(k2) || (k2 in PosAxisKind::Center)) ->
+                            match k1 {
+                                PosAxisKind::Length { value } -> AxisPair {
+                                        ok: true,
+                                        cx: pos_edge_offset_to_axis(k0, value),
+                                        cy: pos_kw_to_axis(k2)
+                                    },
+                                _ -> fail
+                            },
+                        // (<v_edge> <len>) (<h_edge> | center)
+                        pos_is_vert_edge(k0) && (k1 in PosAxisKind::Length) && (pos_is_horiz_edge(k2) || (k2 in PosAxisKind::Center)) ->
+                            match k1 {
+                                PosAxisKind::Length { value } -> AxisPair {
+                                        ok: true,
+                                        cx: pos_kw_to_axis(k2),
+                                        cy: pos_edge_offset_to_axis(k0, value)
+                                    },
+                                _ -> fail
+                            },
+                        // (<h_edge> | center) (<v_edge> <len>)
+                        (pos_is_horiz_edge(k0) || (k0 in PosAxisKind::Center)) && pos_is_vert_edge(k1) && (k2 in PosAxisKind::Length) ->
+                            match k2 {
+                                PosAxisKind::Length { value } -> AxisPair {
+                                        ok: true,
+                                        cx: pos_kw_to_axis(k0),
+                                        cy: pos_edge_offset_to_axis(k1, value)
+                                    },
+                                _ -> fail
+                            },
+                        // (<v_edge> | center) (<h_edge> <len>)
+                        (pos_is_vert_edge(k0) || (k0 in PosAxisKind::Center)) && pos_is_horiz_edge(k1) && (k2 in PosAxisKind::Length) ->
+                            match k2 {
+                                PosAxisKind::Length { value } -> AxisPair {
+                                        ok: true,
+                                        cx: pos_edge_offset_to_axis(k1, value),
+                                        cy: pos_kw_to_axis(k0)
+                                    },
+                                _ -> fail
+                            },
+                        _ -> fail
+                    }
+                },
+                4 -> {
+                    let k0: PosAxisKind = classify_pos_token(@input[t0.start..t0.stop]);
+                    let k1: PosAxisKind = classify_pos_token(@input[t1.start..t1.stop]);
+                    let k2: PosAxisKind = classify_pos_token(@input[t2.start..t2.stop]);
+                    let k3: PosAxisKind = classify_pos_token(@input[t3.start..t3.stop]);
+                    match {
+                        pos_is_horiz_edge(k0) && (k1 in PosAxisKind::Length) && pos_is_vert_edge(k2) && (k3 in PosAxisKind::Length) ->
+                            match k1 {
+                                PosAxisKind::Length { value as v1 } ->
+                                    match k3 {
+                                        PosAxisKind::Length { value as v3 } ->
+                                            AxisPair {
+                                                ok: true,
+                                                cx: pos_edge_offset_to_axis(k0, v1),
+                                                cy: pos_edge_offset_to_axis(k2, v3)
+                                            },
+                                        _ -> fail
+                                    },
+                                _ -> fail
+                            },
+                        pos_is_vert_edge(k0) && (k1 in PosAxisKind::Length) && pos_is_horiz_edge(k2) && (k3 in PosAxisKind::Length) ->
+                            match k1 {
+                                PosAxisKind::Length { value as v1 } ->
+                                    match k3 {
+                                        PosAxisKind::Length { value as v3 } ->
+                                            AxisPair {
+                                                ok: true,
+                                                cx: pos_edge_offset_to_axis(k2, v3),
+                                                cy: pos_edge_offset_to_axis(k0, v1)
+                                            },
+                                        _ -> fail
+                                    },
+                                _ -> fail
+                            },
+                        _ -> fail
+                    }
+                },
+                _ -> fail
+            }
+    };
+    result
+}
+
+data RadiusParse [copy] {
+    ok: bool8;
+    radius: ShapeRadius;
+}
+
+machine parse_shape_radius(
+    token: @[u8]
+) -> RadiusParse
+    reaches none
+{
+    let res: RadiusParse = match {
+        equal_lower(token, "closest-side") -> RadiusParse { ok: true, radius: ShapeRadius::ClosestSide },
+        equal_lower(token, "farthest-side") -> RadiusParse { ok: true, radius: ShapeRadius::FarthestSide },
+        _ ->
+            match parse_nonneg_lp(token) {
+                |size|::Specified::Explicit { length } -> RadiusParse { ok: true, radius: ShapeRadius::Length { value: length } },
+                _ -> RadiusParse { ok: false, radius: ShapeRadius::ClosestSide }
+            }
+    };
+    res
+}
+
+machine build_circle_ellipse(
+    kind: ShapeKind,
+    rx: ShapeRadius,
+    ry: ShapeRadius,
+    pos: AxisPair
+) -> ShapeParse
+    reaches none
+{
+    let base: ClipPath = none_clip_path();
+    transition pos.ok {
+        false -> ShapeParse { ok: false, value: base },
+        true ->
+            ShapeParse {
+                ok: true,
+                value: ClipPath {
+                    active: true,
+                    ref_box: RefBox::BorderBox,
+                    kind: kind,
+                    in_top: base.in_top,
+                    in_right: base.in_right,
+                    in_bottom: base.in_bottom,
+                    in_left: base.in_left,
+                    has_round: false,
+                    r_tl_x: base.r_tl_x,
+                    r_tl_y: base.r_tl_y,
+                    r_tr_x: base.r_tr_x,
+                    r_tr_y: base.r_tr_y,
+                    r_br_x: base.r_br_x,
+                    r_br_y: base.r_br_y,
+                    r_bl_x: base.r_bl_x,
+                    r_bl_y: base.r_bl_y,
+                    cx: pos.cx,
+                    cy: pos.cy,
+                    rx: rx,
+                    ry: ry,
+                    fill_rule: base.fill_rule,
+                    poly_count: 0,
+                    poly_x: base.poly_x,
+                    poly_y: base.poly_y
+                }
+            }
+    }
+}
+
+machine parse_circle_body(
+    input: @[u8]
+) -> ShapeParse
+    reaches none
+{
+    let base: ClipPath = none_clip_path();
+    let fail: ShapeParse = ShapeParse { ok: false, value: base };
+    let empty_tok: PosToken = PosToken { start: 0, stop: 0 };
+    let def_pos: AxisPair = AxisPair { ok: true, cx: center_axis(), cy: center_axis() };
+    let s0: u64 = skip_ws(input, 0);
+    let res: ShapeParse = match s0 == input.length {
+        true -> build_circle_ellipse(ShapeKind::Circle, ShapeRadius::ClosestSide, ShapeRadius::ClosestSide, def_pos),
+        false -> {
+            let e0: u64 = scan_token_end(input, s0, true, true);
+            match e0 <= s0 {
+                true -> fail,
+                false ->
+                    match equal_lower(@input[s0..e0], "at") {
+                        true -> {
+                            let pos: AxisPair = parse_position_tokens(input, e0, 0, empty_tok, empty_tok, empty_tok, empty_tok);
+                            build_circle_ellipse(ShapeKind::Circle, ShapeRadius::ClosestSide, ShapeRadius::ClosestSide, pos)
+                        },
+                        false -> {
+                            let rp: RadiusParse = parse_shape_radius(@input[s0..e0]);
+                            match !rp.ok {
+                                true -> fail,
+                                false -> {
+                                    let s1: u64 = skip_ws(input, e0);
+                                    match s1 == input.length {
+                                        true -> build_circle_ellipse(ShapeKind::Circle, rp.radius, rp.radius, def_pos),
+                                        false -> {
+                                            let e1: u64 = scan_token_end(input, s1, true, true);
+                                            match e1 > s1 && equal_lower(@input[s1..e1], "at") {
+                                                true -> {
+                                                    let pos: AxisPair = parse_position_tokens(input, e1, 0, empty_tok, empty_tok, empty_tok, empty_tok);
+                                                    build_circle_ellipse(ShapeKind::Circle, rp.radius, rp.radius, pos)
+                                                },
+                                                false -> fail
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+            }
+        }
+    };
+    res
+}
+
+machine parse_ellipse_body(
+    input: @[u8]
+) -> ShapeParse
+    reaches none
+{
+    let base: ClipPath = none_clip_path();
+    let fail: ShapeParse = ShapeParse { ok: false, value: base };
+    let empty_tok: PosToken = PosToken { start: 0, stop: 0 };
+    let def_pos: AxisPair = AxisPair { ok: true, cx: center_axis(), cy: center_axis() };
+    let s0: u64 = skip_ws(input, 0);
+    let res: ShapeParse = match s0 == input.length {
+        true -> build_circle_ellipse(ShapeKind::Ellipse, ShapeRadius::ClosestSide, ShapeRadius::ClosestSide, def_pos),
+        false -> {
+            let e0: u64 = scan_token_end(input, s0, true, true);
+            match e0 <= s0 {
+                true -> fail,
+                false ->
+                    match equal_lower(@input[s0..e0], "at") {
+                        true -> {
+                            let pos: AxisPair = parse_position_tokens(input, e0, 0, empty_tok, empty_tok, empty_tok, empty_tok);
+                            build_circle_ellipse(ShapeKind::Ellipse, ShapeRadius::ClosestSide, ShapeRadius::ClosestSide, pos)
+                        },
+                        false -> {
+                            let r0: RadiusParse = parse_shape_radius(@input[s0..e0]);
+                            let s1: u64 = skip_ws(input, e0);
+                            let e1: u64 = scan_token_end(input, s1, true, true);
+                            match !r0.ok || e1 <= s1 {
+                                true -> fail,
+                                false -> {
+                                    let r1: RadiusParse = parse_shape_radius(@input[s1..e1]);
+                                    match !r1.ok {
+                                        true -> fail,
+                                        false -> {
+                                            let s2: u64 = skip_ws(input, e1);
+                                            match s2 == input.length {
+                                                true -> build_circle_ellipse(ShapeKind::Ellipse, r0.radius, r1.radius, def_pos),
+                                                false -> {
+                                                    let e2: u64 = scan_token_end(input, s2, true, true);
+                                                    match e2 > s2 && equal_lower(@input[s2..e2], "at") {
+                                                        true -> {
+                                                            let pos: AxisPair = parse_position_tokens(input, e2, 0, empty_tok, empty_tok, empty_tok, empty_tok);
+                                                            build_circle_ellipse(ShapeKind::Ellipse, r0.radius, r1.radius, pos)
+                                                        },
+                                                        false -> fail
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+            }
+        }
+    };
+    res
+}
+
+machine parse_polygon_vertices(
+    input: @[u8],
+    index: u64,
+    state: PolyState
+) -> PolyState
+    requires index <= input.length, state.count <= 16
+    terminates by input.length - index
+    reaches none
+{
+    let fail: PolyState = PolyState { ok: false, count: state.count, xs: state.xs, ys: state.ys };
+    let sx: u64 = skip_ws(input, index);
+    let res: PolyState = match sx == input.length || state.count >= 16 {
+        true -> fail,
+        false -> {
+            let ex: u64 = scan_token_end(input, sx, true, true);
+            let sy: u64 = skip_ws(input, ex);
+            let ey: u64 = scan_token_end(input, sy, true, true);
+            match ex <= sx || ey <= sy {
+                true -> fail,
+                false ->
+                    match parse_signed_lp(@input[sx..ex]) {
+                        |size|::Specified::Explicit { length as lx } ->
+                            match parse_signed_lp(@input[sy..ey]) {
+                                |size|::Specified::Explicit { length as ly } -> {
+                                    mutable xs: [|size|::Length; 16] = state.xs;
+                                    mutable ys: [|size|::Length; 16] = state.ys;
+                                    let slot: u64 = state.count as u64;
+                                    xs[slot] = lx;
+                                    ys[slot] = ly;
+                                    let next_count: u8 = state.count + 1;
+                                    let after: u64 = skip_ws(input, ey);
+                                    match {
+                                        after == input.length -> PolyState { ok: true, count: next_count, xs: xs, ys: ys },
+                                        input[after] == 44 ->
+                                            parse_polygon_vertices(input, after + 1, PolyState { ok: false, count: next_count, xs: xs, ys: ys }),
+                                        _ -> fail
+                                    }
+                                },
+                                _ -> fail
+                            },
+                        _ -> fail
+                    }
+            }
+        }
+    };
+    res
+}
+
+machine parse_polygon_body(
+    input: @[u8]
+) -> ShapeParse
+    reaches none
+{
+    let base: ClipPath = none_clip_path();
+    let fail: ShapeParse = ShapeParse { ok: false, value: base };
+    let s0: u64 = skip_ws(input, 0);
+    let res: ShapeParse = match s0 == input.length {
+        true -> fail,
+        false -> {
+            let e0: u64 = scan_token_end(input, s0, true, true);
+            let after0: u64 = skip_ws(input, e0);
+            let has_rule: bool8 = e0 > s0 && after0 < input.length && input[after0] == 44 && (equal_lower(@input[s0..e0], "nonzero") || equal_lower(
+                @input[s0..e0],
+                "evenodd"
+            ));
+            let rule: FillRule = match has_rule && equal_lower(@input[s0..e0], "evenodd") {
+                true -> FillRule::EvenOdd,
+                false -> FillRule::NonZero
+            };
+            let v_start: u64 = match has_rule {
+                true -> after0 + 1,
+                false -> s0
+            };
+            let init: PolyState = PolyState { ok: false, count: 0, xs: base.poly_x, ys: base.poly_y };
+            let parsed: PolyState = parse_polygon_vertices(input, v_start, init);
+            match parsed.ok && parsed.count > 0 {
+                true ->
+                    ShapeParse {
+                        ok: true,
+                        value: ClipPath {
+                            active: true,
+                            ref_box: RefBox::BorderBox,
+                            kind: ShapeKind::Polygon,
+                            in_top: base.in_top,
+                            in_right: base.in_right,
+                            in_bottom: base.in_bottom,
+                            in_left: base.in_left,
+                            has_round: false,
+                            r_tl_x: base.r_tl_x,
+                            r_tl_y: base.r_tl_y,
+                            r_tr_x: base.r_tr_x,
+                            r_tr_y: base.r_tr_y,
+                            r_br_x: base.r_br_x,
+                            r_br_y: base.r_br_y,
+                            r_bl_x: base.r_bl_x,
+                            r_bl_y: base.r_bl_y,
+                            cx: base.cx,
+                            cy: base.cy,
+                            rx: base.rx,
+                            ry: base.ry,
+                            fill_rule: rule,
+                            poly_count: parsed.count,
+                            poly_x: parsed.xs,
+                            poly_y: parsed.ys
+                        }
+                    },
+                false -> fail
+            }
+        }
+    };
+    res
+}
+
+machine parse_basic_shape(
+    token: @[u8]
+) -> ShapeParse
+    reaches none
+{
+    let base: ClipPath = none_clip_path();
+    let fail: ShapeParse = ShapeParse { ok: false, value: base };
+    let open: u64 = find_func_open(token, 0);
+    let res: ShapeParse = match open >= token.length || token.length - open < 2 || token[token.length - 1] != 41 {
+        true -> fail,
+        false -> {
+            let name: @[u8] = @token[0..open];
+            let body: @[u8] = @token[open + 1..token.length - 1];
+            let z: |size|::Length = zero_len();
+            match {
+                equal_lower(name, "inset") -> parse_inset_edges(body, 0, 0, z, z, z, z),
+                equal_lower(name, "circle") -> parse_circle_body(body),
+                equal_lower(name, "ellipse") -> parse_ellipse_body(body),
+                equal_lower(name, "polygon") -> parse_polygon_body(body),
+                _ -> fail
+            }
+        }
+    };
+    res
+}
+
+machine with_ref_box(
+    clip: ClipPath,
+    box: RefBox
+) -> ClipPath
+    reaches none
+{
+    ClipPath {
+        active: clip.active,
+        ref_box: box,
+        kind: clip.kind,
+        in_top: clip.in_top,
+        in_right: clip.in_right,
+        in_bottom: clip.in_bottom,
+        in_left: clip.in_left,
+        has_round: clip.has_round,
+        r_tl_x: clip.r_tl_x,
+        r_tl_y: clip.r_tl_y,
+        r_tr_x: clip.r_tr_x,
+        r_tr_y: clip.r_tr_y,
+        r_br_x: clip.r_br_x,
+        r_br_y: clip.r_br_y,
+        r_bl_x: clip.r_bl_x,
+        r_bl_y: clip.r_bl_y,
+        cx: clip.cx,
+        cy: clip.cy,
+        rx: clip.rx,
+        ry: clip.ry,
+        fill_rule: clip.fill_rule,
+        poly_count: clip.poly_count,
+        poly_x: clip.poly_x,
+        poly_y: clip.poly_y
+    }
+}
+
+machine box_only_clip(
+    box: RefBox
+) -> ClipPath
+    reaches none
+{
+    let base: ClipPath = none_clip_path();
+    ClipPath {
+        active: true,
+        ref_box: box,
+        kind: ShapeKind::BoxOnly,
+        in_top: base.in_top,
+        in_right: base.in_right,
+        in_bottom: base.in_bottom,
+        in_left: base.in_left,
+        has_round: false,
+        r_tl_x: base.r_tl_x,
+        r_tl_y: base.r_tl_y,
+        r_tr_x: base.r_tr_x,
+        r_tr_y: base.r_tr_y,
+        r_br_x: base.r_br_x,
+        r_br_y: base.r_br_y,
+        r_bl_x: base.r_bl_x,
+        r_bl_y: base.r_bl_y,
+        cx: base.cx,
+        cy: base.cy,
+        rx: base.rx,
+        ry: base.ry,
+        fill_rule: base.fill_rule,
+        poly_count: 0,
+        poly_x: base.poly_x,
+        poly_y: base.poly_y
+    }
+}
+
+public machine parse_clip_path(
+    input: @[u8]
+) -> ParsedClipPath
+    reaches none
+{
+    let fail: ParsedClipPath = ParsedClipPath { ok: false, value: SpecifiedClipPath::Unset, important: false };
+    let s0: u64 = skip_ws(input, 0);
+    let e0: u64 = scan_token_end(input, s0, false, false);
+    let result: ParsedClipPath = match e0 <= s0 {
+        true -> fail,
+        false -> {
+            let tok0: @[u8] = @input[s0..e0];
+            match {
+                equal_lower(tok0, "none") -> {
+                    let tail: ImpTail = parse_important_tail(input, e0);
+                    match tail.ok {
+                        true -> ParsedClipPath {
+                                ok: true,
+                                value: SpecifiedClipPath::Value { value: none_clip_path() },
+                                important: tail.important
+                            },
+                        false -> fail
+                    }
+                },
+                equal_lower(tok0, "inherit") -> {
+                    let tail: ImpTail = parse_important_tail(input, e0);
+                    match tail.ok {
+                        true -> ParsedClipPath {
+                                ok: true,
+                                value: SpecifiedClipPath::Inherit,
+                                important: tail.important
+                            },
+                        false -> fail
+                    }
+                },
+                equal_lower(tok0, "initial") || equal_lower(tok0, "unset") || equal_lower(tok0, "revert") -> {
+                    let tail: ImpTail = parse_important_tail(input, e0);
+                    match tail.ok {
+                        true -> ParsedClipPath {
+                                ok: true,
+                                value: SpecifiedClipPath::Initial,
+                                important: tail.important
+                            },
+                        false -> fail
+                    }
+                },
+                _ -> {
+                    let box0: RefBoxParse = parse_ref_box_token(tok0);
+                    let s1: u64 = skip_ws(input, e0);
+                    let has_tok1: bool8 = s1 < input.length && input[s1] != 33;
+                    match box0.found {
+                        true ->
+                            match !has_tok1 {
+                                true -> {
+                                    let tail: ImpTail = parse_important_tail(input, e0);
+                                    match tail.ok {
+                                        true ->
+                                            ParsedClipPath {
+                                                ok: true,
+                                                value: SpecifiedClipPath::Value { value: box_only_clip(box0.box) },
+                                                important: tail.important
+                                            },
+                                        false -> fail
+                                    }
+                                },
+                                false -> {
+                                    let e1: u64 = scan_token_end(input, s1, false, false);
+                                    let shape1: ShapeParse = parse_basic_shape(@input[s1..e1]);
+                                    let tail: ImpTail = parse_important_tail(input, e1);
+                                    match e1 > s1 && shape1.ok && tail.ok {
+                                        true ->
+                                            ParsedClipPath {
+                                                ok: true,
+                                                value: SpecifiedClipPath::Value { value: with_ref_box(shape1.value, box0.box) },
+                                                important: tail.important
+                                            },
+                                        false -> fail
+                                    }
+                                }
+                            },
+                        false -> {
+                            let shape0: ShapeParse = parse_basic_shape(tok0);
+                            match !shape0.ok {
+                                true -> fail,
+                                false ->
+                                    match !has_tok1 {
+                                        true -> {
+                                            let tail: ImpTail = parse_important_tail(input, e0);
+                                            match tail.ok {
+                                                true ->
+                                                    ParsedClipPath {
+                                                        ok: true,
+                                                        value: SpecifiedClipPath::Value { value: shape0.value },
+                                                        important: tail.important
+                                                    },
+                                                false -> fail
+                                            }
+                                        },
+                                        false -> {
+                                            let e1: u64 = scan_token_end(input, s1, false, false);
+                                            let box1: RefBoxParse = parse_ref_box_token(@input[s1..e1]);
+                                            let tail: ImpTail = parse_important_tail(input, e1);
+                                            match e1 > s1 && box1.found && tail.ok {
+                                                true ->
+                                                    ParsedClipPath {
+                                                        ok: true,
+                                                        value: SpecifiedClipPath::Value { value: with_ref_box(shape0.value, box1.box) },
+                                                        important: tail.important
+                                                    },
+                                                false -> fail
+                                            }
+                                        }
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine resolve_axis_font(
+    axis: PosAxis,
+    font_size: u32,
+    root_font_size: u32
+) -> PosAxis
+    reaches none
+{
+    PosAxis {
+        from_end: axis.from_end,
+        length: |size|::resolve_signed_font_units(axis.length, font_size, root_font_size)
+    }
+}
+
+machine resolve_radius_font(
+    radius: ShapeRadius,
+    font_size: u32,
+    root_font_size: u32
+) -> ShapeRadius
+    reaches none
+{
+    let res: ShapeRadius = match radius {
+        ShapeRadius::Length { value } -> ShapeRadius::Length {
+                value: |size|::resolve_font_units(value, font_size, root_font_size)
+            },
+        _ -> radius
+    };
+    res
+}
+
+machine resolve_poly_coords(
+    coords: @[|size|::Length; 16],
+    count: u8,
+    index: u64,
+    font_size: u32,
+    root_font_size: u32,
+    out: @mutable [|size|::Length; 16]
+)
+    requires index <= 16
+    terminates by 16 - index
+    reaches none
+{
+    let done: bool8 = index >= 16 || index >= (count as u64);
+    match done {
+        true -> {},
+        false -> {
+            out[index] = |size|::resolve_signed_font_units(coords[index], font_size, root_font_size);
+        }
+    };
+    transition done {
+        true -> {},
+        false -> resolve_poly_coords(coords, count, index + 1, font_size, root_font_size, out)
+    }
+}
+
+public machine resolve(
+    spec: SpecifiedClipPath,
+    parent: ClipPath,
+    font_size: u32,
+    root_font_size: u32
+) -> ClipPath
+    reaches none
+{
+    let result: ClipPath = match spec {
+        SpecifiedClipPath::Inherit -> parent,
+        SpecifiedClipPath::Unset -> none_clip_path(),
+        SpecifiedClipPath::Initial -> none_clip_path(),
+        SpecifiedClipPath::Value { value } ->
+            match !value.active {
+                true -> none_clip_path(),
+                false -> {
+                    mutable px: [|size|::Length; 16] = value.poly_x;
+                    mutable py: [|size|::Length; 16] = value.poly_y;
+                    match value.kind in ShapeKind::Polygon {
+                        true -> {
+                            resolve_poly_coords(@value.poly_x, value.poly_count, 0, font_size, root_font_size, @mutable px);
+                            resolve_poly_coords(@value.poly_y, value.poly_count, 0, font_size, root_font_size, @mutable py);
+                        },
+                        false -> {}
+                    };
+                    ClipPath {
+                        active: true,
+                        ref_box: value.ref_box,
+                        kind: value.kind,
+                        in_top: |size|::resolve_signed_font_units(value.in_top, font_size, root_font_size),
+                        in_right: |size|::resolve_signed_font_units(value.in_right, font_size, root_font_size),
+                        in_bottom: |size|::resolve_signed_font_units(value.in_bottom, font_size, root_font_size),
+                        in_left: |size|::resolve_signed_font_units(value.in_left, font_size, root_font_size),
+                        has_round: value.has_round,
+                        r_tl_x: |size|::resolve_font_units(value.r_tl_x, font_size, root_font_size),
+                        r_tl_y: |size|::resolve_font_units(value.r_tl_y, font_size, root_font_size),
+                        r_tr_x: |size|::resolve_font_units(value.r_tr_x, font_size, root_font_size),
+                        r_tr_y: |size|::resolve_font_units(value.r_tr_y, font_size, root_font_size),
+                        r_br_x: |size|::resolve_font_units(value.r_br_x, font_size, root_font_size),
+                        r_br_y: |size|::resolve_font_units(value.r_br_y, font_size, root_font_size),
+                        r_bl_x: |size|::resolve_font_units(value.r_bl_x, font_size, root_font_size),
+                        r_bl_y: |size|::resolve_font_units(value.r_bl_y, font_size, root_font_size),
+                        cx: resolve_axis_font(value.cx, font_size, root_font_size),
+                        cy: resolve_axis_font(value.cy, font_size, root_font_size),
+                        rx: resolve_radius_font(value.rx, font_size, root_font_size),
+                        ry: resolve_radius_font(value.ry, font_size, root_font_size),
+                        fill_rule: value.fill_rule,
+                        poly_count: value.poly_count,
+                        poly_x: px,
+                        poly_y: py
+                    }
+                }
+            }
+    };
+    result
+}

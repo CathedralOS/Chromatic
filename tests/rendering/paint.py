@@ -1993,6 +1993,125 @@ class BackgroundTests(unittest.TestCase):
             self.assertEqual(refused.returncode, 65, msg=bad)
             self.assertEqual(refused.stdout, b"", msg=bad)
 
+    def test_clip_path_paint(self):
+        def paint_rgb(body):
+            result = run(
+                [ROOT / "build/chromatic", "png"],
+                cwd=ROOT,
+                env={"PATH": ""},
+                input=(DOCTYPE + body).encode(),
+                stdout=PIPE,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, msg=body)
+            return decode(result.stdout, WIDTH, HEIGHT)
+
+        def px(pixels, x, y):
+            offset = (y * 800 + x) * 3
+            return pixels[offset:offset + 3]
+
+        WHITE = b"\xff\xff\xff"
+        RED = b"\xff\x00\x00"
+        GREEN = b"\x00\x80\x00"
+        BLUE = b"\x00\x00\xff"
+
+        # 1. inset() clipping (4-edge + percent + child clipping)
+        ins = paint_rgb(
+            "<style>body{margin:0;background:#fff}"
+            ".b{width:200px;height:120px;margin:20px;background:#ff0000;clip-path:inset(10px 30px 20px 40px)}"
+            "</style><div class=b></div>"
+        )
+        # Box occupies x=20..220, y=20..140; inset leaves x=60..190, y=30..120.
+        self.assertEqual(px(ins, 55, 70), WHITE)
+        self.assertEqual(px(ins, 65, 70), RED)
+        self.assertEqual(px(ins, 185, 70), RED)
+        self.assertEqual(px(ins, 195, 70), WHITE)
+        self.assertEqual(px(ins, 100, 25), WHITE)
+        self.assertEqual(px(ins, 100, 35), RED)
+        self.assertEqual(px(ins, 100, 115), RED)
+        self.assertEqual(px(ins, 100, 125), WHITE)
+
+        # 2. Negative inset expands clip past border-box (clips box-shadow at -15px)
+        neg = paint_rgb(
+            "<style>body{margin:0;background:#fff}"
+            ".b{width:100px;height:100px;margin:40px;background:#0000ff;box-shadow:0 0 0 30px #ff0000;clip-path:inset(-15px)}"
+            "</style><div class=b></div>"
+        )
+        # Box x=40..140; shadow x=10..170; clip-path x=25..155
+        self.assertEqual(px(neg, 20, 90), WHITE)
+        self.assertEqual(px(neg, 30, 90), RED)
+        self.assertEqual(px(neg, 90, 90), BLUE)
+        self.assertEqual(px(neg, 150, 90), RED)
+        self.assertEqual(px(neg, 160, 90), WHITE)
+
+        # 3. circle() and ellipse()
+        circ = paint_rgb(
+            "<style>body{margin:0;background:#fff}"
+            ".c{width:160px;height:100px;margin:20px;background:#ff0000;clip-path:circle(40px at 80px 50px)}"
+            ".e{width:200px;height:100px;margin:20px;background:#008000;clip-path:ellipse(80px 30px at 50% 50%)}"
+            "</style><div class=c></div><div class=e></div>"
+        )
+        # Circle center=(100, 70), r=40
+        self.assertEqual(px(circ, 100, 70), RED)
+        self.assertEqual(px(circ, 100, 35), RED)
+        self.assertEqual(px(circ, 25, 25), WHITE)
+        # Ellipse at y=140..240, center=(120, 190), rx=80, ry=30
+        self.assertEqual(px(circ, 120, 190), GREEN)
+        self.assertEqual(px(circ, 190, 190), GREEN)
+        self.assertEqual(px(circ, 120, 150), WHITE)
+
+        # 4. polygon() nonzero vs evenodd on self-intersecting 5-point star
+        poly = paint_rgb(
+            "<style>body{margin:0;background:#fff}"
+            ".a{width:160px;height:160px;margin:10px;background:#0000ff;"
+            "clip-path:polygon(nonzero, 50% 0%, 20% 100%, 100% 38%, 0% 38%, 80% 100%)}"
+            ".b{width:160px;height:160px;margin:10px;background:#ff0000;"
+            "clip-path:polygon(evenodd, 50% 0%, 20% 100%, 100% 38%, 0% 38%, 80% 100%)}"
+            "</style><div class=a></div><div class=b></div>"
+        )
+        # Star center: nonzero fills the center pentagon (BLUE), evenodd leaves a hole (WHITE)
+        self.assertEqual(px(poly, 90, 95), BLUE)
+        self.assertEqual(px(poly, 90, 265), WHITE)
+        # Upper star tip is inside both
+        self.assertEqual(px(poly, 90, 45), BLUE)
+        self.assertEqual(px(poly, 90, 215), RED)
+
+        # 5. <geometry-box> (padding-box / content-box) + @supports + stacking context
+        geo = paint_rgb(
+            "<style>body{margin:0;background:#fff}"
+            ".b{width:100px;height:60px;padding:15px;border:10px solid #0000ff;margin:10px;background:#008000;clip-path:content-box}"
+            "@supports (clip-path: inset(10px)){.s{width:100px;height:40px;margin:10px;background:#ff0000;clip-path:inset(10px)}}"
+            "</style><div class=b></div><div class=s></div>"
+        )
+        # Border (10..20) and padding (20..35) clipped away; content (35..135, 35..95) visible
+        self.assertEqual(px(geo, 15, 50), WHITE)
+        self.assertEqual(px(geo, 25, 50), WHITE)
+        self.assertEqual(px(geo, 50, 50), GREEN)
+        # @supports block applied
+        self.assertEqual(px(geo, 15, 140), WHITE)
+        self.assertEqual(px(geo, 50, 140), RED)
+
+        # 6. Fail-closed invalid/unsupported clip-path declarations -> exit 65
+        for bad in [
+            "<div style='width:50px;height:50px;clip-path:circle(-10px)'></div>",
+            "<div style='width:50px;height:50px;clip-path:ellipse(20px)'></div>",
+            "<div style='width:50px;height:50px;clip-path:polygon()'></div>",
+            "<div style='width:50px;height:50px;clip-path:inset(10px round -5px)'></div>",
+            "<div style='width:50px;height:50px;clip-path:border-box padding-box'></div>",
+            "<div style='width:50px;height:50px;clip-path:url(#m)'></div>",
+            "<div style='width:50px;height:50px;transform:scale(2);clip-path:inset(5px)'></div>",
+        ]:
+            refused = run(
+                [ROOT / "build/chromatic", "png"],
+                cwd=ROOT,
+                env={"PATH": ""},
+                input=(DOCTYPE + bad).encode(),
+                stdout=PIPE,
+                timeout=10,
+            )
+            self.assertEqual(refused.returncode, 65, msg=bad)
+            self.assertEqual(refused.stdout, b"", msg=bad)
+
 
 if __name__ == "__main__":
     unittest.main()

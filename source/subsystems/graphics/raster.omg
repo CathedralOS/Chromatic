@@ -6,6 +6,7 @@ use subsystems/layout/blocks.omg;
 use subsystems/layout/table.omg;
 use subsystems/graphics/gradient_paint.omg;
 use subsystems/graphics/shadow_paint.omg;
+use subsystems/graphics/clip_paint.omg;
 use subsystems/graphics/image_table.omg;
 use subsystems/css/gradient.omg;
 use subsystems/css/shadow.omg;
@@ -4338,6 +4339,116 @@ public machine blend_layer(
             blend_bytes(pixels, backdrop, a, 256u32 - a, 0);
             true
         }
+    };
+    ok
+}
+
+machine blend_clipped_row(
+    pixels: @mutable [u8],
+    backdrop: @[u8],
+    prep: @|clip_paint|::PreparedClip,
+    width: u64,
+    y: u64,
+    x: u64,
+    alpha: u32
+)
+    requires x <= width, width <= 4096, y < 4096, alpha <= 255, pixels.length == backdrop.length
+    terminates by width - x
+    reaches none
+{
+    match x < width {
+        false -> {},
+        true -> {
+            let base: u64 = (y * width + x) * 3;
+            match base <= pixels.length && pixels.length - base >= 3 {
+                true -> {
+                    let cov: u32 = |clip_paint|::pixel_coverage(prep, x, y) as u32;
+                    let eff: u32 = match {
+                        cov == 0 -> 0u32,
+                        alpha == 255 -> cov,
+                        cov == 255 -> alpha,
+                        _ -> (alpha * cov + 127u32) / 255u32
+                    };
+                    match {
+                        eff >= 255 -> {},
+                        eff == 0 -> {
+                            pixels[base] = backdrop[base];
+                            pixels[base + 1] = backdrop[base + 1];
+                            pixels[base + 2] = backdrop[base + 2];
+                        },
+                        _ -> {
+                            let inv: u32 = 256u32 - eff;
+                            let r: u32 = (((pixels[base] as u32) * eff + (backdrop[base] as u32) * inv) >> 8) & 255u32;
+                            let g: u32 = (((pixels[base + 1] as u32) * eff + (backdrop[base + 1] as u32) * inv) >> 8) & 255u32;
+                            let b: u32 = (((pixels[base + 2] as u32) * eff + (backdrop[base + 2] as u32) * inv) >> 8) & 255u32;
+                            pixels[base] = r as u8;
+                            pixels[base + 1] = g as u8;
+                            pixels[base + 2] = b as u8;
+                        }
+                    };
+                },
+                false -> {}
+            };
+        }
+    };
+    transition x < width {
+        false -> {},
+        true -> blend_clipped_row(pixels, backdrop, prep, width, y, x + 1, alpha)
+    }
+}
+
+machine blend_clipped_rows(
+    pixels: @mutable [u8],
+    backdrop: @[u8],
+    prep: @|clip_paint|::PreparedClip,
+    width: u64,
+    height: u64,
+    y: u64,
+    alpha: u32
+)
+    requires y <= height, width <= 4096, height <= 4096, alpha <= 255, pixels.length == backdrop.length
+    terminates by height - y
+    reaches none
+{
+    match y < height {
+        false -> {},
+        true -> {
+            blend_clipped_row(pixels, backdrop, prep, width, y, 0, alpha);
+        }
+    };
+    transition y < height {
+        false -> {},
+        true -> blend_clipped_rows(pixels, backdrop, prep, width, height, y + 1, alpha)
+    }
+}
+
+public machine blend_layer_clipped(
+    pixels: @mutable [u8],
+    backdrop: @[u8],
+    width: u64,
+    height: u64,
+    style: |declarations|::Style,
+    box: |blocks|::Box
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match !style.clip_path.active {
+        true -> blend_layer(pixels, backdrop, style.opacity),
+        false ->
+            match {
+                width > 4096 || height > 4096 || pixels.length != backdrop.length || pixels.length != width * height * 3 -> false,
+                style.opacity == 0 -> copy_surface(backdrop, pixels),
+                _ -> {
+                    let prep: |clip_paint|::PreparedClip = |clip_paint|::prepare_clip_path(style, box, width, height);
+                    match prep.always_empty {
+                        true -> copy_surface(backdrop, pixels),
+                        false -> {
+                            blend_clipped_rows(pixels, backdrop, @prep, width, height, 0, style.opacity as u32);
+                            true
+                        }
+                    }
+                }
+            }
     };
     ok
 }

@@ -370,8 +370,25 @@ painting, and pure translations support borders, `border-radius`, `box-shadow`,
 Winning `rotate*()`, `skew*()`, `perspective()`, 3D Z transforms or origins,
 negative scales, non-axis-aligned `matrix()`, more than 8 transform functions,
 negative visual coordinates, and non-unit scaling of text, `border-radius`,
-`box-shadow`, `linear-gradient()`, or fractional scaled borders fail closed
-with exit 65. The `style` command still prints only colors and declaration
+`box-shadow`, `linear-gradient()`, `clip-path`, or fractional scaled borders fail closed
+with exit 65. CSS Masking Level 1 `clip-path` (`none`, `inherit`, `initial`,
+`unset`, `!important`, `var()`, `@supports`, `<geometry-box>` keywords
+`border-box`/`padding-box`/`content-box`/`margin-box` standalone or paired with
+a `<basic-shape>`, `inset()` with 1–4 signed edges and optional `round`
+1–4/`/` corner radii, `circle()` and `ellipse()` with `closest-side`,
+`farthest-side`, or non-negative lengths/percentages and 1–4-token `at <position>`,
+and `polygon()` with `nonzero`/`evenodd` fill rules up to 16 vertices) is
+supported across declarations ([clip_path.omg](../source/subsystems/css/clip_path.omg),
+[declarations.omg](../source/subsystems/css/declarations.omg)), stacking-context
+paint order ([paint_order.omg](../source/subsystems/graphics/paint_order.omg)),
+and offscreen layer compositing ([clip_paint.omg](../source/subsystems/graphics/clip_paint.omg),
+[raster.omg](../source/subsystems/graphics/raster.omg)). Any active `clip-path`
+establishes a stacking context and clips backgrounds, borders, box-shadows,
+outlines, text, and descendants (composing with `opacity` and nested `clip-path`
+layers up to depth 8). SVG `url(...)` clip sources, `path()`, `shape()`,
+`xywh()`, `rect()`, SVG reference boxes (`fill-box`/`stroke-box`/`view-box`),
+polygons exceeding 16 vertices, and non-unit scaled transforms with `clip-path`
+fail closed with exit 65. The `style` command still prints only colors and declaration
 status.
 
 ### Compound selectors
