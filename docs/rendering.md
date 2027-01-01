@@ -232,7 +232,20 @@ spread-adjusted elliptical radii and pure-Omega Gaussian blur
 [shadow_paint.omg](../source/subsystems/graphics/shadow_paint.omg), and
 [raster.omg](../source/subsystems/graphics/raster.omg)). Negative blur radii,
 percentage lengths, malformed syntax, and more than 4 shadow layers fail closed
-with exit 65. CSS 2.2 `display: inline-block`, `text-align` (`start`, `end`,
+with exit 65. CSS Basic User Interface Level 4 `outline` shorthand and
+`outline-width` (`thin`/`medium`/`thick` and non-negative lengths/`em`/`rem`/`calc()`),
+`outline-style` (`none`/`solid`), `outline-color` (defaulting to `currentcolor`),
+and `outline-offset` (signed lengths/`em`/`rem`/`calc()`, not reset by `outline`)
+paint outside layout in CSS 2.2 Appendix E step 10 order over in-flow content,
+with per-axis negative-offset clamping, border-radius-following curved outlines,
+ancestor `overflow` clipping without self-clipping, `opacity` group compositing,
+`visibility: hidden` suppression, and 2D transform scaling
+([declarations.omg](../source/subsystems/css/declarations.omg),
+[paint_order.omg](../source/subsystems/graphics/paint_order.omg), and
+[raster.omg](../source/subsystems/graphics/raster.omg)). Unsupported outline
+styles (`dashed`, `dotted`, `double`, `groove`, `ridge`, `inset`, `outset`,
+`auto`, `hidden`), `outline-color: invert`, negative `outline-width`, and
+percentage/viewport `outline-offset` fail closed with exit 65. CSS 2.2 `display: inline-block`, `text-align` (`start`, `end`,
 `left`, `right`, `center`), `line-height` (`normal`, unitless `<number>`,
 non-negative lengths/percentages/`em`/`rem`/`calc()` with exact unitless vs.
 resolved-length inheritance, and `font` shorthand resetting `line-height`), and

@@ -12,6 +12,7 @@ public data Kind [copy] {
     case Box;
     case TableBorders;
     case Text;
+    case Outline;
     case LayerBegin;
     case LayerEnd;
 }
@@ -575,6 +576,67 @@ machine emit_inflow_text(
     result
 }
 
+// Emit CSS 2.2 Appendix E step 10 outlines for in-flow descendants that are not
+// positioned or stacking contexts, after text so outlines paint over content.
+machine emit_inflow_outlines(
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @[|blocks|::Box],
+    cur: u64,
+    stop_root: u64,
+    skip_bg_id: u64,
+    steps: @mutable [Step],
+    count: u64,
+    max_layer_depth: u64,
+    remaining: u64
+) -> Plan
+    requires nodes.length == styles.length, nodes.length == boxes.length
+    terminates by remaining
+    reaches none
+{
+    let result: Plan = match {
+        cur == 0 -> Plan { ok: true, count: count, max_layer_depth: max_layer_depth },
+        remaining == 0 || cur >= nodes.length -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
+        !boxes[cur].visible || creates_sc(nodes, styles, boxes, cur) || is_positioned(styles[cur].style) ->
+            emit_inflow_outlines(
+                nodes,
+                styles,
+                boxes,
+                subtree_skip(nodes, boxes, cur, stop_root, nodes.length),
+                stop_root,
+                skip_bg_id,
+                steps,
+                count,
+                max_layer_depth,
+                remaining - 1
+            ),
+        _ -> {
+            let p1: Plan = match (styles[cur].style.outline_style in |declarations|::OutlineStyle::Solid) && styles[cur].style.outline_width > 0
+                    && !(styles[cur].style.visibility in |declarations|::Visibility::Hidden) {
+                true -> push_step(steps, count, max_layer_depth, cur, Kind::Outline),
+                false -> Plan { ok: true, count: count, max_layer_depth: max_layer_depth }
+            };
+            match !p1.ok {
+                true -> p1,
+                false ->
+                    emit_inflow_outlines(
+                        nodes,
+                        styles,
+                        boxes,
+                        subtree_enter(nodes, boxes, cur, stop_root),
+                        stop_root,
+                        skip_bg_id,
+                        steps,
+                        p1.count,
+                        max_layer_depth,
+                        remaining - 1
+                    )
+            }
+        }
+    };
+    result
+}
+
 // Tail-recursive stacking-context driver using an explicit frame stack and shared SC pool.
 machine drive(
     nodes: @[|tree|::Node],
@@ -814,12 +876,25 @@ machine drive(
                         true -> p2,
                         false -> emit_inflow_text(nodes, styles, boxes, first_child, f.id, skip_bg_id, steps, p2.count, max_layer_depth, nodes.length)
                     };
-                    match !p3.ok {
+                    let p4: Plan = match !p3.ok {
                         true -> p3,
+                        false ->
+                            match (styles[f.id].style.outline_style in |declarations|::OutlineStyle::Solid) && styles[f.id].style.outline_width > 0
+                                    && !(styles[f.id].style.visibility in |declarations|::Visibility::Hidden) {
+                                true -> push_step(steps, p3.count, max_layer_depth, f.id, Kind::Outline),
+                                false -> p3
+                            }
+                    };
+                    let p5: Plan = match !p4.ok {
+                        true -> p4,
+                        false -> emit_inflow_outlines(nodes, styles, boxes, first_child, f.id, skip_bg_id, steps, p4.count, max_layer_depth, nodes.length)
+                    };
+                    match !p5.ok {
+                        true -> p5,
                         false -> {
                             frames[f_idx].cursor = first_child;
                             frames[f_idx].stage = 3;
-                            drive(nodes, styles, boxes, skip_bg_id, steps, p3.count, frames, sp, pool, pool_top, layer_depth, max_layer_depth, fuel - 1)
+                            drive(nodes, styles, boxes, skip_bg_id, steps, p5.count, frames, sp, pool, pool_top, layer_depth, max_layer_depth, fuel - 1)
                         }
                     }
                 },

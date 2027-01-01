@@ -568,6 +568,24 @@ data BorderStyleSlot [copy] {
     specificity: u64;
 }
 
+public data OutlineStyle [copy] {
+    case None;
+    case Solid;
+}
+
+data SpecifiedOutlineStyle [copy] {
+    case Unset;
+    case Inherit;
+    case None;
+    case Solid;
+}
+
+data OutlineStyleSlot [copy] {
+    value: SpecifiedOutlineStyle;
+    important: bool8;
+    specificity: u64;
+}
+
 public data Position [copy] {
     case Static;
     case Relative;
@@ -830,6 +848,10 @@ public data Winners [copy] {
     table_layout: TableLayoutSlot;
     border_spacing_x: Dimension;
     border_spacing_y: Dimension;
+    outline_width: Dimension;
+    outline_style: OutlineStyleSlot;
+    outline_color: Slot;
+    outline_offset: Dimension;
     grid: GridWinners;
     has_custom: bool8;
     has_var: bool8;
@@ -918,6 +940,10 @@ public data Style [copy] {
     table_layout: TableLayout;
     border_spacing_x: |size|::Length;
     border_spacing_y: |size|::Length;
+    outline_width: u32;
+    outline_style: OutlineStyle;
+    outline_color: u32;
+    outline_offset: i32;
     grid: GridStyle;
 }
 
@@ -4153,6 +4179,237 @@ machine border_shorthand(
     ok
 }
 
+machine apply_outline_style(
+    slot: @mutable OutlineStyleSlot,
+    value: SpecifiedOutlineStyle,
+    important: bool8
+)
+    reaches none
+{
+    match important || !slot.important {
+        true -> {
+            slot.value = value;
+            slot.important = important;
+        },
+        false -> {}
+    };
+}
+
+machine outline_style_prop(
+    slot: @mutable OutlineStyleSlot,
+    token: @[u8],
+    important: bool8
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        equal(token, "none") || equal(token, "initial") || equal(token, "unset") -> {
+            apply_outline_style(slot, SpecifiedOutlineStyle::None, important);
+            true
+        },
+        equal(token, "solid") -> {
+            apply_outline_style(slot, SpecifiedOutlineStyle::Solid, important);
+            true
+        },
+        equal(token, "inherit") -> {
+            apply_outline_style(slot, SpecifiedOutlineStyle::Inherit, important);
+            true
+        },
+        _ -> false
+    };
+    ok
+}
+
+machine outline_offset_prop(
+    slot: @mutable Dimension,
+    token: @[u8],
+    important: bool8
+) -> bool8
+    reaches none
+{
+    let value: |size|::Specified = |size|::parse_outline_offset(token);
+    let ok: bool8 = match value in |size|::Specified::Invalid {
+        true -> false,
+        false -> {
+            apply_dimension(slot, value, important);
+            true
+        }
+    };
+    ok
+}
+
+machine resolve_outline_style(
+    spec: SpecifiedOutlineStyle,
+    parent: OutlineStyle
+) -> OutlineStyle
+    reaches none
+{
+    transition spec {
+        SpecifiedOutlineStyle::Inherit -> parent,
+        SpecifiedOutlineStyle::Solid -> OutlineStyle::Solid,
+        _ -> OutlineStyle::None
+    }
+}
+
+data OutlineSpec [copy] {
+    has_width: bool8;
+    has_style: bool8;
+    has_color: bool8;
+    width: |size|::Specified;
+    style: SpecifiedOutlineStyle;
+    color: |color|::Value;
+    important: bool8;
+}
+
+machine add_outline_token(
+    spec: @mutable OutlineSpec,
+    token: @[u8]
+) -> bool8
+    reaches none
+{
+    let style_val: SpecifiedOutlineStyle = match {
+        equal(token, "none") -> SpecifiedOutlineStyle::None,
+        equal(token, "solid") -> SpecifiedOutlineStyle::Solid,
+        _ -> SpecifiedOutlineStyle::Unset
+    };
+    let ok: bool8 = match {
+        !(style_val in SpecifiedOutlineStyle::Unset) ->
+            match spec.has_style {
+                true -> false,
+                false -> {
+                    spec.has_style = true;
+                    spec.style = style_val;
+                    true
+                }
+            },
+        _ -> {
+            let width_val: |size|::Specified = |size|::parse_border_component(token);
+            match !(width_val in |size|::Specified::Invalid) {
+                true ->
+                    match spec.has_width {
+                        true -> false,
+                        false -> {
+                            spec.has_width = true;
+                            spec.width = width_val;
+                            true
+                        }
+                    },
+                false -> {
+                    let color_val: |color|::Value = |color|::parse(token);
+                    let is_kw: bool8 = (color_val in |color|::Value::Inherit) || (color_val in |color|::Value::Initial) || (color_val in |color|::Value::Unset);
+                    match (color_val in |color|::Value::Invalid) || is_kw || spec.has_color {
+                        true -> false,
+                        false -> {
+                            spec.has_color = true;
+                            spec.color = color_val;
+                            true
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+machine outline_shorthand(
+    winners: @mutable Winners,
+    input: @[u8],
+    first: @[u8],
+    rest: u64
+) -> bool8
+    requires rest <= input.length
+    reaches none
+{
+    let medium: |size|::Specified = |size|::Specified::Explicit { length: |size|::Length::Fixed { units: 192 } };
+    mutable spec: OutlineSpec;
+    let ok: bool8 = match {
+        first.length == 0 -> false,
+        equal(first, "inherit") || equal(first, "initial") || equal(first, "unset") -> {
+            let imp: bool8 = rest < input.length;
+            match imp && !priority(input, rest) {
+                true -> false,
+                false -> {
+                    spec.important = imp;
+                    match equal(first, "inherit") {
+                        true -> {
+                            spec.width = |size|::Specified::Inherit;
+                            spec.style = SpecifiedOutlineStyle::Inherit;
+                            spec.color = |color|::Value::Inherit;
+                        },
+                        false -> {
+                            spec.width = medium;
+                            spec.style = SpecifiedOutlineStyle::None;
+                            spec.color = |color|::Value::Current;
+                        }
+                    };
+                    true
+                }
+            }
+        },
+        !add_outline_token(@mutable spec, first) -> false,
+        _ -> {
+            let tail_ok: bool8 = match rest == input.length || input[rest] == 33 {
+                true -> {
+                    spec.important = rest < input.length;
+                    !(spec.important && !priority(input, rest))
+                },
+                false -> {
+                    let end2: u64 = |syntax|::value_end(input, rest);
+                    let next2: u64 = |syntax|::skip(input, end2);
+                    match {
+                        end2 == rest || !add_outline_token(@mutable spec, @input[rest..end2]) -> false,
+                        next2 == input.length || input[next2] == 33 -> {
+                            spec.important = next2 < input.length;
+                            !(spec.important && !priority(input, next2))
+                        },
+                        _ -> {
+                            let end3: u64 = |syntax|::value_end(input, next2);
+                            let next3: u64 = |syntax|::skip(input, end3);
+                            let imp3: bool8 = next3 < input.length;
+                            spec.important = imp3;
+                            end3 != next2 && add_outline_token(@mutable spec, @input[next2..end3]) && !(next3 < input.length && !priority(input, next3))
+                        }
+                    }
+                }
+            };
+            match tail_ok {
+                false -> false,
+                true -> {
+                    match !spec.has_width {
+                        true -> {
+                            spec.width = medium;
+                        },
+                        false -> {}
+                    };
+                    match !spec.has_style {
+                        true -> {
+                            spec.style = SpecifiedOutlineStyle::None;
+                        },
+                        false -> {}
+                    };
+                    match !spec.has_color {
+                        true -> {
+                            spec.color = |color|::Value::Current;
+                        },
+                        false -> {}
+                    };
+                    true
+                }
+            }
+        }
+    };
+    match ok {
+        true -> {
+            apply_dimension(@mutable winners.outline_width, spec.width, spec.important);
+            apply_outline_style(@mutable winners.outline_style, spec.style, spec.important);
+            apply_color(@mutable winners.outline_color, spec.color, spec.important);
+        },
+        false -> {}
+    };
+    ok
+}
+
 machine apply_gap(
     winners: @mutable Winners,
     row: |size|::Specified,
@@ -4650,7 +4907,8 @@ machine is_supported_property(
         property,
         "text-decoration-skip-ink"
     ) || equal(property, "transform") || equal(property, "transform-origin") || equal(property, "object-fit") || equal(property, "object-position")
-        || equal(property, "border-collapse") || equal(property, "table-layout") || equal(property, "border-spacing")
+        || equal(property, "border-collapse") || equal(property, "table-layout") || equal(property, "border-spacing") || equal(property, "outline")
+        || equal(property, "outline-width") || equal(property, "outline-style") || equal(property, "outline-color") || equal(property, "outline-offset")
 }
 
 machine declaration_value(
@@ -4699,6 +4957,7 @@ machine declaration_value(
         equal(property, "place-self") -> place_self_shorthand(winners, value_slice, token, rest),
         equal(property, "place-content") -> place_content_shorthand(winners, value_slice, token, rest),
         equal(property, "border") -> border_shorthand(winners, value_slice, token, rest),
+        equal(property, "outline") -> outline_shorthand(winners, value_slice, token, rest),
         equal(property, "border-top") ->
             border_edge_shorthand(
                 @mutable winners.border_top_width,
@@ -4807,6 +5066,10 @@ machine declaration_value(
         equal(property, "border-right-color") -> assign(@mutable winners.border_right_color, token, important),
         equal(property, "border-bottom-color") -> assign(@mutable winners.border_bottom_color, token, important),
         equal(property, "border-left-color") -> assign(@mutable winners.border_left_color, token, important),
+        equal(property, "outline-width") -> border_width_side(@mutable winners.outline_width, token, important),
+        equal(property, "outline-style") -> outline_style_prop(@mutable winners.outline_style, token, important),
+        equal(property, "outline-color") -> assign(@mutable winners.outline_color, token, important),
+        equal(property, "outline-offset") -> outline_offset_prop(@mutable winners.outline_offset, token, important),
         equal(property, "color") -> assign(@mutable winners.foreground, token, important),
         equal(property, "background-color") -> assign(@mutable winners.background, token, important),
         _ -> false
@@ -5787,6 +6050,22 @@ public machine cascade(
     };
     offer_size(@mutable winners.border_spacing_x, rule.border_spacing_x, specificity);
     offer_size(@mutable winners.border_spacing_y, rule.border_spacing_y, specificity);
+    offer_size(@mutable winners.outline_width, rule.outline_width, specificity);
+    let os_slot: OutlineStyleSlot = rule.outline_style;
+    match !(os_slot.value in SpecifiedOutlineStyle::Unset) && outranks(
+            os_slot.important,
+            specificity,
+            winners.outline_style.important,
+            winners.outline_style.specificity
+        ) {
+        true -> {
+            winners.outline_style = os_slot;
+            winners.outline_style.specificity = specificity;
+        },
+        false -> {}
+    };
+    offer_color(@mutable winners.outline_color, rule.outline_color, specificity);
+    offer_size(@mutable winners.outline_offset, rule.outline_offset, specificity);
     cascade_grid(@mutable winners.grid, rule.grid, specificity);
     winners.rejected = winners.rejected || rule.rejected;
 }
@@ -6078,6 +6357,7 @@ machine finish_margin(
     let right_style: BorderStyle = resolve_border_style(winners.border_right_style.value, parent.border_right_style);
     let bottom_style: BorderStyle = resolve_border_style(winners.border_bottom_style.value, parent.border_bottom_style);
     let left_style: BorderStyle = resolve_border_style(winners.border_left_style.value, parent.border_left_style);
+    let resolved_outline_style: OutlineStyle = resolve_outline_style(winners.outline_style.value, parent.outline_style);
     let resolved_position: Position = resolve_position(winners.position.value, parent.position);
     let resolved_deco_line: u8 = resolve_deco_line(winners.text_decoration_line.value, parent.text_decoration_line);
     let resolved_deco_color: u32 = |color|::border_color(winners.text_decoration_color.value, parent.text_decoration_color, foreground);
@@ -6248,6 +6528,16 @@ machine finish_margin(
             table_layout: resolve_table_layout(winners.table_layout.value, parent.table_layout),
             border_spacing_x: resolve_inherited_spacing(winners.border_spacing_x.value, parent.border_spacing_x, computed_fs, root_font_size),
             border_spacing_y: resolve_inherited_spacing(winners.border_spacing_y.value, parent.border_spacing_y, computed_fs, root_font_size),
+            outline_width: |size|::resolve_border_width_font(
+                winners.outline_width.value,
+                resolved_outline_style in OutlineStyle::Solid,
+                parent.outline_width,
+                computed_fs,
+                root_font_size
+            ),
+            outline_style: resolved_outline_style,
+            outline_color: |color|::border_color(winners.outline_color.value, parent.outline_color, foreground),
+            outline_offset: |size|::resolve_outline_offset_font(winners.outline_offset.value, parent.outline_offset, computed_fs, root_font_size),
             grid: resolve_grid_style(winners.grid, parent.grid, computed_fs, root_font_size)
         },
         rejected: !ok || mixed_auto || neg_font_margin_or_inset || (winners.transform.value in |transform|::SpecifiedTransform::Unsupported) || (winners.transform_origin.value in |transform|::SpecifiedOrigin::Unsupported)

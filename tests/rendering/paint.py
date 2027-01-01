@@ -1310,6 +1310,127 @@ class BackgroundTests(unittest.TestCase):
             self.assertEqual(refused.returncode, 65, msg=bad)
             self.assertEqual(refused.stdout, b"", msg=bad)
 
+    def test_css_outline(self):
+        # Single scene exercising default solid/currentColor, positive/negative/collapsed
+        # outline-offset, Appendix E step 10 paint order over overlapping children,
+        # self vs ancestor overflow:hidden clipping, translucent non-overlapping corners,
+        # rounded outline corners, transform: scale(2), and zero layout impact.
+        html = (
+            "<style>"
+            + "body{margin:0;background:#fff}"
+            + ".def{position:absolute;left:20px;top:20px;width:40px;height:30px;background:#eef;color:#008080;outline:solid}"
+            + ".pos{position:absolute;left:100px;top:20px;width:40px;height:30px;background:navy;outline:4px solid lime;outline-offset:6px}"
+            + ".neg{position:absolute;left:180px;top:20px;width:60px;height:40px;background:navy;outline:4px solid lime;outline-offset:-8px}"
+            + ".col{position:absolute;left:270px;top:20px;width:60px;height:20px;background:navy;outline:4px solid lime;outline-offset:-20px}"
+            + ".ovp{position:absolute;left:360px;top:20px;width:60px;height:40px;background:navy;outline:6px solid lime;outline-offset:-4px}"
+            + ".ovc{width:70px;height:20px;background:red}"
+            + ".clip-out{position:absolute;left:20px;top:90px;width:60px;height:60px;overflow:hidden;background:#ddd}"
+            + ".clip-in{margin-left:20px;margin-top:20px;width:30px;height:30px;overflow:hidden;background:navy;outline:10px solid lime;outline-offset:4px}"
+            + ".alpha{position:absolute;left:120px;top:90px;width:40px;height:30px;background:#ddd;outline:10px solid rgba(255,0,0,0.5);outline-offset:2px}"
+            + ".rnd{position:absolute;left:200px;top:90px;width:60px;height:50px;background:navy;border-radius:10px;outline:6px solid lime;outline-offset:4px}"
+            + ".scl{position:absolute;left:300px;top:90px;width:30px;height:20px;background:navy;outline:3px solid lime;outline-offset:4px;transform:scale(2);transform-origin:0 0}"
+            + ".hid{position:absolute;left:420px;top:90px;width:30px;height:20px;background:navy;outline:6px solid lime;visibility:hidden}"
+            + "</style>"
+            + "<div class=def></div>"
+            + "<div class=pos></div>"
+            + "<div class=neg></div>"
+            + "<div class=col></div>"
+            + "<div class=ovp><div class=ovc></div></div>"
+            + "<div class=clip-out><div class=clip-in></div></div>"
+            + "<div class=alpha></div>"
+            + "<div class=rnd></div>"
+            + "<div class=scl></div>"
+            + "<div class=hid></div>"
+        )
+        pixels = paint(html)
+        w = WIDTH
+
+        def pixel(buf, width, x, y):
+            off = (y * width + x) * 3
+            return (buf[off], buf[off + 1], buf[off + 2])
+
+        white = (255, 255, 255)
+        navy = (0, 0, 128)
+        lime = (0, 255, 0)
+        red = (255, 0, 0)
+        teal = (0, 128, 128)
+
+        # 1. Default outline: solid -> 3px wide, currentColor (#008080)
+        self.assertEqual(pixel(pixels, w, 16, 35), white)
+        self.assertEqual(pixel(pixels, w, 17, 35), teal)
+        self.assertEqual(pixel(pixels, w, 19, 35), teal)
+        self.assertEqual(pixel(pixels, w, 20, 35), (238, 238, 255))
+
+        # 2. Positive outline-offset: 6px gap, 4px outline at x=90..94, gap 94..100
+        self.assertEqual(pixel(pixels, w, 89, 35), white)
+        self.assertEqual(pixel(pixels, w, 90, 35), lime)
+        self.assertEqual(pixel(pixels, w, 93, 35), lime)
+        self.assertEqual(pixel(pixels, w, 94, 35), white)
+        self.assertEqual(pixel(pixels, w, 100, 35), navy)
+
+        # 3. Negative outline-offset: -8px -> inner x=188, outer x=184..188 inside navy box
+        self.assertEqual(pixel(pixels, w, 183, 40), navy)
+        self.assertEqual(pixel(pixels, w, 184, 40), lime)
+        self.assertEqual(pixel(pixels, w, 187, 40), lime)
+        self.assertEqual(pixel(pixels, w, 188, 40), navy)
+
+        # 4. Collapsed negative outline-offset: -20px on 60x20 box -> Y clamped to midpoint 30 -> y=26..34
+        self.assertEqual(pixel(pixels, w, 300, 25), navy)
+        self.assertEqual(pixel(pixels, w, 300, 26), lime)
+        self.assertEqual(pixel(pixels, w, 300, 33), lime)
+        self.assertEqual(pixel(pixels, w, 300, 34), navy)
+
+        # 5. Appendix E step 10: parent outline paints OVER overlapping in-flow child
+        self.assertEqual(pixel(pixels, w, 422, 30), red)
+        self.assertEqual(pixel(pixels, w, 418, 30), lime)
+
+        # 6. Own overflow:hidden does NOT clip outline; ancestor overflow:hidden DOES clip at x=80
+        self.assertEqual(pixel(pixels, w, 30, 125), lime)
+        self.assertEqual(pixel(pixels, w, 79, 125), lime)
+        self.assertEqual(pixel(pixels, w, 80, 125), white)
+
+        # 7. Translucent outline corners match side strips with zero double-blending
+        self.assertEqual(pixel(pixels, w, 112, 82), pixel(pixels, w, 140, 82))
+        self.assertEqual(pixel(pixels, w, 112, 82), pixel(pixels, w, 112, 105))
+
+        # 8. Rounded outline: outer top-left corner at (190, 80) is outside curve (white), straight top edge at (230, 80) is lime
+        self.assertEqual(pixel(pixels, w, 190, 80), white)
+        self.assertEqual(pixel(pixels, w, 230, 80), lime)
+        self.assertEqual(pixel(pixels, w, 230, 86), white)
+
+        # 9. Transform scale(2): box at 300..360, offset 8px, width 6px -> outer x=286..292
+        self.assertEqual(pixel(pixels, w, 285, 110), white)
+        self.assertEqual(pixel(pixels, w, 286, 110), lime)
+        self.assertEqual(pixel(pixels, w, 291, 110), lime)
+        self.assertEqual(pixel(pixels, w, 292, 110), white)
+
+        # 10. visibility: hidden hides outline too
+        self.assertEqual(pixel(pixels, w, 416, 100), white)
+
+        # 11. Zero layout impact: outline does not shift a following sibling block
+        flow_no_outline = paint("<style>body{margin:0}.a{width:60px;height:30px;background:navy}.b{width:60px;height:30px;background:red}</style><div class=a></div><div class=b></div>")
+        flow_with_outline = paint("<style>body{margin:0}.a{width:60px;height:30px;background:navy;outline:10px solid transparent}.b{width:60px;height:30px;background:red}</style><div class=a></div><div class=b></div>")
+        self.assertEqual(flow_no_outline, flow_with_outline)
+
+        # 12. Fail-closed refusals -> exit 65, zero output
+        for bad in [
+            "<div style='outline-style:dashed'></div>",
+            "<div style='outline-style:hidden'></div>",
+            "<div style='outline-offset:50%'></div>",
+            "<div style='outline-color:invert'></div>",
+            "<div style='outline-width:-2px'></div>",
+        ]:
+            refused = run(
+                [ROOT / "build/chromatic", "png"],
+                cwd=ROOT,
+                env={"PATH": ""},
+                input=(DOCTYPE + bad).encode(),
+                stdout=PIPE,
+                timeout=10,
+            )
+            self.assertEqual(refused.returncode, 65, msg=bad)
+            self.assertEqual(refused.stdout, b"", msg=bad)
+
 
 if __name__ == "__main__":
     unittest.main()
