@@ -680,7 +680,9 @@ class BackgroundTests(unittest.TestCase):
                        DOCTYPE + "<div style='margin:-2px'>",
                        DOCTYPE + "<div style='padding:-2px'>",
                        DOCTYPE + "<div style='box-sizing:invalid'>",
-                       DOCTYPE + "<div style='border-style:dotted'>",
+                       DOCTYPE + "<div style='border-style:wavy'>",
+                       DOCTYPE + "<div style='width:20px;height:20px;border:4px dashed red;border-radius:6px'>",
+                       DOCTYPE + "<div style='width:20px;height:20px;outline:4px dotted red;border-radius:6px'>",
                        DOCTYPE + "<div style='width:20px;height:20px;border-top:2px solid red;border-left:2px solid blue'>",
                        DOCTYPE + "<div style='width:40px;height:40px;border-top:4px solid red;border-bottom:4px solid blue;border-radius:10px'>",
                        DOCTYPE + "<div style='border-radius:-5px'>",
@@ -1705,7 +1707,7 @@ class BackgroundTests(unittest.TestCase):
 
         # 12. Fail-closed refusals -> exit 65, zero output
         for bad in [
-            "<div style='outline-style:dashed'></div>",
+            "<div style='outline-style:wavy'></div>",
             "<div style='outline-style:hidden'></div>",
             "<div style='outline-offset:50%'></div>",
             "<div style='outline-color:invert'></div>",
@@ -2207,6 +2209,142 @@ class BackgroundTests(unittest.TestCase):
             )
             self.assertEqual(refused.returncode, 65, msg=bad)
             self.assertEqual(refused.stdout, b"", msg=bad)
+
+    def test_css_border_and_outline_styles(self):
+        def px(buf, x, y):
+            off = (y * WIDTH + x) * 3
+            return buf[off:off + 3]
+
+        BLACK = b"\x00\x00\x00"
+        DARK = b"\x2c\x2c\x2c"
+        LIGHT = b"\xd4\xd4\xd4"
+
+        # 1. All 7 new border styles rendered side-by-side at known coordinates
+        scene = paint(
+            "<style>body{margin:0;background:#fff}"
+            ".b{position:absolute;width:40px;height:20px;box-sizing:content-box}"
+            "</style>"
+            "<div class=b style='left:10px;top:10px;border:2px dashed #000'></div>"
+            "<div class=b style='left:70px;top:10px;border:4px dashed #000'></div>"
+            "<div class=b style='left:140px;top:10px;border:2px dotted #000'></div>"
+            "<div class=b style='left:200px;top:10px;border:4px dotted #000'></div>"
+            "<div class=b style='left:270px;top:10px;border:6px double #000'></div>"
+            "<div class=b style='left:340px;top:10px;border:6px groove #808080'></div>"
+            "<div class=b style='left:410px;top:10px;border:6px ridge #808080'></div>"
+            "<div class=b style='left:480px;top:10px;border:6px inset #808080'></div>"
+            "<div class=b style='left:550px;top:10px;border:6px outset #808080'></div>"
+            "<div class=b style='left:10px;top:60px;border-width:4px;border-color:#000;border-style:dashed dotted double solid'></div>"
+        )
+        # 2px dashed: (10..54, 10..34) starts with black dash, has white gap, ends with black dash
+        self.assertEqual(px(scene, 10, 10), BLACK)
+        self.assertEqual(px(scene, 53, 10), BLACK)
+        top_2px_dashed = [px(scene, x, 10) for x in range(10, 54)]
+        self.assertIn(WHITE, top_2px_dashed)
+        self.assertGreater(top_2px_dashed.count(BLACK), 20)
+
+        # 4px dashed: (70..118, 10..38) starts/ends black, has white gap, vertical sides also dashed
+        self.assertEqual(px(scene, 70, 10), BLACK)
+        self.assertEqual(px(scene, 117, 10), BLACK)
+        self.assertIn(WHITE, [px(scene, x, 12) for x in range(70, 118)])
+        self.assertIn(WHITE, [px(scene, 72, y) for y in range(14, 34)])
+
+        # 2px dotted: (140..184, 10..34) crisp 2x2 square dots alternating with white
+        self.assertEqual(px(scene, 140, 10), BLACK)
+        self.assertEqual(px(scene, 141, 11), BLACK)
+        self.assertIn(WHITE, [px(scene, x, 10) for x in range(140, 184)])
+
+        # 4px dotted: (200..248, 10..38) circular dots with solid black center & AA corner
+        self.assertEqual(px(scene, 201, 11), BLACK)
+        self.assertEqual(px(scene, 202, 12), BLACK)
+        corner_aa = px(scene, 200, 10)
+        self.assertTrue(60 < corner_aa[0] < 220 and corner_aa[0] == corner_aa[1] == corner_aa[2], msg=f"aa={corner_aa}")
+        self.assertIn(WHITE, [px(scene, x, 11) for x in range(200, 248)])
+
+        # 6px double: (270..322, 10..42) -> 2px outer, 2px white gap, 2px inner on all 4 sides
+        for y, expected in [(10, BLACK), (11, BLACK), (12, WHITE), (13, WHITE), (14, BLACK), (15, BLACK)]:
+            self.assertEqual(px(scene, 295, y), expected, msg=f"double top y={y}")
+        for x, expected in [(270, BLACK), (271, BLACK), (272, WHITE), (273, WHITE), (274, BLACK), (275, BLACK)]:
+            self.assertEqual(px(scene, x, 25), expected, msg=f"double left x={x}")
+
+        # 6px groove (#808080): outer 3px inset (top=DARK, bot=LIGHT), inner 3px outset (top=LIGHT, bot=DARK)
+        self.assertEqual(px(scene, 365, 10), DARK)
+        self.assertEqual(px(scene, 365, 12), DARK)
+        self.assertEqual(px(scene, 365, 13), LIGHT)
+        self.assertEqual(px(scene, 365, 15), LIGHT)
+        self.assertEqual(px(scene, 365, 36), DARK)
+        self.assertEqual(px(scene, 365, 41), LIGHT)
+        # Top-right miter diagonal on outer ring: above diagonal is DARK (top), below is LIGHT (right)
+        self.assertEqual(px(scene, 389, 10), DARK)
+        self.assertEqual(px(scene, 391, 12), LIGHT)
+
+        # 6px ridge (#808080): inverse of groove (top outer=LIGHT, top inner=DARK)
+        self.assertEqual(px(scene, 435, 10), LIGHT)
+        self.assertEqual(px(scene, 435, 13), DARK)
+        self.assertEqual(px(scene, 435, 36), LIGHT)
+        self.assertEqual(px(scene, 435, 41), DARK)
+
+        # 6px inset (#808080): top/left=DARK, right/bottom=LIGHT
+        self.assertEqual(px(scene, 505, 10), DARK)
+        self.assertEqual(px(scene, 480, 25), DARK)
+        self.assertEqual(px(scene, 531, 25), LIGHT)
+        self.assertEqual(px(scene, 505, 41), LIGHT)
+
+        # 6px outset (#808080): top/left=LIGHT, right/bottom=DARK
+        self.assertEqual(px(scene, 575, 10), LIGHT)
+        self.assertEqual(px(scene, 550, 25), LIGHT)
+        self.assertEqual(px(scene, 601, 25), DARK)
+        self.assertEqual(px(scene, 575, 41), DARK)
+
+        # Mixed per-side styles (left:10, top:60, width:48, height:28): top=dashed, bottom=double (4px->1,2,1), left=solid
+        self.assertIn(WHITE, [px(scene, x, 61) for x in range(10, 58)])
+        self.assertEqual(px(scene, 30, 84), BLACK)
+        self.assertEqual(px(scene, 30, 85), WHITE)
+        self.assertEqual(px(scene, 30, 86), WHITE)
+        self.assertEqual(px(scene, 30, 87), BLACK)
+        self.assertEqual([px(scene, 11, y) for y in range(64, 84)], [BLACK] * 20)
+
+        # 2. Styled outlines with outline-offset (including viewport edge clipping)
+        outlines = paint(
+            "<style>body{margin:0;background:#fff}.b{position:absolute;width:40px;height:20px}</style>"
+            "<div class=b style='left:20px;top:20px;outline:4px dashed #ff0000;outline-offset:4px'></div>"
+            "<div class=b style='left:100px;top:20px;outline:6px double #0000ff;outline-offset:2px'></div>"
+            "<div class=b style='left:190px;top:20px;outline:6px groove #808080'></div>"
+            "<div class=b style='left:0px;top:0px;outline:4px dotted #000000;outline-offset:2px'></div>"
+        )
+        # Dashed red outline: outer top is y = 20 - 4 - 4 = 12..16, x = 12..68
+        self.assertEqual(px(outlines, 12, 12), RED)
+        self.assertIn(WHITE, [px(outlines, x, 13) for x in range(12, 68)])
+        # Double blue outline: outer top is y = 20 - 2 - 6 = 12..18 -> 12,13 blue; 14,15 white; 16,17 blue
+        self.assertEqual(px(outlines, 120, 12), BLUE)
+        self.assertEqual(px(outlines, 120, 14), WHITE)
+        self.assertEqual(px(outlines, 120, 16), BLUE)
+        # Groove outline: outer top y = 14..17 DARK, inner top y = 17..20 LIGHT
+        self.assertEqual(px(outlines, 210, 14), DARK)
+        self.assertEqual(px(outlines, 210, 17), LIGHT)
+
+        # 3. CSS 2.2 §17.6.2.1 collapsed table border style precedence:
+        # double (red) beats solid (blue); solid (blue) beats dashed (red) on equal widths
+        tbl = paint(
+            "<style>"
+            "body{margin:0;background:#fff}"
+            "table{border-collapse:collapse;margin:10px}"
+            "td{width:40px;height:20px;padding:0}"
+            "</style>"
+            "<table><tr>"
+            "<td style='border:6px solid #0000ff;border-right:6px double #ff0000'></td>"
+            "<td style='border:6px dashed #008000;border-left:6px solid #0000ff'></td>"
+            "</tr></table>"
+        )
+        # Shared vertical seam between col 0 and col 1 has 6px double red vs 6px solid blue -> double red wins!
+        # Verify red double lines with white gap exist along the shared vertical border
+        mid_row = [px(tbl, x, 24) for x in range(48, 62)]
+        self.assertIn(RED, mid_row)
+        self.assertNotIn(BLUE, mid_row)
+        # Right outer border of col 1 is 6px dashed green: has both green and white along its vertical span
+        GREEN = b"\x00\x80\x00"
+        right_col = [px(tbl, 97, y) for y in range(10, 38)]
+        self.assertIn(GREEN, right_col)
+        self.assertIn(WHITE, right_col)
 
 
 if __name__ == "__main__":

@@ -54,8 +54,11 @@ percentage and viewport units (`+`, `-` with required whitespace, `*`, `/` by
 nonzero numbers, nested `(...)` and `calc(...)`). Border properties accept
 `border-{top,right,bottom,left}-{width,style,color}` (plus the `border-width`,
 `border-style`, `border-color`, `border-{top,right,bottom,left}` and `border`
-shorthands) for `none`, `hidden` and `solid` borders, and `box-sizing` accepts
-`content-box` (initial) or `border-box`. Flexbox properties accept
+shorthands) for `none`, `hidden`, `solid`, `dashed`, `dotted`, `double`,
+`groove`, `ridge`, `inset`, and `outset` borders (rasterized on rectangular
+boxes and collapsed tables in [border_paint.omg](../source/subsystems/graphics/border_paint.omg);
+curved non-solid borders on `border-radius` boxes fail closed with exit 65), and
+`box-sizing` accepts `content-box` (initial) or `border-box`. Flexbox properties accept
 `display: flex`, `flex-direction` (`row`, `row-reverse`, `column`,
 `column-reverse`), `flex-wrap` (`nowrap`, `wrap`, `wrap-reverse`), `flex-flow`
 (1- or 2-value shorthand in either order), `justify-content` (`flex-start`,
@@ -259,17 +262,18 @@ Gaussian glyph-mask blur for Latin runs
 lengths, negative blur radii, percentage lengths, and more than 4 shadow layers
 fail closed with exit 65. CSS Basic User Interface Level 4 `outline` shorthand and
 `outline-width` (`thin`/`medium`/`thick` and non-negative lengths/`em`/`rem`/`calc()`),
-`outline-style` (`none`/`solid`), `outline-color` (defaulting to `currentcolor`),
+`outline-style` (`none`/`solid`/`dashed`/`dotted`/`double`/`groove`/`ridge`/`inset`/`outset`), `outline-color` (defaulting to `currentcolor`),
 and `outline-offset` (signed lengths/`em`/`rem`/`calc()`, not reset by `outline`)
 paint outside layout in CSS 2.2 Appendix E step 10 order over in-flow content,
-with per-axis negative-offset clamping, border-radius-following curved outlines,
+with per-axis negative-offset clamping, border-radius-following curved solid outlines,
+rectangular styled outlines via [border_paint.omg](../source/subsystems/graphics/border_paint.omg),
 ancestor `overflow` clipping without self-clipping, `opacity` group compositing,
 `visibility: hidden` suppression, and 2D transform scaling
 ([declarations.omg](../source/subsystems/css/declarations.omg),
 [paint_order.omg](../source/subsystems/graphics/paint_order.omg), and
 [raster.omg](../source/subsystems/graphics/raster.omg)). Unsupported outline
-styles (`dashed`, `dotted`, `double`, `groove`, `ridge`, `inset`, `outset`,
-`auto`, `hidden`), `outline-color: invert`, negative `outline-width`, and
+styles (`auto`, `hidden`), curved non-solid outlines on `border-radius` boxes,
+`outline-color: invert`, negative `outline-width`, and
 percentage/viewport `outline-offset` fail closed with exit 65. CSS 2.2 `display: inline-block`, `text-align` (`start`, `end`,
 `left`, `right`, `center`), `line-height` (`normal`, unitless `<number>`,
 non-negative lengths/percentages/`em`/`rem`/`calc()` with exact unitless vs.
@@ -1184,8 +1188,9 @@ descendant (whitespace), child (`>`), adjacent sibling (`+`) and subsequent
 sibling (`~`) combinators (up to 128 compounds per complex rule). The supported
 properties are `color`, `background-color`, single-color `background`, `width`,
 `min-width`, `max-width`, `height`, `min-height`, `max-height`, `margin` (and
-side longhands), `padding` (and side longhands), `box-sizing`, solid `border`
-(and side/component longhands), `overflow` (`visible`, `hidden`, `clip`),
+side longhands), `padding` (and side longhands), `box-sizing`, `border`
+(and side/component longhands across `none`, `hidden`, `solid`, `dashed`,
+`dotted`, `double`, `groove`, `ridge`, `inset`, `outset`), `overflow` (`visible`, `hidden`, `clip`),
 `position` (`static`, `relative`, `absolute`, `fixed`), `top`/`right`/`bottom`/`left`/`inset`,
 `z-index`, `display` (`none`, `block`, `inline-block`, `flex`, `grid`, `table`,
 `table-row-group`, `table-header-group`, `table-footer-group`, `table-row`,
@@ -1198,12 +1203,13 @@ properties (`grid-template-columns`, `grid-template-rows`, `grid-auto-rows`,
 `grid-row-start`, `grid-row-end`, `grid-column`, `grid-row`, `grid-area`,
 `justify-items`, `justify-self`, `place-items`, `place-self`, `place-content`),
 CSS 2.2 §17 / CSS Tables 3 properties (`table-layout: auto | fixed`,
-`border-collapse: separate | collapse`, `border-style: solid | none | hidden`,
+`border-collapse: separate | collapse`, `border-style: none | hidden | solid | dashed | dotted | double | groove | ridge | inset | outset`,
 `border-spacing` 1- or 2-value non-negative lengths,
 HTML UA defaults for `table`/`thead`/`tbody`/`tfoot`/`tr`/`td`/`th`, `colspan`/
 `rowspan` slot placement with section-boundary clamping, visual `thead`/`tbody`/
 `tfoot` section ordering and CSS 2.2 §17.5.1 background layering behind cells,
 CSS 2.2 §17.6.2 collapsed border conflict resolution (`hidden` > wider width >
+style precedence `double > solid > dashed > dotted > ridge > outset > groove > inset` >
 `cell` > `row` > `row-group` > `table` > top-most/left-most origin), Blink-exact
 `floor(w/2)`/`ceil(w/2)` half-border splitting, spanning-cell interior edge
 suppression, priority-ordered joint segment rasterization via `Kind::TableBorders`,

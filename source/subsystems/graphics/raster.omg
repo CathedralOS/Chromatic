@@ -7,6 +7,7 @@ use subsystems/layout/table.omg;
 use subsystems/graphics/gradient_paint.omg;
 use subsystems/graphics/shadow_paint.omg;
 use subsystems/graphics/clip_paint.omg;
+use subsystems/graphics/border_paint.omg;
 use subsystems/graphics/image_table.omg;
 use subsystems/css/gradient.omg;
 use subsystems/css/shadow.omg;
@@ -521,6 +522,25 @@ machine scaled_border_px(
     result
 }
 
+machine is_styled_border(
+    s: |declarations|::BorderStyle
+) -> bool8
+    reaches none
+{
+    transition s {
+        |declarations|::BorderStyle::None -> false,
+        |declarations|::BorderStyle::Hidden -> false,
+        |declarations|::BorderStyle::Solid -> false,
+        |declarations|::BorderStyle::Dashed -> true,
+        |declarations|::BorderStyle::Dotted -> true,
+        |declarations|::BorderStyle::Double -> true,
+        |declarations|::BorderStyle::Groove -> true,
+        |declarations|::BorderStyle::Ridge -> true,
+        |declarations|::BorderStyle::Inset -> true,
+        |declarations|::BorderStyle::Outset -> true
+    }
+}
+
 machine style_borders_supported(
     style: |declarations|::Style,
     box: |blocks|::Box
@@ -543,7 +563,12 @@ machine style_borders_supported(
             let adj_conflict: bool8 = (bt > 0 && bl > 0 && ct != cl) || (bt > 0 && br > 0 && ct != cr) || (bb > 0 && bl > 0 && cb != cl) || (bb > 0
                 && br > 0 && cb != cr);
             let opp_conflict: bool8 = style_has_radius(style) && ((bt > 0 && bb > 0 && ct != cb) || (bl > 0 && br > 0 && cl != cr));
-            !adj_conflict && !opp_conflict && !clip_conflict
+            let non_solid_border: bool8 = (bt > 0 && is_styled_border(style.border_top_style)) || (br > 0 && is_styled_border(style.border_right_style))
+                || (bb > 0 && is_styled_border(style.border_bottom_style)) || (bl > 0 && is_styled_border(style.border_left_style));
+            let non_solid_outline: bool8 = |declarations|::outline_style_visible(style.outline_style) && !(style.outline_style in |declarations|::OutlineStyle::Solid)
+                && style.outline_width > 0;
+            let rounded_styled_conflict: bool8 = style_has_radius(style) && (non_solid_border || non_solid_outline);
+            !adj_conflict && !opp_conflict && !rounded_styled_conflict && !clip_conflict
         }
     };
     ok
@@ -581,9 +606,10 @@ public machine borders_supported(
     ok
 }
 
-// Paint axis-aligned solid borders without overlapping corners. Adjacent
-// nonzero borders with distinct colors require antialiased miter joins and
-// fail closed here rather than diverging from reference rendering.
+// Paint axis-aligned borders without overlapping corners. Solid-only boxes use
+// the fast 4-rect path; dashed, dotted, double, groove, ridge, inset, and outset
+// borders delegate to border_paint. Adjacent nonzero borders with distinct
+// colors still fail closed in style_borders_supported.
 machine paint_borders(
     pixels: @mutable [u8],
     width: u64,
@@ -613,53 +639,77 @@ machine paint_borders(
             match outer_r <= outer_l || outer_b <= outer_t {
                 true -> true,
                 false -> {
-                    let span_w: u64 = outer_r - outer_l;
-                    let span_h: u64 = outer_b - outer_t;
-                    let inner_t: u64 = match bt < span_h {
-                        true -> outer_t + bt,
-                        false -> outer_b
-                    };
-                    let inner_b_raw: u64 = match bb < span_h {
-                        true -> outer_b - bb,
-                        false -> outer_t
-                    };
-                    let inner_b: u64 = match inner_b_raw > inner_t {
-                        true -> inner_b_raw,
-                        false -> inner_t
-                    };
-                    let inner_l: u64 = match bl < span_w {
-                        true -> outer_l + bl,
-                        false -> outer_r
-                    };
-                    let inner_r_raw: u64 = match br < span_w {
-                        true -> outer_r - br,
-                        false -> outer_l
-                    };
-                    let inner_r: u64 = match inner_r_raw > inner_l {
-                        true -> inner_r_raw,
-                        false -> inner_l
-                    };
-                    (bt == 0 || fill_clipped(pixels, width, height, outer_l, outer_t, outer_r, inner_t, box.clip, ct)) && (bb == 0 || fill_clipped(
-                        pixels,
-                        width,
-                        height,
-                        outer_l,
-                        inner_b,
-                        outer_r,
-                        outer_b,
-                        box.clip,
-                        cb
-                    )) && (bl == 0 || fill_clipped(pixels, width, height, outer_l, inner_t, inner_l, inner_b, box.clip, cl)) && (br == 0 || fill_clipped(
-                        pixels,
-                        width,
-                        height,
-                        inner_r,
-                        inner_t,
-                        outer_r,
-                        inner_b,
-                        box.clip,
-                        cr
-                    ))
+                    let has_styled: bool8 = (bt > 0 && is_styled_border(style.border_top_style)) || (br > 0 && is_styled_border(style.border_right_style))
+                        || (bb > 0 && is_styled_border(style.border_bottom_style)) || (bl > 0 && is_styled_border(style.border_left_style));
+                    match has_styled {
+                        true ->
+                            match outer_r > 67108864 || outer_b > 67108864 || bt > 67108864 || br > 67108864 || bb > 67108864 || bl > 67108864 {
+                                true -> false,
+                                false ->
+                                    |border_paint|::paint_box_borders(
+                                        pixels,
+                                        width,
+                                        height,
+                                        box.clip,
+                                        outer_l as i64,
+                                        outer_t as i64,
+                                        outer_r as i64,
+                                        outer_b as i64,
+                                        bt as i64,
+                                        br as i64,
+                                        bb as i64,
+                                        bl as i64,
+                                        style.border_top_style,
+                                        style.border_right_style,
+                                        style.border_bottom_style,
+                                        style.border_left_style,
+                                        ct,
+                                        cr,
+                                        cb,
+                                        cl
+                                    )
+                            },
+                        false -> {
+                            let span_w: u64 = outer_r - outer_l;
+                            let span_h: u64 = outer_b - outer_t;
+                            let inner_t: u64 = match bt < span_h {
+                                true -> outer_t + bt,
+                                false -> outer_b
+                            };
+                            let inner_b_raw: u64 = match bb < span_h {
+                                true -> outer_b - bb,
+                                false -> outer_t
+                            };
+                            let inner_b: u64 = match inner_b_raw > inner_t {
+                                true -> inner_b_raw,
+                                false -> inner_t
+                            };
+                            let inner_l: u64 = match bl < span_w {
+                                true -> outer_l + bl,
+                                false -> outer_r
+                            };
+                            let inner_r_raw: u64 = match br < span_w {
+                                true -> outer_r - br,
+                                false -> outer_l
+                            };
+                            let inner_r: u64 = match inner_r_raw > inner_l {
+                                true -> inner_r_raw,
+                                false -> inner_l
+                            };
+                            (bt == 0 || fill_clipped(pixels, width, height, outer_l, outer_t, outer_r, inner_t, box.clip, ct)) && (bb == 0 || fill_clipped(
+                                pixels,
+                                width,
+                                height,
+                                outer_l,
+                                inner_b,
+                                outer_r,
+                                outer_b,
+                                box.clip,
+                                cb
+                            )) && (bl == 0 || fill_clipped(pixels, width, height, outer_l, inner_t, inner_l, inner_b, box.clip, cl)) && (br == 0
+                                || fill_clipped(pixels, width, height, inner_r, inner_t, outer_r, inner_b, box.clip, cr))
+                        }
+                    }
                 }
             }
         }
@@ -3745,6 +3795,27 @@ machine max_px(
     }
 }
 
+// Map CSS 2.2 §17.6.2.1 collapsed edge style_rank back to BorderStyle.
+// Per CSS 2.2 §17.6.2, in the collapsing border model 'inset' behaves like
+// 'ridge' and 'outset' behaves like 'groove'.
+machine collapsed_rank_to_style(
+    rank: u8
+) -> |declarations|::BorderStyle
+    reaches none
+{
+    transition rank {
+        |table|::STYLE_DOUBLE -> |declarations|::BorderStyle::Double,
+        |table|::STYLE_SOLID -> |declarations|::BorderStyle::Solid,
+        |table|::STYLE_DASHED -> |declarations|::BorderStyle::Dashed,
+        |table|::STYLE_DOTTED -> |declarations|::BorderStyle::Dotted,
+        |table|::STYLE_RIDGE -> |declarations|::BorderStyle::Ridge,
+        |table|::STYLE_OUTSET -> |declarations|::BorderStyle::Groove,
+        |table|::STYLE_GROOVE -> |declarations|::BorderStyle::Groove,
+        |table|::STYLE_INSET -> |declarations|::BorderStyle::Ridge,
+        _ -> |declarations|::BorderStyle::None
+    }
+}
+
 machine paint_collapsed_segs(
     grid: @|table|::CollapsedGrid,
     row_count: u64,
@@ -3795,14 +3866,30 @@ machine paint_collapsed_segs(
                             let x_start: u64 = col_x[c];
                             let x_end: u64 = col_x[c + 1];
                             let y_mid: u64 = row_y[r];
-                            match x_end > 67108864 || y_mid > 67108864 {
+                            match x_start > 67108864 || x_end > 67108864 || y_mid > 67108864 {
                                 true -> false,
                                 false -> {
                                     let x0: u64 = clamp_sub_u64(x_start, vl / 2);
                                     let x1: u64 = x_end + ((vr + 1) / 2);
                                     let y0: u64 = clamp_sub_u64(y_mid, bh);
                                     let y1: u64 = y_mid + ah;
-                                    fill_clipped(pixels, width, height, x0, y0, x1, y1, clip, seg.edge.color)
+                                    match seg.edge.style_rank == |table|::STYLE_SOLID {
+                                        true -> fill_clipped(pixels, width, height, x0, y0, x1, y1, clip, seg.edge.color),
+                                        false ->
+                                            |border_paint|::paint_edge_segment(
+                                                pixels,
+                                                width,
+                                                height,
+                                                clip,
+                                                x0 as i64,
+                                                y0 as i64,
+                                                x1 as i64,
+                                                y1 as i64,
+                                                0,
+                                                collapsed_rank_to_style(seg.edge.style_rank),
+                                                seg.edge.color
+                                            )
+                                    }
                                 }
                             }
                         }
@@ -3826,14 +3913,30 @@ machine paint_collapsed_segs(
                             let x_mid: u64 = col_x[c];
                             let y_start: u64 = row_y[r];
                             let y_end: u64 = row_y[r + 1];
-                            match x_mid > 67108864 || y_end > 67108864 {
+                            match x_mid > 67108864 || y_start > 67108864 || y_end > 67108864 {
                                 true -> false,
                                 false -> {
                                     let x0: u64 = clamp_sub_u64(x_mid, bh);
                                     let x1: u64 = x_mid + ah;
                                     let y0: u64 = clamp_sub_u64(y_start, ht / 2);
                                     let y1: u64 = y_end + ((hb + 1) / 2);
-                                    fill_clipped(pixels, width, height, x0, y0, x1, y1, clip, seg.edge.color)
+                                    match seg.edge.style_rank == |table|::STYLE_SOLID {
+                                        true -> fill_clipped(pixels, width, height, x0, y0, x1, y1, clip, seg.edge.color),
+                                        false ->
+                                            |border_paint|::paint_edge_segment(
+                                                pixels,
+                                                width,
+                                                height,
+                                                clip,
+                                                x0 as i64,
+                                                y0 as i64,
+                                                x1 as i64,
+                                                y1 as i64,
+                                                3,
+                                                collapsed_rank_to_style(seg.edge.style_rank),
+                                                seg.edge.color
+                                            )
+                                    }
                                 }
                             }
                         }
@@ -4328,7 +4431,7 @@ public machine paint_outline(
             let box: |blocks|::Box = boxes[id];
             let rgba: u32 = style.outline_color;
             match {
-                !(style.outline_style in |declarations|::OutlineStyle::Solid) || style.outline_width == 0 || (rgba & 255u32) == 0 -> true,
+                !|declarations|::outline_style_visible(style.outline_style) || style.outline_width == 0 || (rgba & 255u32) == 0 -> true,
                 box.x > 2147483647 || box.y > 2147483647 || box.width > 2147483647 || box.height > 2147483647 -> false,
                 _ -> {
                     let box_l: u64 = (box.x + 32) / 64;
@@ -4377,23 +4480,62 @@ public machine paint_outline(
                                     };
                                     match !base_rr.has_radius {
                                         true ->
-                                            (ow_y == 0 || fill_clipped_i64(pixels, width, height, out_l, out_t, out_r, in_t, box.clip, rgba))
-                                                && (ow_y == 0 || fill_clipped_i64(pixels, width, height, out_l, in_b, out_r, out_b, box.clip, rgba))
-                                                && (ow_x == 0 || in_t >= in_b || fill_clipped_i64(
-                                                pixels,
-                                                width,
-                                                height,
-                                                out_l,
-                                                in_t,
-                                                in_l,
-                                                in_b,
-                                                box.clip,
-                                                rgba
-                                            )) && (ow_x == 0 || in_t >= in_b || fill_clipped_i64(pixels, width, height, in_r, in_t, out_r, in_b, box.clip, rgba)),
+                                            match style.outline_style in |declarations|::OutlineStyle::Solid {
+                                                true ->
+                                                    (ow_y == 0 || fill_clipped_i64(pixels, width, height, out_l, out_t, out_r, in_t, box.clip, rgba))
+                                                        && (ow_y == 0 || fill_clipped_i64(pixels, width, height, out_l, in_b, out_r, out_b, box.clip, rgba))
+                                                        && (ow_x == 0 || in_t >= in_b || fill_clipped_i64(
+                                                        pixels,
+                                                        width,
+                                                        height,
+                                                        out_l,
+                                                        in_t,
+                                                        in_l,
+                                                        in_b,
+                                                        box.clip,
+                                                        rgba
+                                                    )) && (ow_x == 0 || in_t >= in_b || fill_clipped_i64(
+                                                        pixels,
+                                                        width,
+                                                        height,
+                                                        in_r,
+                                                        in_t,
+                                                        out_r,
+                                                        in_b,
+                                                        box.clip,
+                                                        rgba
+                                                    )),
+                                                false -> {
+                                                    let bstyle: |declarations|::BorderStyle = |declarations|::outline_style_to_border(style.outline_style);
+                                                    |border_paint|::paint_box_borders(
+                                                        pixels,
+                                                        width,
+                                                        height,
+                                                        box.clip,
+                                                        out_l,
+                                                        out_t,
+                                                        out_r,
+                                                        out_b,
+                                                        ow_y,
+                                                        ow_x,
+                                                        ow_y,
+                                                        ow_x,
+                                                        bstyle,
+                                                        bstyle,
+                                                        bstyle,
+                                                        bstyle,
+                                                        rgba,
+                                                        rgba,
+                                                        rgba,
+                                                        rgba
+                                                    )
+                                                }
+                                            },
                                         false ->
-                                            match out_l < -8388608 || out_t < -8388608 || out_r > 8388608 || out_b > 8388608 || out_l > out_r
-                                                    || out_t > out_b || in_l < out_l || in_r > out_r || in_t < out_t || in_b > out_b || eff_off_x < -8388608
-                                                    || eff_off_x > 8388608 || eff_off_y < -8388608 || eff_off_y > 8388608 || ow_x > 8388608 || ow_y > 8388608 {
+                                            match !(style.outline_style in |declarations|::OutlineStyle::Solid) || out_l < -8388608 || out_t < -8388608
+                                                    || out_r > 8388608 || out_b > 8388608 || out_l > out_r || out_t > out_b || in_l < out_l || in_r > out_r
+                                                    || in_t < out_t || in_b > out_b || eff_off_x < -8388608 || eff_off_x > 8388608 || eff_off_y < -8388608
+                                                    || eff_off_y > 8388608 || ow_x > 8388608 || ow_y > 8388608 {
                                                 true -> false,
                                                 false -> {
                                                     let shift_x_px: i64 = match out_l < 0 {
