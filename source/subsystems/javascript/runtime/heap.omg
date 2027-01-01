@@ -20,6 +20,7 @@ public const MAX_COLL_ENTRIES: u64 = 512;
 public const MAX_COLL_ITERS: u64 = 32;
 public const MAX_SYMBOLS: u64 = 128;
 public const MAX_SYMBOL_UNITS: u64 = 2048;
+public const MAX_CLASS_FIELDS: u64 = 256;
 
 public const SYM_ITERATOR: u64 = 0;
 public const SYM_TO_STRING_TAG: u64 = 1;
@@ -126,6 +127,22 @@ public data FuncMeta [copy] {
     bound_this: |primitive|::Value;
     bound_arg_start: u64;
     bound_arg_count: u64;
+    field_count: u64;
+}
+
+public data ClassFieldDesc [copy] {
+    owner_fn_id: u64;
+    is_sym: bool8;
+    sym_id: u64;
+    key_start: u64;
+    key_stop: u64;
+    has_init: bool8;
+    init_pc: u64;
+}
+
+public data ClassFieldResult [copy] {
+    case Found(desc: ClassFieldDesc);
+    case Missing;
 }
 
 data PropEntry [copy] {
@@ -194,6 +211,8 @@ public data Heap {
     funcs: [FuncMeta; 64];
     bound_args: [|primitive|::Value; 128];
     bound_arg_used: u64;
+    class_fields: [ClassFieldDesc; 256];
+    class_field_count: u64;
     coll_is_map: [bool8; 32];
     coll_sizes: [u64; 32];
     coll_count: u64;
@@ -3233,7 +3252,8 @@ machine blank_func_meta(
         target_fn: |primitive|::Value::Undefined,
         bound_this: |primitive|::Value::Undefined,
         bound_arg_start: 0,
-        bound_arg_count: 0
+        bound_arg_count: 0,
+        field_count: 0
     }
 }
 
@@ -3288,6 +3308,176 @@ public machine init_class_ctor_meta(
         }
     };
     outcome
+}
+
+public machine store_key_units(
+    heap: @mutable Heap,
+    key: @[u16]
+) -> AllocResult
+    reaches none
+{
+    let used: u64 = heap.key_used;
+    let outcome: AllocResult = match used > heap.key_units.length || key.length > heap.key_units.length - used {
+        true -> AllocResult::Limit,
+        false -> {
+            copy_key_units(key, @mutable heap.key_units[used..used + key.length], 0);
+            heap.key_used = used + key.length;
+            AllocResult::Ready { id: used }
+        }
+    };
+    outcome
+}
+
+public machine copy_heap_key(
+    heap: @Heap,
+    key_start: u64,
+    key_stop: u64,
+    out: @mutable [u16]
+) -> KeyBufResult
+    reaches none
+{
+    let outcome: KeyBufResult = match key_start > key_stop || key_stop > heap.key_units.length {
+        true -> KeyBufResult::Limit,
+        false -> {
+            let count: u64 = key_stop - key_start;
+            match count > out.length {
+                true -> KeyBufResult::Limit,
+                false -> {
+                    copy_key_units(@heap.key_units[key_start..key_stop], @mutable out[..count], 0);
+                    KeyBufResult::Ready { count: count }
+                }
+            }
+        }
+    };
+    outcome
+}
+
+public machine add_class_field(
+    heap: @mutable Heap,
+    owner_fn_id: u64,
+    is_sym: bool8,
+    sym_id: u64,
+    key: @[u16],
+    has_init: bool8,
+    init_pc: u64
+) -> Outcome
+    reaches none
+{
+    let outcome: Outcome = match owner_fn_id >= heap.funcs.length || heap.class_field_count >= heap.class_fields.length {
+        true -> Outcome::Limit,
+        false ->
+            match is_sym {
+                true -> {
+                    let slot: u64 = heap.class_field_count;
+                    heap.class_fields[slot] = ClassFieldDesc {
+                        owner_fn_id: owner_fn_id,
+                        is_sym: true,
+                        sym_id: sym_id,
+                        key_start: 0,
+                        key_stop: 0,
+                        has_init: has_init,
+                        init_pc: init_pc
+                    };
+                    heap.class_field_count = slot + 1;
+                    match heap.funcs[owner_fn_id].field_count < heap.class_fields.length {
+                        true -> {
+                            heap.funcs[owner_fn_id].field_count = heap.funcs[owner_fn_id].field_count + 1;
+                            Outcome::Ready
+                        },
+                        false -> Outcome::Limit
+                    }
+                },
+                false ->
+                    match store_key_units(heap, key) {
+                        AllocResult::Limit -> Outcome::Limit,
+                        AllocResult::Ready { id as kstart } ->
+                            match kstart <= heap.key_units.length && key.length <= heap.key_units.length - kstart {
+                                false -> Outcome::Limit,
+                                true -> {
+                                    let slot: u64 = heap.class_field_count;
+                                    heap.class_fields[slot] = ClassFieldDesc {
+                                        owner_fn_id: owner_fn_id,
+                                        is_sym: false,
+                                        sym_id: 0,
+                                        key_start: kstart,
+                                        key_stop: kstart + key.length,
+                                        has_init: has_init,
+                                        init_pc: init_pc
+                                    };
+                                    heap.class_field_count = slot + 1;
+                                    match heap.funcs[owner_fn_id].field_count < heap.class_fields.length {
+                                        true -> {
+                                            heap.funcs[owner_fn_id].field_count = heap.funcs[owner_fn_id].field_count + 1;
+                                            Outcome::Ready
+                                        },
+                                        false -> Outcome::Limit
+                                    }
+                                }
+                            }
+                    }
+            }
+    };
+    outcome
+}
+
+public machine func_field_count(
+    heap: @Heap,
+    fn_id: u64
+) -> u64
+    reaches none
+{
+    let count: u64 = match fn_id < heap.funcs.length && heap.funcs[fn_id].initialized {
+        true -> heap.funcs[fn_id].field_count,
+        false -> 0
+    };
+    count
+}
+
+machine find_class_field_at(
+    heap: @Heap,
+    owner_fn_id: u64,
+    target_ordinal: u64,
+    seen: u64,
+    index: u64,
+    limit: u64
+) -> ClassFieldResult
+    requires index <= limit, limit <= heap.class_fields.length
+    terminates by limit - index
+    reaches none
+{
+    let result: ClassFieldResult = match index < limit {
+        false -> ClassFieldResult::Missing,
+        true -> {
+            let desc: ClassFieldDesc = heap.class_fields[index];
+            match desc.owner_fn_id == owner_fn_id {
+                false -> find_class_field_at(heap, owner_fn_id, target_ordinal, seen, index + 1, limit),
+                true ->
+                    match seen == target_ordinal {
+                        true -> ClassFieldResult::Found { desc: desc },
+                        false ->
+                            match seen < limit {
+                                true -> find_class_field_at(heap, owner_fn_id, target_ordinal, seen + 1, index + 1, limit),
+                                false -> ClassFieldResult::Missing
+                            }
+                    }
+            }
+        }
+    };
+    result
+}
+
+public machine func_field_at(
+    heap: @Heap,
+    owner_fn_id: u64,
+    ordinal: u64
+) -> ClassFieldResult
+    reaches none
+{
+    let limit: u64 = match heap.class_field_count <= heap.class_fields.length {
+        true -> heap.class_field_count,
+        false -> heap.class_fields.length
+    };
+    find_class_field_at(heap, owner_fn_id, ordinal, 0, 0, limit)
 }
 
 public machine init_method_meta(

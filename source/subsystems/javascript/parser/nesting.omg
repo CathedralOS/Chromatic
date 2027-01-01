@@ -35,8 +35,11 @@ data FunctionFrame [copy] {
     is_concise: bool8;
     is_class_method: bool8;
     is_obj_method: bool8;
+    is_static_block: bool8;
     allow_super_call: bool8;
     allow_super_prop: bool8;
+    forbid_arguments: bool8;
+    forbid_await: bool8;
     saved_frame_base: u64;
     saved_calls: u64;
     saved_declaration: bool8;
@@ -53,6 +56,8 @@ data PendingFuncMeta [copy] {
     accessor: u8;
     allow_super_call: bool8;
     allow_super_prop: bool8;
+    forbid_arguments: bool8;
+    forbid_await: bool8;
 }
 
 data ClassFrame [copy] {
@@ -60,6 +65,7 @@ data ClassFrame [copy] {
     is_expr: bool8;
     has_extends: bool8;
     has_ctor: bool8;
+    forbid_arguments: bool8;
     saved_frame_base: u64;
     saved_calls: u64;
     saved_declaration: bool8;
@@ -71,6 +77,7 @@ data ClassFrame [copy] {
 data PendingClassMeta [copy] {
     is_expr: bool8;
     has_extends: bool8;
+    forbid_arguments: bool8;
 }
 
 public data Stack {
@@ -157,11 +164,12 @@ public machine can_close_template(
 }
 
 public machine in_function(
+    stack: @Stack,
     current: Cursor
 ) -> bool8
     reaches none
 {
-    current.functions > 0
+    current.functions > 0 && current.functions <= stack.functions.length && !stack.functions[current.functions - 1].is_static_block
 }
 
 public machine in_class_strict(
@@ -199,13 +207,78 @@ public machine allow_super_call(
     current.functions > 0 && current.functions <= stack.functions.length && stack.functions[current.functions - 1].allow_super_call
 }
 
+machine has_class_field_init_in_range(
+    stack: @Stack,
+    base: u64,
+    remaining: u64
+) -> bool8
+    requires base <= remaining, remaining <= stack.frames.length
+    terminates by remaining - base
+    reaches none
+{
+    let found: bool8 = match {
+        remaining == base -> false,
+        stack.frames[remaining - 1].kind in |grammar|::Enclosure::ClassFieldInit -> true,
+        _ -> has_class_field_init_in_range(stack, base, remaining - 1)
+    };
+    found
+}
+
 public machine allow_super_prop(
     stack: @Stack,
     current: Cursor
 ) -> bool8
     reaches none
 {
-    current.functions > 0 && current.functions <= stack.functions.length && stack.functions[current.functions - 1].allow_super_prop
+    (current.functions > 0 && current.functions <= stack.functions.length && stack.functions[current.functions - 1].allow_super_prop) || (current.used <= stack.frames.length
+        && current.frame_base <= current.used && has_class_field_init_in_range(stack, current.frame_base, current.used))
+}
+
+machine in_non_arrow_func_header(
+    stack: @Stack,
+    current: Cursor,
+    phase: |grammar|::Phase
+) -> bool8
+    reaches none
+{
+    current.pending_func_count > 0 && current.pending_func_count <= stack.pending_funcs.length && !stack.pending_funcs[current.pending_func_count - 1].is_arrow
+        && !(phase in |grammar|::Phase::FunctionName)
+}
+
+public machine forbid_arguments(
+    stack: @Stack,
+    current: Cursor,
+    phase: |grammar|::Phase
+) -> bool8
+    reaches none
+{
+    let suppressed: bool8 = in_non_arrow_func_header(stack, current, phase);
+    let in_field: bool8 = current.used <= stack.frames.length && current.frame_base <= current.used && has_class_field_init_in_range(
+        stack,
+        current.frame_base,
+        current.used
+    );
+    let from_func: bool8 = current.functions > 0 && current.functions <= stack.functions.length && stack.functions[current.functions - 1].forbid_arguments;
+    let from_class: bool8 = current.classes > 0 && current.classes <= stack.classes.length && stack.classes[current.classes - 1].forbid_arguments
+        && (current.functions == 0 || (current.functions <= stack.functions.length && stack.classes[current.classes - 1].block >= stack.functions[current.functions - 1].block));
+    !suppressed && (in_field || from_func || from_class)
+}
+
+public machine forbid_await(
+    stack: @Stack,
+    current: Cursor,
+    phase: |grammar|::Phase
+) -> bool8
+    reaches none
+{
+    let suppressed: bool8 = in_non_arrow_func_header(stack, current, phase);
+    let in_field: bool8 = current.used <= stack.frames.length && current.frame_base <= current.used && has_class_field_init_in_range(
+        stack,
+        current.frame_base,
+        current.used
+    );
+    let from_func: bool8 = current.functions > 0 && current.functions <= stack.functions.length && stack.functions[current.functions - 1].forbid_await;
+    !suppressed && !in_field && from_func
 }
 
 public machine in_loop(
@@ -339,6 +412,56 @@ public machine can_asi(
     ))
 }
 
+machine asi_through_concise_field(
+    stack: @Stack,
+    used: u64,
+    fn_index: u64
+) -> bool8
+    requires used <= stack.frames.length, fn_index <= stack.functions.length
+    terminates by fn_index
+    reaches none
+{
+    let ok: bool8 = match {
+        fn_index == 0 -> false,
+        !stack.functions[fn_index - 1].is_concise -> false,
+        stack.functions[fn_index - 1].saved_calls != 0 -> false,
+        used > 0 && stack.functions[fn_index - 1].saved_frame_base == used - 1 && (stack.frames[used - 1].kind in |grammar|::Enclosure::ClassFieldInit) -> true,
+        stack.functions[fn_index - 1].saved_frame_base == used -> asi_through_concise_field(stack, used, fn_index - 1),
+        _ -> false
+    };
+    ok
+}
+
+public machine can_field_init_asi(
+    stack: @Stack,
+    current: Cursor
+) -> bool8
+    reaches none
+{
+    let direct: bool8 = current.calls == 0 && current.used > current.frame_base && current.used - 1 == current.frame_base && current.used <= stack.frames.length
+        && stack.frames[current.used - 1].calls == 0 && (stack.frames[current.used - 1].kind in |grammar|::Enclosure::ClassFieldInit);
+    let via_concise: bool8 = current.calls == 0 && current.used == current.frame_base && current.used <= stack.frames.length && current.functions <= stack.functions.length
+        && asi_through_concise_field(stack, current.used, current.functions);
+    direct || via_concise
+}
+
+public machine pop_class_field_init(
+    current: Cursor
+) -> Cursor
+    reaches none
+{
+    mutable after: Cursor = current;
+    match current.used > current.frame_base {
+        true -> {
+            after.used = current.used - 1;
+        },
+        false -> {
+            after.limit = true;
+        }
+    };
+    after
+}
+
 public machine pop_concise_arrow(
     stack: @Stack,
     current: Cursor
@@ -463,6 +586,8 @@ public machine advance(
     let class_count: u64 = current.classes;
     let outer_super_call: bool8 = allow_super_call(stack, current);
     let outer_super_prop: bool8 = allow_super_prop(stack, current);
+    let outer_forbid_arguments: bool8 = forbid_arguments(stack, current, phase);
+    let outer_forbid_await: bool8 = forbid_await(stack, current, phase);
     let body: bool8 = phase in |grammar|::Phase::Body;
     let while_body: bool8 = phase in |grammar|::Phase::WhileBody;
     let for_body: bool8 = phase in |grammar|::Phase::ForBody;
@@ -472,6 +597,7 @@ public machine advance(
     let switch_body: bool8 = phase in |grammar|::Phase::SwitchBlock;
     let func_body: bool8 = phase in |grammar|::Phase::FunctionBodyOpen;
     let class_body_open: bool8 = raw == "{" && (next in |grammar|::Phase::ClassBody);
+    let static_block_open: bool8 = raw == "{" && (phase in |grammar|::Phase::ClassStatic);
     let arrow_expr_open: bool8 = (phase in |grammar|::Phase::ArrowArrow) && (next in |grammar|::Phase::ArrowExprBody);
     after.eligible = body && raw == ";";
     after.after_catch = false;
@@ -483,7 +609,11 @@ public machine advance(
         next in |grammar|::Phase::ClassName ->
             match current.pending_class_count < stack.pending_classes.length {
                 true -> {
-                    stack.pending_classes[current.pending_class_count] = PendingClassMeta { is_expr: false, has_extends: false };
+                    stack.pending_classes[current.pending_class_count] = PendingClassMeta {
+                        is_expr: false,
+                        has_extends: false,
+                        forbid_arguments: outer_forbid_arguments
+                    };
                     after.pending_class_count = current.pending_class_count + 1;
                 },
                 false -> {
@@ -493,7 +623,11 @@ public machine advance(
         next in |grammar|::Phase::ClassExprName ->
             match current.pending_class_count < stack.pending_classes.length {
                 true -> {
-                    stack.pending_classes[current.pending_class_count] = PendingClassMeta { is_expr: true, has_extends: false };
+                    stack.pending_classes[current.pending_class_count] = PendingClassMeta {
+                        is_expr: true,
+                        has_extends: false,
+                        forbid_arguments: outer_forbid_arguments
+                    };
                     after.pending_class_count = current.pending_class_count + 1;
                 },
                 false -> {
@@ -520,7 +654,9 @@ public machine advance(
                         is_obj_method: false,
                         accessor: 0,
                         allow_super_call: false,
-                        allow_super_prop: false
+                        allow_super_prop: false,
+                        forbid_arguments: false,
+                        forbid_await: false
                     };
                     after.pending_func_count = current.pending_func_count + 1;
                 },
@@ -538,7 +674,9 @@ public machine advance(
                         is_obj_method: false,
                         accessor: 0,
                         allow_super_call: false,
-                        allow_super_prop: false
+                        allow_super_prop: false,
+                        forbid_arguments: false,
+                        forbid_await: false
                     };
                     after.pending_func_count = current.pending_func_count + 1;
                 },
@@ -550,7 +688,7 @@ public machine advance(
             match current.pending_func_count < stack.pending_funcs.length {
                 true -> {
                     let is_ctor: bool8 = match phase {
-                        |grammar|::Phase::ClassMethodOpen { is_static as _, is_ctor, accessor as _ } -> is_ctor,
+                        |grammar|::Phase::ClassMethodOpen { is_static, is_ctor, accessor as _ } -> !is_static && is_ctor,
                         _ -> false
                     };
                     let cls_acc: u8 = match phase {
@@ -571,7 +709,9 @@ public machine advance(
                         is_obj_method: false,
                         accessor: cls_acc,
                         allow_super_call: derived_ctor,
-                        allow_super_prop: true
+                        allow_super_prop: true,
+                        forbid_arguments: false,
+                        forbid_await: false
                     };
                     after.pending_func_count = current.pending_func_count + 1;
                 },
@@ -594,7 +734,9 @@ public machine advance(
                         is_obj_method: true,
                         accessor: obj_acc,
                         allow_super_call: false,
-                        allow_super_prop: true
+                        allow_super_prop: true,
+                        forbid_arguments: false,
+                        forbid_await: false
                     };
                     after.pending_func_count = current.pending_func_count + 1;
                 },
@@ -612,7 +754,9 @@ public machine advance(
                         is_obj_method: false,
                         accessor: 0,
                         allow_super_call: outer_super_call,
-                        allow_super_prop: outer_super_prop
+                        allow_super_prop: outer_super_prop,
+                        forbid_arguments: outer_forbid_arguments,
+                        forbid_await: outer_forbid_await
                     };
                     after.pending_func_count = current.pending_func_count + 1;
                 },
@@ -629,6 +773,7 @@ public machine advance(
     let for_of_rhs: bool8 = context in |grammar|::Enclosure::ForOfRhs;
     let case_expr: bool8 = context in |grammar|::Enclosure::CaseExpr;
     let class_heritage: bool8 = context in |grammar|::Enclosure::ClassHeritage;
+    let class_field_init: bool8 = context in |grammar|::Enclosure::ClassFieldInit;
     let param_default: bool8 = context in |grammar|::Enclosure::ParamDefault;
     let pat_array: bool8 = context in |grammar|::Enclosure::PatArray;
     let pat_object: bool8 = context in |grammar|::Enclosure::PatObject;
@@ -651,6 +796,8 @@ public machine advance(
     let opens_pat_computed: bool8 = raw == "[" && (phase in |grammar|::Phase::PatObjectKey);
     let opens_pat_default: bool8 = raw == "=" && ((phase in |grammar|::Phase::PatArrayElemSep) || (phase in |grammar|::Phase::PatObjectIdentKey)
         || (phase in |grammar|::Phase::PatObjectPropSep));
+    let opens_class_field_init: bool8 = raw == "=" && ((phase in |grammar|::Phase::ClassMethodOpen) || (phase in |grammar|::Phase::ClassStatic)
+        || (phase in |grammar|::Phase::ClassModifier));
     after.declaration = !for_init && !(next in |grammar|::Phase::Statement) && !(next in |grammar|::Phase::DoWhile) && !(next in |grammar|::Phase::AfterTry)
         && !(next in |grammar|::Phase::CaseExpr) && !(next in |grammar|::Phase::DefaultColon) && (declaration || (next in |grammar|::Phase::Binding)
         || starts_let);
@@ -761,8 +908,11 @@ public machine advance(
                         is_concise: true,
                         is_class_method: false,
                         is_obj_method: false,
+                        is_static_block: false,
                         allow_super_call: pf.allow_super_call,
                         allow_super_prop: pf.allow_super_prop,
+                        forbid_arguments: pf.forbid_arguments,
+                        forbid_await: pf.forbid_await,
                         saved_frame_base: current.frame_base,
                         saved_calls: current.calls,
                         saved_declaration: declaration,
@@ -872,6 +1022,24 @@ public machine advance(
                     after.limit = true;
                 }
             },
+        opens_class_field_init ->
+            match n < stack.frames.length {
+                true -> {
+                    let field_static: bool8 = match phase {
+                        |grammar|::Phase::ClassMethodOpen { is_static, is_ctor as _, accessor as _ } -> is_static,
+                        |grammar|::Phase::ClassModifier { is_static, kind as _ } -> is_static,
+                        _ -> false
+                    };
+                    stack.frames[n] = Frame {
+                        calls: current.calls,
+                        kind: |grammar|::Enclosure::ClassFieldInit { is_static: field_static }
+                    };
+                    after.used = n + 1;
+                },
+                false -> {
+                    after.limit = true;
+                }
+            },
         ((phase in |grammar|::Phase::FunctionParamSep) || (phase in |grammar|::Phase::ArrowParamSep)) && raw == "=" ->
             match n < stack.frames.length {
                 true -> {
@@ -904,6 +1072,9 @@ public machine advance(
                 false -> {}
             },
         case_expr && n > base && raw == ":" && (next in |grammar|::Phase::Statement) -> {
+            after.used = n - 1;
+        },
+        class_field_init && n > base && raw == ";" -> {
             after.used = n - 1;
         },
         param_default && !func_header && n > base && (raw == "," || raw == ")") -> {
@@ -1055,6 +1226,7 @@ public machine advance(
                                 is_expr: pc.is_expr,
                                 has_extends: pc.has_extends,
                                 has_ctor: false,
+                                forbid_arguments: pc.forbid_arguments,
                                 saved_frame_base: current.frame_base,
                                 saved_calls: current.calls,
                                 saved_declaration: declaration,
@@ -1065,6 +1237,42 @@ public machine advance(
                             after.classes = class_count + 1;
                             after.used = used_after;
                             after.frame_base = used_after;
+                            after.calls = 0;
+                            after.declaration = false;
+                            after.eligible = false;
+                            after.after_catch = false;
+                        },
+                        false -> {
+                            after.limit = true;
+                        }
+                    },
+                static_block_open ->
+                    match func_count < stack.functions.length {
+                        true -> {
+                            stack.functions[func_count] = FunctionFrame {
+                                block: after.blocks,
+                                loop_base: loop_count,
+                                switch_base: switch_count,
+                                outer_prologue: saved_prologue,
+                                is_expr: false,
+                                is_arrow: false,
+                                is_concise: false,
+                                is_class_method: true,
+                                is_obj_method: false,
+                                is_static_block: true,
+                                allow_super_call: false,
+                                allow_super_prop: true,
+                                forbid_arguments: true,
+                                forbid_await: true,
+                                saved_frame_base: current.frame_base,
+                                saved_calls: current.calls,
+                                saved_declaration: declaration,
+                                saved_decl_kind: current.decl_kind,
+                                saved_eligible: current.eligible,
+                                saved_after_catch: current.after_catch
+                            };
+                            after.functions = func_count + 1;
+                            after.frame_base = current.used;
                             after.calls = 0;
                             after.declaration = false;
                             after.eligible = false;
@@ -1129,8 +1337,11 @@ public machine advance(
                                 is_concise: false,
                                 is_class_method: pf.is_class_method,
                                 is_obj_method: pf.is_obj_method,
+                                is_static_block: false,
                                 allow_super_call: pf.allow_super_call,
                                 allow_super_prop: pf.allow_super_prop,
+                                forbid_arguments: pf.forbid_arguments,
+                                forbid_await: pf.forbid_await,
                                 saved_frame_base: current.frame_base,
                                 saved_calls: current.calls,
                                 saved_declaration: declaration,
@@ -1154,6 +1365,12 @@ public machine advance(
         },
         raw == "}" && current.blocks > 0 -> {
             after.blocks = current.blocks - 1;
+            match class_field_init && n > base {
+                true -> {
+                    after.used = n - 1;
+                },
+                false -> {}
+            };
             match count > 0 && count <= stack.consequents.length && stack.consequents[count - 1] == current.blocks {
                 true -> {
                     after.branches = count - 1;
