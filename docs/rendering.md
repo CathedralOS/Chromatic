@@ -48,10 +48,14 @@ unspecified) and `padding-{top,right,bottom,left}` (plus the 1- to 4-value
 `padding` shorthand) as `auto`/`none` (for sizing and `margin`), fixed
 lengths in units of 1/64 CSS pixel (`px`, `pt`, `pc`, `in`, `cm`, `mm`, `Q`),
 relative lengths (`%`, `vw`, `vh`, `vmin`, `vmax` up to
-4000, preserving percentage inheritance), or CSS Values 3 `calc()` linear
-combinations ([calc.omg](../source/subsystems/css/calc.omg)) of absolute,
+4000, preserving percentage inheritance), or CSS Values 3/4 math expressions
+(`calc()`, `min()`, `max()`, and `clamp()` in
+[calc.omg](../source/subsystems/css/calc.omg)) combining absolute, font-relative,
 percentage and viewport units (`+`, `-` with required whitespace, `*`, `/` by
-nonzero numbers, nested `(...)` and `calc(...)`). Border properties accept
+nonzero numbers, nested `(...)`, `calc(...)`, `min(...)`, `max(...)`, and
+`clamp(...)`, with exact negation/scaling duality and compile-time folding of
+comparable terms; unsimplifiable nested comparisons exceeding three deferred
+terms or two distinct non-px relative units per term fail closed). Border properties accept
 `border-{top,right,bottom,left}-{width,style,color}` (plus the `border-width`,
 `border-style`, `border-color`, `border-{top,right,bottom,left}` and `border`
 shorthands) for `none`, `hidden`, `solid`, `dashed`, `dotted`, `double`,
@@ -74,11 +78,12 @@ decimal `px`, physical absolute units (`pt`, `pc`, `in`, `cm`, `mm`, `Q`),
 font-relative units (`em` resolved against the element's computed `font-size`,
 and `rem` resolved against the root element's computed `font-size`, both absolutized
 at computed-value time per CSS Values 3 §5.1.1), `%`, `vw`, `vh`, `vmin`, `vmax`,
-`calc()` (combining absolute, font-relative, percentage and viewport units),
+`calc()`, `min()`, `max()`, and `clamp()` (combining absolute, font-relative,
+percentage and viewport units),
 unitless zero, `inherit`, `initial` and `unset`. `font-size` is inherited with
 initial value `16px` (`medium`), accepts absolute size keywords (`xx-small` through
 `xxx-large`), `px`/physical lengths, `em`, `rem`, `%` (relative to parent's computed
-`font-size`), `calc()` without viewport units, `inherit`, `initial`, `unset`, `!important`
+`font-size`), `calc()`/`min()`/`max()`/`clamp()` without viewport units, `inherit`, `initial`, `unset`, `!important`
 and `var()`, and is also set to `20px` by the `font: 20px/20px Ahem|DejaVuSans` shorthand;
 non-empty text runs whose computed `font-size` differs from `20px` fail closed with exit 65
 until general glyph scaling is implemented. `visibility` is inherited with initial value
@@ -90,14 +95,15 @@ fails closed with exit 65.
 `max-width` and `max-height` accept `none` and reject `auto`, while `min-width`
 and `min-height` accept `auto` and reject `none`;
 border widths accept absolute lengths (`px`, `pt`, `pc`, `in`, `cm`, `mm`, `Q`),
-`em`/`rem`, `calc()` over absolute and font-relative lengths, unitless zero, `thin` (1px),
+`em`/`rem`, `calc()`/`min()`/`max()`/`clamp()` over absolute and font-relative lengths, unitless zero, `thin` (1px),
 `medium` (3px) and `thick` (5px), snap positive widths at scale 1 (snapping `(0, 1px)` up to `1px`
 and flooring values `>= 1px`), and compute to `0` when the side's
 `border-style` is `none` or `hidden`. Negative lengths (and negative constant
-`calc()` on margins/insets; negative constant `calc()` clamps to `0` on
+math expressions on margins/insets; negative constant math expressions clamp to `0` on
 non-negative sizing, padding, border-width, border-radius and `font-size` properties per CSS
-Values 3 §8.1.3), percentages/viewport units on border widths, viewport units on `font-size`,
-invalid `calc()` expressions (missing whitespace around `+`/`-`, `length * length`,
+Values 3/4), percentages/viewport units on border widths, viewport units on `font-size`,
+invalid `calc()`/`min()`/`max()`/`clamp()` expressions (missing whitespace around `+`/`-`, `length * length`,
+empty or wrong-arity arguments, commas inside `calc()`, or bare `0` mixed with lengths),
 `length / length`, division by zero, bare numbers), unsupported units (`ch`, `ex`, `lh`),
 relative magnitudes above 4000 and CSS-wide keywords mixed into multi-value
 shorthands fail closed; padding and border widths also reject `auto`. Pixel values

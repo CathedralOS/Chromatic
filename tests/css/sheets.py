@@ -662,6 +662,11 @@ class EmbeddedRules(unittest.TestCase):
             r"[x='\']{color:red}", ".x\\\ny{color:teal}", r"div{color:\72 ed}", "div{color:'red'}", "'div'{color:blue}",
             "div{--a:}", "div{--:red}", "div{color:var()}", "div{color:var(foo)}",
             "div{color:var(--a}", "div{color:var(--a, red) !bad}", "div{anchor-name:var(--t)}",
+            "div{width:min()}", "div{width:max(10px, )}", "div{width:clamp(10px, 20px)}",
+            "div{width:clamp(10px, 20px, 30px, 40px)}", "div{width:min(10px, 0)}",
+            "div{width:min(10px, 5)}", "div{width:calc(10px, 20px)}",
+            "div{width:min(10px+5px, 20px)}", "div{width:min(10px / 0, 20px)}",
+            "div{width:min(10, 20)}", "div{font-size:clamp(14px, 2vw, 24px)}",
             "div{color:red}" * 1025,
         ]
         documents = [DOCTYPE + "<style>" + css + "</style><div>" for css in invalid]
@@ -674,6 +679,62 @@ class EmbeddedRules(unittest.TestCase):
                     result = run([ROOT / "build/chromatic", command], input=source.encode(),
                                  cwd=ROOT, stdout=PIPE, timeout=5)
                     self.assertEqual((result.returncode, result.stdout), (65, b""))
+
+    def test_css_math_functions(self):
+        source = DOCTYPE + """
+            <style>
+              html, body { margin: 0; padding: 0; font-size: 16px }
+              :root { --cap: 240px; --pad: 12px }
+              .wrap { width: 600px }
+              .a { width: min(100%, var(--cap)); height: max(20px, 5vh) }
+              .b { width: clamp(100px, 50%, 280px); height: clamp(40px, 10px, 20px) }
+              .c { width: calc(100% - min(20%, 100px)); height: calc(20px + clamp(10%, 40px, 120px)) }
+              .d { width: MIN(100%, 450px, 50vw, 320px); height: MAX(10px, 1rem, 24px, 2vh) }
+              .e { font-size: clamp(14px, 1.5em, 24px); width: calc(10em + min(20px, 5%)); height: 2em }
+              .f { width: 120px; height: 40px; margin-left: min(10%, 40px); padding: clamp(4px, 2%, 10px) max(8px, var(--pad)); border: max(2px, 1px) solid #111 }
+              .g { display: flex; gap: min(20px, 5%); width: 400px }
+              .g > div { width: calc(10px * clamp(2, 1 + 4, 8)); height: 20px }
+              .h { width: min(-10px, 50px); height: max(-20px, -5px) }
+              @supports (width: clamp(10px, 50%, 200px)) {
+                @media (min-width: min(700px, 900px)) {
+                  .a { color: teal }
+                }
+              }
+            </style>
+            <div class=wrap>
+              <div class=a></div><div class=b></div><div class=c></div>
+              <div class=d></div><div class=e></div><div class=f></div>
+              <div class=g><div></div><div></div></div><div class=h></div>
+            </div>"""
+        # Verify exact subpixel boxes and style on both Native and Psi.
+        native_boxes = boxes(source, psi=False)
+        psi_boxes = boxes(source, psi=True)
+        self.assertEqual(native_boxes, psi_boxes)
+        # Check key elements inside .wrap (skip html, body, .wrap)
+        items = native_boxes[3:]
+        # .a: 240x30
+        self.assertEqual(items[0], ["div", 0, 0, 240 * 64, 30 * 64])
+        # .b: 280x40 (clamp(40px, 10px, 20px) => 40px)
+        self.assertEqual(items[1], ["div", 0, 30 * 64, 280 * 64, 40 * 64])
+        # .c: width 600 - min(120, 100) = 500px
+        self.assertEqual(items[2][3], 500 * 64)
+        # .d: min(600, 450, 400, 320) = 320px, max(10, 16, 24, 12) = 24px
+        self.assertEqual(items[3][3:], [320 * 64, 24 * 64])
+        # .e: font-size clamp(14, 24, 24) = 24px, width 240 + min(20, 30) = 260px, height 48px
+        self.assertEqual(items[4][3:], [260 * 64, 48 * 64])
+        # .f: margin-left min(60, 40)=40px, padding-top/bottom clamp(4, 12, 10)=10px,
+        #     padding-left/right max(8, 12)=12px, border 2px -> border-box 148x64
+        self.assertEqual(items[5][1], 40 * 64)
+        self.assertEqual(items[5][3:], [148 * 64, 64 * 64])
+        # .g flex items: width 10 * clamp(2, 5, 8) = 50px, gap min(20, 20) = 20px
+        self.assertEqual(items[7][3:], [50 * 64, 20 * 64])
+        self.assertEqual(items[8][1], 70 * 64)
+        self.assertEqual(items[8][3:], [50 * 64, 20 * 64])
+        # .h: negative math clamped to 0 on width and height
+        self.assertEqual(items[9][3:], [0, 0])
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(styles(source, psi=psi)[5], row("div", "#008080ff"))
 
 
 if __name__ == "__main__":

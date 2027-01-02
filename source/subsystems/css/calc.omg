@@ -9,6 +9,23 @@ use subsystems/infra/ascii.omg;
 const MAX_CALC_MAG: i64 = 1000000000000;
 const MAX_CALC_DEPTH: u64 = 16;
 
+public const MATH_LINEAR: u8 = 0;
+public const MATH_MIN2: u8 = 1;
+public const MATH_MAX2: u8 = 2;
+public const MATH_MIN3: u8 = 3;
+public const MATH_MAX3: u8 = 4;
+public const MATH_CLAMP: u8 = 5;
+public const MATH_MIN_OF_MAX: u8 = 6;
+
+public const UNIT_NONE: u8 = 0;
+public const UNIT_PCT: u8 = 1;
+public const UNIT_VW: u8 = 2;
+public const UNIT_VH: u8 = 3;
+public const UNIT_VMIN: u8 = 4;
+public const UNIT_VMAX: u8 = 5;
+public const UNIT_EM: u8 = 6;
+public const UNIT_REM: u8 = 7;
+
 public data CalcKind [copy] {
     case Number;
     case Length;
@@ -27,9 +44,31 @@ public data CalcVal [copy] {
     rem: i64;
 }
 
+// Compact linear term for Length::Math: px in signed 1/64 CSS pixels plus up to
+// two distinct relative unit axes in signed millionths of 1%.
+public data MathTerm [copy] {
+    px: i32;
+    val_a: i32;
+    val_b: i32;
+    unit_a: u8;
+    unit_b: u8;
+}
+
+public data CalcExpr [copy] {
+    op: u8;
+    t0: CalcVal;
+    t1: CalcVal;
+    t2: CalcVal;
+}
+
 public data ParseResult [copy] {
     case Invalid;
-    case Ready(val: CalcVal);
+    case Ready(expr: CalcExpr);
+}
+
+data ExprStep [copy] {
+    ok: bool8;
+    expr: CalcExpr;
 }
 
 data Step [copy] {
@@ -435,6 +474,49 @@ public machine starts_with_calc(
 {
     input.length - pos >= 5 && |ascii|::lower(input[pos]) == 99 && |ascii|::lower(input[pos + 1]) == 97 && |ascii|::lower(input[pos + 2]) == 108
         && |ascii|::lower(input[pos + 3]) == 99 && input[pos + 4] == 40
+}
+
+machine starts_with_min(
+    input: @[u8],
+    pos: u64
+) -> bool8
+    requires pos <= input.length
+    reaches none
+{
+    input.length - pos >= 4 && |ascii|::lower(input[pos]) == 109 && |ascii|::lower(input[pos + 1]) == 105 && |ascii|::lower(input[pos + 2]) == 110
+        && input[pos + 3] == 40
+}
+
+machine starts_with_max(
+    input: @[u8],
+    pos: u64
+) -> bool8
+    requires pos <= input.length
+    reaches none
+{
+    input.length - pos >= 4 && |ascii|::lower(input[pos]) == 109 && |ascii|::lower(input[pos + 1]) == 97 && |ascii|::lower(input[pos + 2]) == 120
+        && input[pos + 3] == 40
+}
+
+machine starts_with_clamp(
+    input: @[u8],
+    pos: u64
+) -> bool8
+    requires pos <= input.length
+    reaches none
+{
+    input.length - pos >= 6 && |ascii|::lower(input[pos]) == 99 && |ascii|::lower(input[pos + 1]) == 108 && |ascii|::lower(input[pos + 2]) == 97
+        && |ascii|::lower(input[pos + 3]) == 109 && |ascii|::lower(input[pos + 4]) == 112 && input[pos + 5] == 40
+}
+
+public machine starts_with_math(
+    input: @[u8],
+    pos: u64
+) -> bool8
+    requires pos <= input.length
+    reaches none
+{
+    starts_with_calc(input, pos) || starts_with_min(input, pos) || starts_with_max(input, pos) || starts_with_clamp(input, pos)
 }
 
 machine is_unit_char(
@@ -937,16 +1019,499 @@ machine has_ws_outside_comments(
     found
 }
 
+machine linear_expr(
+    val: CalcVal
+) -> CalcExpr
+    reaches none
+{
+    CalcExpr {
+        op: MATH_LINEAR,
+        t0: val,
+        t1: zero_val(val.kind),
+        t2: zero_val(val.kind)
+    }
+}
+
+machine fail_expr(
+) -> ExprStep
+    reaches none
+{
+    ExprStep { ok: false, expr: linear_expr(zero_val(CalcKind::Number)) }
+}
+
+machine dual_op(
+    op: u8
+) -> u8
+    reaches none
+{
+    transition op {
+        MATH_MIN2 -> MATH_MAX2,
+        MATH_MAX2 -> MATH_MIN2,
+        MATH_MIN3 -> MATH_MAX3,
+        MATH_MAX3 -> MATH_MIN3,
+        MATH_CLAMP -> MATH_MIN_OF_MAX,
+        MATH_MIN_OF_MAX -> MATH_CLAMP,
+        _ -> MATH_LINEAR
+    }
+}
+
+machine same_kind(
+    a: CalcVal,
+    b: CalcVal
+) -> bool8
+    reaches none
+{
+    ((a.kind in CalcKind::Number) && (b.kind in CalcKind::Number)) || ((a.kind in CalcKind::Length) && (b.kind in CalcKind::Length))
+}
+
+machine cmp_i64(
+    a: i64,
+    b: i64
+) -> i8
+    reaches none
+{
+    transition {
+        a < b -> -1,
+        a > b -> 1,
+        _ -> 0
+    }
+}
+
+// Compare two CalcVals when their ordering is invariant across all containing-block
+// and viewport sizes. Returns -1 (a < b), 0 (a == b), 1 (a > b), or 2 (incomparable).
+machine compare_linear(
+    a: CalcVal,
+    b: CalcVal
+) -> i8
+    reaches none
+{
+    let result: i8 = match !same_kind(a, b) {
+        true -> 2,
+        false ->
+            match a.kind in CalcKind::Number {
+                true -> cmp_i64(a.num, b.num),
+                false -> {
+                    let same_rel: bool8 = a.pct == b.pct && a.vw == b.vw && a.vh == b.vh && a.vmin == b.vmin && a.vmax == b.vmax && a.em == b.em
+                        && a.rem == b.rem;
+                    match same_rel {
+                        true -> cmp_i64(a.px, b.px),
+                        false ->
+                            match a.px == b.px && a.pct == b.pct {
+                                false -> 2,
+                                true -> {
+                                    let d_vw: u8 = match a.vw != b.vw {
+                                        true -> 1,
+                                        false -> 0
+                                    };
+                                    let d_vh: u8 = match a.vh != b.vh {
+                                        true -> 1,
+                                        false -> 0
+                                    };
+                                    let d_vmin: u8 = match a.vmin != b.vmin {
+                                        true -> 1,
+                                        false -> 0
+                                    };
+                                    let d_vmax: u8 = match a.vmax != b.vmax {
+                                        true -> 1,
+                                        false -> 0
+                                    };
+                                    let d_em: u8 = match a.em != b.em {
+                                        true -> 1,
+                                        false -> 0
+                                    };
+                                    let d_rem: u8 = match a.rem != b.rem {
+                                        true -> 1,
+                                        false -> 0
+                                    };
+                                    let diff_axes: u8 = d_vw + d_vh + d_vmin + d_vmax + d_em + d_rem;
+                                    match {
+                                        diff_axes != 1 -> 2,
+                                        d_vw == 1 -> cmp_i64(a.vw, b.vw),
+                                        d_vh == 1 -> cmp_i64(a.vh, b.vh),
+                                        d_vmin == 1 -> cmp_i64(a.vmin, b.vmin),
+                                        d_vmax == 1 -> cmp_i64(a.vmax, b.vmax),
+                                        d_em == 1 -> cmp_i64(a.em, b.em),
+                                        _ -> cmp_i64(a.rem, b.rem)
+                                    }
+                                }
+                            }
+                    }
+                }
+            }
+    };
+    result
+}
+
+machine pick_minmax(
+    a: CalcVal,
+    b: CalcVal,
+    cmp: i8,
+    is_max: bool8
+) -> CalcVal
+    reaches none
+{
+    let take_b: bool8 = match is_max {
+        true -> cmp < 0,
+        false -> cmp > 0
+    };
+    transition take_b {
+        true -> b,
+        false -> a
+    }
+}
+
+machine combine_minmax_linear(
+    acc: CalcExpr,
+    rhs: CalcVal,
+    is_max: bool8
+) -> ExprStep
+    reaches none
+{
+    let target2: u8 = match is_max {
+        true -> MATH_MAX2,
+        false -> MATH_MIN2
+    };
+    let target3: u8 = match is_max {
+        true -> MATH_MAX3,
+        false -> MATH_MIN3
+    };
+    let other2: u8 = match is_max {
+        true -> MATH_MIN2,
+        false -> MATH_MAX2
+    };
+    let result: ExprStep = match {
+        !same_kind(acc.t0, rhs) -> fail_expr(),
+        acc.op == MATH_LINEAR -> {
+            let cmp: i8 = compare_linear(acc.t0, rhs);
+            match cmp != 2 {
+                true -> ExprStep {
+                        ok: true,
+                        expr: linear_expr(pick_minmax(acc.t0, rhs, cmp, is_max))
+                    },
+                false -> ExprStep {
+                        ok: true,
+                        expr: CalcExpr { op: target2, t0: acc.t0, t1: rhs, t2: zero_val(rhs.kind) }
+                    }
+            }
+        },
+        acc.op == target2 -> {
+            let c0: i8 = compare_linear(acc.t0, rhs);
+            let c1: i8 = compare_linear(acc.t1, rhs);
+            match {
+                c0 != 2 -> ExprStep {
+                        ok: true,
+                        expr: CalcExpr {
+                            op: target2,
+                            t0: pick_minmax(acc.t0, rhs, c0, is_max),
+                            t1: acc.t1,
+                            t2: acc.t2
+                        }
+                    },
+                c1 != 2 -> ExprStep {
+                        ok: true,
+                        expr: CalcExpr {
+                            op: target2,
+                            t0: acc.t0,
+                            t1: pick_minmax(acc.t1, rhs, c1, is_max),
+                            t2: acc.t2
+                        }
+                    },
+                _ -> ExprStep {
+                        ok: true,
+                        expr: CalcExpr { op: target3, t0: acc.t0, t1: acc.t1, t2: rhs }
+                    }
+            }
+        },
+        acc.op == target3 -> {
+            let c0: i8 = compare_linear(acc.t0, rhs);
+            let c1: i8 = compare_linear(acc.t1, rhs);
+            let c2: i8 = compare_linear(acc.t2, rhs);
+            match {
+                c0 != 2 -> ExprStep {
+                        ok: true,
+                        expr: CalcExpr {
+                            op: target3,
+                            t0: pick_minmax(acc.t0, rhs, c0, is_max),
+                            t1: acc.t1,
+                            t2: acc.t2
+                        }
+                    },
+                c1 != 2 -> ExprStep {
+                        ok: true,
+                        expr: CalcExpr {
+                            op: target3,
+                            t0: acc.t0,
+                            t1: pick_minmax(acc.t1, rhs, c1, is_max),
+                            t2: acc.t2
+                        }
+                    },
+                c2 != 2 -> ExprStep {
+                        ok: true,
+                        expr: CalcExpr {
+                            op: target3,
+                            t0: acc.t0,
+                            t1: acc.t1,
+                            t2: pick_minmax(acc.t2, rhs, c2, is_max)
+                        }
+                    },
+                _ -> fail_expr()
+            }
+        },
+        acc.op == other2 -> {
+            let nest_op: u8 = match is_max {
+                true -> MATH_CLAMP,
+                false -> MATH_MIN_OF_MAX
+            };
+            ExprStep {
+                ok: true,
+                expr: CalcExpr { op: nest_op, t0: rhs, t1: acc.t0, t2: acc.t1 }
+            }
+        },
+        _ -> fail_expr()
+    };
+    result
+}
+
+machine combine_minmax(
+    left: CalcExpr,
+    right: CalcExpr,
+    is_max: bool8
+) -> ExprStep
+    reaches none
+{
+    let same2: u8 = match is_max {
+        true -> MATH_MAX2,
+        false -> MATH_MIN2
+    };
+    let same3: u8 = match is_max {
+        true -> MATH_MAX3,
+        false -> MATH_MIN3
+    };
+    let result: ExprStep = match {
+        !same_kind(left.t0, right.t0) -> fail_expr(),
+        right.op == MATH_LINEAR -> combine_minmax_linear(left, right.t0, is_max),
+        left.op == MATH_LINEAR -> combine_minmax_linear(right, left.t0, is_max),
+        right.op == same2 -> {
+            let s0: ExprStep = combine_minmax_linear(left, right.t0, is_max);
+            match s0.ok {
+                false -> fail_expr(),
+                true -> combine_minmax_linear(s0.expr, right.t1, is_max)
+            }
+        },
+        right.op == same3 -> {
+            let s0: ExprStep = combine_minmax_linear(left, right.t0, is_max);
+            match s0.ok {
+                false -> fail_expr(),
+                true -> {
+                    let s1: ExprStep = combine_minmax_linear(s0.expr, right.t1, is_max);
+                    match s1.ok {
+                        false -> fail_expr(),
+                        true -> combine_minmax_linear(s1.expr, right.t2, is_max)
+                    }
+                }
+            }
+        },
+        _ -> fail_expr()
+    };
+    result
+}
+
+machine combine_clamp(
+    lo: CalcExpr,
+    mid: CalcExpr,
+    hi: CalcExpr
+) -> ExprStep
+    reaches none
+{
+    let result: ExprStep = match !same_kind(lo.t0, mid.t0) || !same_kind(mid.t0, hi.t0) {
+        true -> fail_expr(),
+        false -> {
+            let inner: ExprStep = combine_minmax(mid, hi, false);
+            match inner.ok {
+                false -> fail_expr(),
+                true -> combine_minmax(lo, inner.expr, true)
+            }
+        }
+    };
+    result
+}
+
+machine active_term_count(
+    op: u8
+) -> u8
+    reaches none
+{
+    transition {
+        op == MATH_LINEAR -> 1,
+        op == MATH_MIN2 || op == MATH_MAX2 -> 2,
+        _ -> 3
+    }
+}
+
+machine combine_expr_sum(
+    left: CalcExpr,
+    right: CalcExpr,
+    is_sub: bool8
+) -> ExprStep
+    reaches none
+{
+    let result: ExprStep = match {
+        left.op == MATH_LINEAR && right.op == MATH_LINEAR -> {
+            let r: Step = combine_sum(left.t0, right.t0, is_sub, 0);
+            match r.ok {
+                true -> ExprStep { ok: true, expr: linear_expr(r.val) },
+                false -> fail_expr()
+            }
+        },
+        left.op != MATH_LINEAR && right.op == MATH_LINEAR -> {
+            let n: u8 = active_term_count(left.op);
+            let r0: Step = combine_sum(left.t0, right.t0, is_sub, 0);
+            let r1: Step = combine_sum(left.t1, right.t0, is_sub, 0);
+            let r2: Step = match n == 3 {
+                true -> combine_sum(left.t2, right.t0, is_sub, 0),
+                false -> Step { ok: true, pos: 0, val: left.t2 }
+            };
+            match r0.ok && r1.ok && r2.ok {
+                true -> ExprStep {
+                        ok: true,
+                        expr: CalcExpr { op: left.op, t0: r0.val, t1: r1.val, t2: r2.val }
+                    },
+                false -> fail_expr()
+            }
+        },
+        left.op == MATH_LINEAR && right.op != MATH_LINEAR -> {
+            let n: u8 = active_term_count(right.op);
+            let r0: Step = combine_sum(left.t0, right.t0, is_sub, 0);
+            let r1: Step = combine_sum(left.t0, right.t1, is_sub, 0);
+            let r2: Step = match n == 3 {
+                true -> combine_sum(left.t0, right.t2, is_sub, 0),
+                false -> Step { ok: true, pos: 0, val: right.t2 }
+            };
+            let out_op: u8 = match is_sub {
+                true -> dual_op(right.op),
+                false -> right.op
+            };
+            match r0.ok && r1.ok && r2.ok {
+                true -> ExprStep {
+                        ok: true,
+                        expr: CalcExpr { op: out_op, t0: r0.val, t1: r1.val, t2: r2.val }
+                    },
+                false -> fail_expr()
+            }
+        },
+        _ -> fail_expr()
+    };
+    result
+}
+
+machine scale_expr_length(
+    expr: CalcExpr,
+    factor_micro: i64,
+    is_div: bool8
+) -> ExprStep
+    reaches none
+{
+    let result: ExprStep = match {
+        is_div && factor_micro == 0 -> fail_expr(),
+        !is_div && factor_micro == 0 -> ExprStep { ok: true, expr: linear_expr(zero_val(CalcKind::Length)) },
+        expr.op == MATH_LINEAR -> {
+            let r0: Step = scale_length(expr.t0, factor_micro, is_div, 0);
+            match r0.ok {
+                true -> ExprStep { ok: true, expr: linear_expr(r0.val) },
+                false -> fail_expr()
+            }
+        },
+        _ -> {
+            let n: u8 = active_term_count(expr.op);
+            let r0: Step = scale_length(expr.t0, factor_micro, is_div, 0);
+            let r1: Step = scale_length(expr.t1, factor_micro, is_div, 0);
+            let r2: Step = match n == 3 {
+                true -> scale_length(expr.t2, factor_micro, is_div, 0),
+                false -> Step { ok: true, pos: 0, val: expr.t2 }
+            };
+            let out_op: u8 = match factor_micro < 0 {
+                true -> dual_op(expr.op),
+                false -> expr.op
+            };
+            match r0.ok && r1.ok && r2.ok {
+                true -> ExprStep {
+                        ok: true,
+                        expr: CalcExpr { op: out_op, t0: r0.val, t1: r1.val, t2: r2.val }
+                    },
+                false -> fail_expr()
+            }
+        }
+    };
+    result
+}
+
+machine combine_expr_mul(
+    left: CalcExpr,
+    right: CalcExpr
+) -> ExprStep
+    reaches none
+{
+    let left_num: bool8 = left.t0.kind in CalcKind::Number;
+    let right_num: bool8 = right.t0.kind in CalcKind::Number;
+    let result: ExprStep = match {
+        left_num && right_num -> {
+            let r: Step = combine_mul(left.t0, right.t0, 0);
+            match r.ok {
+                true -> ExprStep { ok: true, expr: linear_expr(r.val) },
+                false -> fail_expr()
+            }
+        },
+        left_num && !right_num && left.op == MATH_LINEAR -> scale_expr_length(right, left.t0.num, false),
+        !left_num && right_num && right.op == MATH_LINEAR -> scale_expr_length(left, right.t0.num, false),
+        _ -> fail_expr()
+    };
+    result
+}
+
+machine combine_expr_div(
+    left: CalcExpr,
+    right: CalcExpr
+) -> ExprStep
+    reaches none
+{
+    let result: ExprStep = match !(right.t0.kind in CalcKind::Number) || right.op != MATH_LINEAR || right.t0.num == 0 {
+        true -> fail_expr(),
+        false ->
+            match left.t0.kind in CalcKind::Number {
+                true -> {
+                    let r: Step = combine_div(left.t0, right.t0, 0);
+                    match r.ok {
+                        true -> ExprStep { ok: true, expr: linear_expr(r.val) },
+                        false -> fail_expr()
+                    }
+                },
+                false -> scale_expr_length(left, right.t0.num, true)
+            }
+    };
+    result
+}
+
 data Op [copy] {
     case LParen;
+    case MinCall(count: u8);
+    case MaxCall(count: u8);
+    case ClampCall(count: u8);
     case Add;
     case Sub;
     case Mul;
     case Div;
 }
 
+machine is_delim(
+    op: Op
+) -> bool8
+    reaches none
+{
+    (op in Op::LParen) || (op in Op::MinCall) || (op in Op::MaxCall) || (op in Op::ClampCall)
+}
+
 data CalcStack {
-    vals: [CalcVal; 32];
+    vals: [CalcExpr; 32];
     val_count: u64;
     ops: [Op; 32];
     op_count: u64;
@@ -961,20 +1526,20 @@ machine apply_top_op(
         st.op_count == 0 || st.op_count > st.ops.length || st.val_count < 2 || st.val_count > st.vals.length -> false,
         _ -> {
             let op: Op = st.ops[st.op_count - 1];
-            let left: CalcVal = st.vals[st.val_count - 2];
-            let right: CalcVal = st.vals[st.val_count - 1];
-            let res: Step = match op {
-                Op::Add -> combine_sum(left, right, false, 0),
-                Op::Sub -> combine_sum(left, right, true, 0),
-                Op::Mul -> combine_mul(left, right, 0),
-                Op::Div -> combine_div(left, right, 0),
-                Op::LParen -> fail_step(0)
+            let left: CalcExpr = st.vals[st.val_count - 2];
+            let right: CalcExpr = st.vals[st.val_count - 1];
+            let res: ExprStep = match op {
+                Op::Add -> combine_expr_sum(left, right, false),
+                Op::Sub -> combine_expr_sum(left, right, true),
+                Op::Mul -> combine_expr_mul(left, right),
+                Op::Div -> combine_expr_div(left, right),
+                _ -> fail_expr()
             };
             match res.ok {
                 false -> false,
                 true -> {
                     st.op_count = st.op_count - 1;
-                    st.vals[st.val_count - 2] = res.val;
+                    st.vals[st.val_count - 2] = res.expr;
                     st.val_count = st.val_count - 1;
                     true
                 }
@@ -1008,12 +1573,148 @@ machine reduce_to_paren(
     terminates by budget
     reaches none
 {
-    let has_op: bool8 = st.op_count > 0 && st.op_count <= st.ops.length && !(st.ops[st.op_count - 1] in Op::LParen);
+    let has_op: bool8 = st.op_count > 0 && st.op_count <= st.ops.length && !is_delim(st.ops[st.op_count - 1]);
     let ok: bool8 = match {
         !has_op -> true,
         budget == 0 -> false,
         !apply_top_op(st) -> false,
         _ -> reduce_to_paren(st, budget - 1)
+    };
+    ok
+}
+
+machine handle_comma(
+    st: @mutable CalcStack
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match !reduce_to_paren(st, 32) || st.op_count == 0 || st.op_count > st.ops.length {
+        true -> false,
+        false ->
+            match st.ops[st.op_count - 1] {
+                Op::MinCall { count } ->
+                    match {
+                        count == 1 -> {
+                            st.ops[st.op_count - 1] = Op::MinCall { count: 2 };
+                            true
+                        },
+                        st.val_count < 2 || st.val_count > st.vals.length -> false,
+                        _ -> {
+                            let folded: ExprStep = combine_minmax(st.vals[st.val_count - 2], st.vals[st.val_count - 1], false);
+                            match folded.ok {
+                                false -> false,
+                                true -> {
+                                    st.vals[st.val_count - 2] = folded.expr;
+                                    st.val_count = st.val_count - 1;
+                                    true
+                                }
+                            }
+                        }
+                    },
+                Op::MaxCall { count } ->
+                    match {
+                        count == 1 -> {
+                            st.ops[st.op_count - 1] = Op::MaxCall { count: 2 };
+                            true
+                        },
+                        st.val_count < 2 || st.val_count > st.vals.length -> false,
+                        _ -> {
+                            let folded: ExprStep = combine_minmax(st.vals[st.val_count - 2], st.vals[st.val_count - 1], true);
+                            match folded.ok {
+                                false -> false,
+                                true -> {
+                                    st.vals[st.val_count - 2] = folded.expr;
+                                    st.val_count = st.val_count - 1;
+                                    true
+                                }
+                            }
+                        }
+                    },
+                Op::ClampCall { count } ->
+                    match count < 3 {
+                        false -> false,
+                        true -> {
+                            st.ops[st.op_count - 1] = Op::ClampCall { count: count + 1 };
+                            true
+                        }
+                    },
+                _ -> false
+            }
+    };
+    ok
+}
+
+machine close_call(
+    st: @mutable CalcStack
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match !reduce_to_paren(st, 32) || st.op_count == 0 || st.op_count > st.ops.length {
+        true -> false,
+        false ->
+            match st.ops[st.op_count - 1] {
+                Op::LParen -> {
+                    st.op_count = st.op_count - 1;
+                    true
+                },
+                Op::MinCall { count } ->
+                    match {
+                        count == 1 -> {
+                            st.op_count = st.op_count - 1;
+                            true
+                        },
+                        st.val_count < 2 || st.val_count > st.vals.length -> false,
+                        _ -> {
+                            let folded: ExprStep = combine_minmax(st.vals[st.val_count - 2], st.vals[st.val_count - 1], false);
+                            match folded.ok {
+                                false -> false,
+                                true -> {
+                                    st.vals[st.val_count - 2] = folded.expr;
+                                    st.val_count = st.val_count - 1;
+                                    st.op_count = st.op_count - 1;
+                                    true
+                                }
+                            }
+                        }
+                    },
+                Op::MaxCall { count } ->
+                    match {
+                        count == 1 -> {
+                            st.op_count = st.op_count - 1;
+                            true
+                        },
+                        st.val_count < 2 || st.val_count > st.vals.length -> false,
+                        _ -> {
+                            let folded: ExprStep = combine_minmax(st.vals[st.val_count - 2], st.vals[st.val_count - 1], true);
+                            match folded.ok {
+                                false -> false,
+                                true -> {
+                                    st.vals[st.val_count - 2] = folded.expr;
+                                    st.val_count = st.val_count - 1;
+                                    st.op_count = st.op_count - 1;
+                                    true
+                                }
+                            }
+                        }
+                    },
+                Op::ClampCall { count } ->
+                    match count != 3 || st.val_count < 3 || st.val_count > st.vals.length {
+                        true -> false,
+                        false -> {
+                            let clamped: ExprStep = combine_clamp(st.vals[st.val_count - 3], st.vals[st.val_count - 2], st.vals[st.val_count - 1]);
+                            match clamped.ok {
+                                false -> false,
+                                true -> {
+                                    st.vals[st.val_count - 3] = clamped.expr;
+                                    st.val_count = st.val_count - 2;
+                                    st.op_count = st.op_count - 1;
+                                    true
+                                }
+                            }
+                        }
+                    },
+                _ -> false
+            }
     };
     ok
 }
@@ -1053,12 +1754,39 @@ machine eval_calc_loop(
                             eval_calc_loop(input, cur + 5, true, st, fuel - 1)
                         }
                     },
+                input.length - cur >= 4 && starts_with_min(input, cur) ->
+                    match st.op_count >= st.ops.length {
+                        true -> ParseResult::Invalid,
+                        false -> {
+                            st.ops[st.op_count] = Op::MinCall { count: 1 };
+                            st.op_count = st.op_count + 1;
+                            eval_calc_loop(input, cur + 4, true, st, fuel - 1)
+                        }
+                    },
+                input.length - cur >= 4 && starts_with_max(input, cur) ->
+                    match st.op_count >= st.ops.length {
+                        true -> ParseResult::Invalid,
+                        false -> {
+                            st.ops[st.op_count] = Op::MaxCall { count: 1 };
+                            st.op_count = st.op_count + 1;
+                            eval_calc_loop(input, cur + 4, true, st, fuel - 1)
+                        }
+                    },
+                input.length - cur >= 6 && starts_with_clamp(input, cur) ->
+                    match st.op_count >= st.ops.length {
+                        true -> ParseResult::Invalid,
+                        false -> {
+                            st.ops[st.op_count] = Op::ClampCall { count: 1 };
+                            st.op_count = st.op_count + 1;
+                            eval_calc_loop(input, cur + 6, true, st, fuel - 1)
+                        }
+                    },
                 _ -> {
                     let atom: Step = parse_number_or_dim(input, cur);
                     match !atom.ok || atom.pos > input.length || st.val_count >= st.vals.length {
                         true -> ParseResult::Invalid,
                         false -> {
-                            st.vals[st.val_count] = atom.val;
+                            st.vals[st.val_count] = linear_expr(atom.val);
                             st.val_count = st.val_count + 1;
                             eval_calc_loop(input, atom.pos, false, st, fuel - 1)
                         }
@@ -1066,21 +1794,23 @@ machine eval_calc_loop(
                 }
             },
         cur == input.length ->
-            match !reduce_to_paren(st, 32) || st.op_count != 0 || st.val_count != 1 {
+            match !close_call(st) || st.op_count != 0 || st.val_count != 1 {
                 true -> ParseResult::Invalid,
                 false ->
-                    match st.vals[0].kind in CalcKind::Length {
-                        true -> ParseResult::Ready { val: st.vals[0] },
+                    match st.vals[0].t0.kind in CalcKind::Length {
+                        true -> ParseResult::Ready { expr: st.vals[0] },
                         false -> ParseResult::Invalid
                     }
             },
-        input[cur] == 41 ->
-            match !reduce_to_paren(st, 32) || st.op_count == 0 || st.op_count > st.ops.length || !(st.ops[st.op_count - 1] in Op::LParen) {
+        input[cur] == 44 ->
+            match !handle_comma(st) {
                 true -> ParseResult::Invalid,
-                false -> {
-                    st.op_count = st.op_count - 1;
-                    eval_calc_loop(input, cur + 1, false, st, fuel - 1)
-                }
+                false -> eval_calc_loop(input, cur + 1, true, st, fuel - 1)
+            },
+        input[cur] == 41 ->
+            match st.op_count <= 1 || !close_call(st) {
+                true -> ParseResult::Invalid,
+                false -> eval_calc_loop(input, cur + 1, false, st, fuel - 1)
             },
         input[cur] == 42 || input[cur] == 47 -> {
             let op: Op = match input[cur] == 47 {
@@ -1118,21 +1848,45 @@ machine eval_calc_loop(
     result
 }
 
-// Parse one complete `calc(...)` token into a canonical CalcVal.
-// Rejects non-calc tokens, missing whitespace around +/-, unit mismatches,
-// length*length, division by zero, and pure-number results.
+// Parse one complete `calc(...)`, `min(...)`, `max(...)`, or `clamp(...)` token
+// into a canonical CalcExpr. Rejects non-math tokens, missing whitespace around +/-,
+// unit mismatches, wrong arity, division by zero, and pure-number results.
 public machine parse_length_calc(
     input: @[u8]
 ) -> ParseResult
     reaches none
 {
     let result: ParseResult = match {
-        input.length < 6 || !starts_with_calc(input, 0) || input[input.length - 1] != 41 -> ParseResult::Invalid,
-        _ -> {
+        input.length < 5 || input[input.length - 1] != 41 -> ParseResult::Invalid,
+        input.length >= 6 && starts_with_calc(input, 0) -> {
             let inner: @[u8] = @input[5..input.length - 1];
             mutable st: CalcStack;
+            st.ops[0] = Op::LParen;
+            st.op_count = 1;
             eval_calc_loop(inner, 0, true, @mutable st, MAX_CALC_DEPTH * 16)
-        }
+        },
+        input.length >= 5 && starts_with_min(input, 0) -> {
+            let inner: @[u8] = @input[4..input.length - 1];
+            mutable st: CalcStack;
+            st.ops[0] = Op::MinCall { count: 1 };
+            st.op_count = 1;
+            eval_calc_loop(inner, 0, true, @mutable st, MAX_CALC_DEPTH * 16)
+        },
+        input.length >= 5 && starts_with_max(input, 0) -> {
+            let inner: @[u8] = @input[4..input.length - 1];
+            mutable st: CalcStack;
+            st.ops[0] = Op::MaxCall { count: 1 };
+            st.op_count = 1;
+            eval_calc_loop(inner, 0, true, @mutable st, MAX_CALC_DEPTH * 16)
+        },
+        input.length >= 7 && starts_with_clamp(input, 0) -> {
+            let inner: @[u8] = @input[6..input.length - 1];
+            mutable st: CalcStack;
+            st.ops[0] = Op::ClampCall { count: 1 };
+            st.op_count = 1;
+            eval_calc_loop(inner, 0, true, @mutable st, MAX_CALC_DEPTH * 16)
+        },
+        _ -> ParseResult::Invalid
     };
     result
 }

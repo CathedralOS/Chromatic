@@ -1,3 +1,4 @@
+use {omega}/language/core/float/float_operations.omg;
 use subsystems/css/syntax.omg;
 use subsystems/css/calc.omg;
 use subsystems/infra/ascii.omg;
@@ -18,6 +19,283 @@ public data Length [copy] {
     case Em(millionths: u32);
     case Rem(millionths: u32);
     case Calc(px: i32, pct: i32, vw: i32, vh: i32, vmin: i32, vmax: i32, em: i32, rem: i32);
+    case Math(op: u8, t0: |calc|::MathTerm, t1: |calc|::MathTerm, t2: |calc|::MathTerm);
+}
+
+machine math_term_has_unit(
+    term: |calc|::MathTerm,
+    unit: u8
+) -> bool8
+    reaches none
+{
+    (term.unit_a == unit && term.val_a != 0) || (term.unit_b == unit && term.val_b != 0)
+}
+
+public machine math_has_unit(
+    op: u8,
+    t0: |calc|::MathTerm,
+    t1: |calc|::MathTerm,
+    t2: |calc|::MathTerm,
+    unit: u8
+) -> bool8
+    reaches none
+{
+    let has3: bool8 = op != |calc|::MATH_MIN2 && op != |calc|::MATH_MAX2;
+    math_term_has_unit(t0, unit) || math_term_has_unit(t1, unit) || (has3 && math_term_has_unit(t2, unit))
+}
+
+public machine math_has_viewport(
+    op: u8,
+    t0: |calc|::MathTerm,
+    t1: |calc|::MathTerm,
+    t2: |calc|::MathTerm
+) -> bool8
+    reaches none
+{
+    math_has_unit(op, t0, t1, t2, |calc|::UNIT_VW) || math_has_unit(op, t0, t1, t2, |calc|::UNIT_VH) || math_has_unit(op, t0, t1, t2, |calc|::UNIT_VMIN)
+        || math_has_unit(op, t0, t1, t2, |calc|::UNIT_VMAX)
+}
+
+public machine math_has_font(
+    op: u8,
+    t0: |calc|::MathTerm,
+    t1: |calc|::MathTerm,
+    t2: |calc|::MathTerm
+) -> bool8
+    reaches none
+{
+    math_has_unit(op, t0, t1, t2, |calc|::UNIT_EM) || math_has_unit(op, t0, t1, t2, |calc|::UNIT_REM)
+}
+
+public machine math_has_non_font_rel(
+    op: u8,
+    t0: |calc|::MathTerm,
+    t1: |calc|::MathTerm,
+    t2: |calc|::MathTerm
+) -> bool8
+    reaches none
+{
+    math_has_unit(op, t0, t1, t2, |calc|::UNIT_PCT) || math_has_viewport(op, t0, t1, t2)
+}
+
+machine min_i64(
+    a: i64,
+    b: i64
+) -> i64
+    reaches none
+{
+    transition a <= b {
+        true -> a,
+        false -> b
+    }
+}
+
+machine max_i64(
+    a: i64,
+    b: i64
+) -> i64
+    reaches none
+{
+    transition a >= b {
+        true -> a,
+        false -> b
+    }
+}
+
+public machine eval_math_op(
+    op: u8,
+    v0: i64,
+    v1: i64,
+    v2: i64
+) -> i64
+    reaches none
+{
+    let min01: i64 = min_i64(v0, v1);
+    let max01: i64 = max_i64(v0, v1);
+    let min12: i64 = min_i64(v1, v2);
+    let max12: i64 = max_i64(v1, v2);
+    let res: i64 = match op {
+        |calc|::MATH_MIN2 -> min01,
+        |calc|::MATH_MAX2 -> max01,
+        |calc|::MATH_MIN3 -> min_i64(min01, v2),
+        |calc|::MATH_MAX3 -> max_i64(max01, v2),
+        |calc|::MATH_CLAMP -> max_i64(v0, min12),
+        |calc|::MATH_MIN_OF_MAX -> min_i64(v0, max12),
+        _ -> v0
+    };
+    res
+}
+
+machine clamp_math_i64(
+    v: i64
+) -> i64
+    ensures result >= -1000000000000, result <= 1000000000000
+    reaches none
+{
+    transition {
+        v < -1000000000000 -> -1000000000000,
+        v > 1000000000000 -> 1000000000000,
+        _ -> v
+    }
+}
+
+machine resolve_axis_signed(
+    unit: u8,
+    val: i32,
+    pct_base: i64,
+    vw_base: i64,
+    vh_base: i64,
+    vmin_base: i64,
+    vmax_base: i64
+) -> i64
+    requires pct_base >= -2147483647, pct_base <= 2147483647, vw_base >= 0, vw_base <= 2147483647, vh_base >= 0, vh_base <= 2147483647, vmin_base >= 0, vmin_base <= 2147483647, vmax_base >= 0, vmax_base <= 2147483647
+    ensures result >= -100000000000, result <= 100000000000
+    reaches none
+{
+    let raw: i64 = match unit {
+        |calc|::UNIT_PCT -> (pct_base * (val as i64)) / 100000000,
+        |calc|::UNIT_VW -> (vw_base * (val as i64)) / 100000000,
+        |calc|::UNIT_VH -> (vh_base * (val as i64)) / 100000000,
+        |calc|::UNIT_VMIN -> (vmin_base * (val as i64)) / 100000000,
+        |calc|::UNIT_VMAX -> (vmax_base * (val as i64)) / 100000000,
+        _ -> 0
+    };
+    raw
+}
+
+machine resolve_term_signed(
+    term: |calc|::MathTerm,
+    pct_base: i64,
+    vw_base: i64,
+    vh_base: i64,
+    vmin_base: i64,
+    vmax_base: i64
+) -> i64
+    requires pct_base >= -2147483647, pct_base <= 2147483647, vw_base >= 0, vw_base <= 2147483647, vh_base >= 0, vh_base <= 2147483647, vmin_base >= 0, vmin_base <= 2147483647, vmax_base >= 0, vmax_base <= 2147483647
+    ensures result >= -1000000000000, result <= 1000000000000
+    reaches none
+{
+    let a: i64 = resolve_axis_signed(term.unit_a, term.val_a, pct_base, vw_base, vh_base, vmin_base, vmax_base);
+    let b: i64 = resolve_axis_signed(term.unit_b, term.val_b, pct_base, vw_base, vh_base, vmin_base, vmax_base);
+    clamp_math_i64((term.px as i64) + a + b)
+}
+
+public machine resolve_math_signed(
+    op: u8,
+    t0: |calc|::MathTerm,
+    t1: |calc|::MathTerm,
+    t2: |calc|::MathTerm,
+    pct_base: i64,
+    vw_base: i64,
+    vh_base: i64,
+    vmin_base: i64,
+    vmax_base: i64
+) -> i64
+    requires pct_base >= -2147483647, pct_base <= 2147483647, vw_base >= 0, vw_base <= 2147483647, vh_base >= 0, vh_base <= 2147483647, vmin_base >= 0, vmin_base <= 2147483647, vmax_base >= 0, vmax_base <= 2147483647
+    ensures result >= -1000000000000, result <= 1000000000000
+    reaches none
+{
+    let v0: i64 = resolve_term_signed(t0, pct_base, vw_base, vh_base, vmin_base, vmax_base);
+    let v1: i64 = resolve_term_signed(t1, pct_base, vw_base, vh_base, vmin_base, vmax_base);
+    let v2: i64 = resolve_term_signed(t2, pct_base, vw_base, vh_base, vmin_base, vmax_base);
+    clamp_math_i64(eval_math_op(op, v0, v1, v2))
+}
+
+machine min_f64(
+    left: f64,
+    right: f64
+) -> f64
+    reaches none
+{
+    transition left <= right {
+        true -> left,
+        false -> right
+    }
+}
+
+machine max_f64(
+    left: f64,
+    right: f64
+) -> f64
+    reaches none
+{
+    transition left >= right {
+        true -> left,
+        false -> right
+    }
+}
+
+machine resolve_axis_f64(
+    unit: u8,
+    val: i32,
+    basis: f64,
+    vw: f64,
+    vh: f64,
+    vmin: f64,
+    vmax: f64
+) -> f64
+    reaches none
+{
+    let scale: f64 = |float_operations|::F64::from_i32(val) / 100000000.0f64;
+    let res: f64 = match unit {
+        |calc|::UNIT_PCT -> basis * scale,
+        |calc|::UNIT_VW -> vw * scale,
+        |calc|::UNIT_VH -> vh * scale,
+        |calc|::UNIT_VMIN -> vmin * scale,
+        |calc|::UNIT_VMAX -> vmax * scale,
+        _ -> 0.0f64
+    };
+    res
+}
+
+machine resolve_term_f64(
+    term: |calc|::MathTerm,
+    basis: f64,
+    px_scale: f64,
+    vw: f64,
+    vh: f64,
+    vmin: f64,
+    vmax: f64
+) -> f64
+    reaches none
+{
+    let base: f64 = (|float_operations|::F64::from_i32(term.px) / 64.0f64) * px_scale;
+    let a: f64 = resolve_axis_f64(term.unit_a, term.val_a, basis, vw, vh, vmin, vmax);
+    let b: f64 = resolve_axis_f64(term.unit_b, term.val_b, basis, vw, vh, vmin, vmax);
+    base + a + b
+}
+
+public machine resolve_math_f64(
+    op: u8,
+    t0: |calc|::MathTerm,
+    t1: |calc|::MathTerm,
+    t2: |calc|::MathTerm,
+    basis: f64,
+    px_scale: f64,
+    vw: f64,
+    vh: f64
+) -> f64
+    reaches none
+{
+    let vmin: f64 = min_f64(vw, vh);
+    let vmax: f64 = max_f64(vw, vh);
+    let v0: f64 = resolve_term_f64(t0, basis, px_scale, vw, vh, vmin, vmax);
+    let v1: f64 = resolve_term_f64(t1, basis, px_scale, vw, vh, vmin, vmax);
+    let v2: f64 = resolve_term_f64(t2, basis, px_scale, vw, vh, vmin, vmax);
+    let min01: f64 = min_f64(v0, v1);
+    let max01: f64 = max_f64(v0, v1);
+    let min12: f64 = min_f64(v1, v2);
+    let max12: f64 = max_f64(v1, v2);
+    let res: f64 = match op {
+        |calc|::MATH_MIN2 -> min01,
+        |calc|::MATH_MAX2 -> max01,
+        |calc|::MATH_MIN3 -> min_f64(min01, v2),
+        |calc|::MATH_MAX3 -> max_f64(max01, v2),
+        |calc|::MATH_CLAMP -> max_f64(v0, min12),
+        |calc|::MATH_MIN_OF_MAX -> min_f64(v0, max12),
+        _ -> v0
+    };
+    res
 }
 
 public machine has_percent(
@@ -28,6 +306,7 @@ public machine has_percent(
     transition length {
         Length::Percent { millionths as _ } -> true,
         Length::Calc { pct,.. } -> pct != 0,
+        Length::Math { op, t0, t1, t2 } -> math_has_unit(op, t0, t1, t2, |calc|::UNIT_PCT),
         _ -> false
     }
 }
@@ -225,6 +504,84 @@ machine decimal(
     result
 }
 
+data TermPack [copy] {
+    ok: bool8;
+    term: |calc|::MathTerm;
+}
+
+machine push_term_axis(
+    pack: TermPack,
+    unit: u8,
+    val: i64
+) -> TermPack
+    reaches none
+{
+    let result: TermPack = match {
+        !pack.ok || val == 0 -> pack,
+        val < -MAX_CALC_REL || val > MAX_CALC_REL -> TermPack { ok: false, term: pack.term },
+        pack.term.unit_a == |calc|::UNIT_NONE -> {
+            mutable next: |calc|::MathTerm = pack.term;
+            next.unit_a = unit;
+            next.val_a = val as i32;
+            TermPack { ok: true, term: next }
+        },
+        pack.term.unit_b == |calc|::UNIT_NONE -> {
+            mutable next: |calc|::MathTerm = pack.term;
+            next.unit_b = unit;
+            next.val_b = val as i32;
+            TermPack { ok: true, term: next }
+        },
+        _ -> TermPack { ok: false, term: pack.term }
+    };
+    result
+}
+
+machine pack_math_term(
+    val: |calc|::CalcVal
+) -> TermPack
+    reaches none
+{
+    let empty: |calc|::MathTerm = |calc|::MathTerm {
+        px: 0,
+        val_a: 0,
+        val_b: 0,
+        unit_a: |calc|::UNIT_NONE,
+        unit_b: |calc|::UNIT_NONE
+    };
+    let max_px_i64: i64 = (MAX_PX as i64) * 64;
+    let result: TermPack = match val.px < -1000000000000 || val.px > 1000000000000 {
+        true -> TermPack { ok: false, term: empty },
+        false -> {
+            let q: i64 = val.px / 1000000;
+            let r: i64 = val.px % 1000000;
+            let px_units: i64 = q * 64 + (r * 64) / 1000000;
+            match px_units < -max_px_i64 || px_units > max_px_i64 {
+                true -> TermPack { ok: false, term: empty },
+                false -> {
+                    let base: TermPack = TermPack {
+                        ok: true,
+                        term: |calc|::MathTerm {
+                            px: px_units as i32,
+                            val_a: 0,
+                            val_b: 0,
+                            unit_a: |calc|::UNIT_NONE,
+                            unit_b: |calc|::UNIT_NONE
+                        }
+                    };
+                    let p1: TermPack = push_term_axis(base, |calc|::UNIT_PCT, val.pct);
+                    let p2: TermPack = push_term_axis(p1, |calc|::UNIT_VW, val.vw);
+                    let p3: TermPack = push_term_axis(p2, |calc|::UNIT_VH, val.vh);
+                    let p4: TermPack = push_term_axis(p3, |calc|::UNIT_VMIN, val.vmin);
+                    let p5: TermPack = push_term_axis(p4, |calc|::UNIT_VMAX, val.vmax);
+                    let p6: TermPack = push_term_axis(p5, |calc|::UNIT_EM, val.em);
+                    push_term_axis(p6, |calc|::UNIT_REM, val.rem)
+                }
+            }
+        }
+    };
+    result
+}
+
 machine calc_to_specified(
     val: |calc|::CalcVal,
     clamp_negative_const: bool8
@@ -276,6 +633,77 @@ machine calc_to_specified(
     result
 }
 
+machine expr_to_specified(
+    expr: |calc|::CalcExpr,
+    clamp_negative_const: bool8,
+    preserve_signed_linear: bool8
+) -> Specified
+    reaches none
+{
+    let max_px_i64: i64 = (MAX_PX as i64) * 64;
+    let result: Specified = match expr.op == |calc|::MATH_LINEAR {
+        true ->
+            match preserve_signed_linear {
+                false -> calc_to_specified(expr.t0, clamp_negative_const),
+                true -> {
+                    let val: |calc|::CalcVal = expr.t0;
+                    match val.px < -1000000000000 || val.px > 1000000000000 {
+                        true -> Specified::Invalid,
+                        false -> {
+                            let q: i64 = val.px / 1000000;
+                            let r: i64 = val.px % 1000000;
+                            let px_units: i64 = q * 64 + (r * 64) / 1000000;
+                            match px_units >= -max_px_i64 && px_units <= max_px_i64 && val.pct >= -MAX_CALC_REL && val.pct <= MAX_CALC_REL && val.vw >= -MAX_CALC_REL
+                                    && val.vw <= MAX_CALC_REL && val.vh >= -MAX_CALC_REL && val.vh <= MAX_CALC_REL && val.vmin >= -MAX_CALC_REL
+                                    && val.vmin <= MAX_CALC_REL && val.vmax >= -MAX_CALC_REL && val.vmax <= MAX_CALC_REL && val.em >= -MAX_CALC_REL
+                                    && val.em <= MAX_CALC_REL && val.rem >= -MAX_CALC_REL && val.rem <= MAX_CALC_REL {
+                                true ->
+                                    Specified::Explicit {
+                                        length: Length::Calc {
+                                            px: px_units as i32,
+                                            pct: val.pct as i32,
+                                            vw: val.vw as i32,
+                                            vh: val.vh as i32,
+                                            vmin: val.vmin as i32,
+                                            vmax: val.vmax as i32,
+                                            em: val.em as i32,
+                                            rem: val.rem as i32
+                                        }
+                                    },
+                                false -> Specified::Invalid
+                            }
+                        }
+                    }
+                }
+            },
+        false -> {
+            let p0: TermPack = pack_math_term(expr.t0);
+            let p1: TermPack = pack_math_term(expr.t1);
+            let has3: bool8 = expr.op != |calc|::MATH_MIN2 && expr.op != |calc|::MATH_MAX2;
+            let p2: TermPack = match has3 {
+                true -> pack_math_term(expr.t2),
+                false -> TermPack {
+                        ok: true,
+                        term: |calc|::MathTerm {
+                            px: 0,
+                            val_a: 0,
+                            val_b: 0,
+                            unit_a: |calc|::UNIT_NONE,
+                            unit_b: |calc|::UNIT_NONE
+                        }
+                    }
+            };
+            match p0.ok && p1.ok && p2.ok {
+                true -> Specified::Explicit {
+                        length: Length::Math { op: expr.op, t0: p0.term, t1: p1.term, t2: p2.term }
+                    },
+                false -> Specified::Invalid
+            }
+        }
+    };
+    result
+}
+
 machine match_tail4(
     input: @[u8],
     word: @[u8]
@@ -314,10 +742,10 @@ machine numeric_mode(
 ) -> Specified
     reaches none
 {
-    let result: Specified = match |calc|::starts_with_calc(input, 0) {
+    let result: Specified = match |calc|::starts_with_math(input, 0) {
         true ->
             match |calc|::parse_length_calc(input) {
-                |calc|::ParseResult::Ready { val } -> calc_to_specified(val, clamp_negative_const),
+                |calc|::ParseResult::Ready { expr } -> expr_to_specified(expr, clamp_negative_const, false),
                 |calc|::ParseResult::Invalid -> Specified::Invalid
             },
         false -> {
@@ -544,39 +972,11 @@ public machine parse_signed_length(
 ) -> Specified
     reaches none
 {
-    let max_px_i64: i64 = (MAX_PX as i64) * 64;
     let result: Specified = match {
-        |calc|::starts_with_calc(input, 0) ->
+        |calc|::starts_with_math(input, 0) ->
             match |calc|::parse_length_calc(input) {
                 |calc|::ParseResult::Invalid -> Specified::Invalid,
-                |calc|::ParseResult::Ready { val } ->
-                    match val.px < -1000000000000 || val.px > 1000000000000 {
-                        true -> Specified::Invalid,
-                        false -> {
-                            let q: i64 = val.px / 1000000;
-                            let r: i64 = val.px % 1000000;
-                            let px_units: i64 = q * 64 + (r * 64) / 1000000;
-                            match px_units >= -max_px_i64 && px_units <= max_px_i64 && val.pct >= -MAX_CALC_REL && val.pct <= MAX_CALC_REL && val.vw >= -MAX_CALC_REL
-                                    && val.vw <= MAX_CALC_REL && val.vh >= -MAX_CALC_REL && val.vh <= MAX_CALC_REL && val.vmin >= -MAX_CALC_REL
-                                    && val.vmin <= MAX_CALC_REL && val.vmax >= -MAX_CALC_REL && val.vmax <= MAX_CALC_REL && val.em >= -MAX_CALC_REL
-                                    && val.em <= MAX_CALC_REL && val.rem >= -MAX_CALC_REL && val.rem <= MAX_CALC_REL {
-                                true ->
-                                    Specified::Explicit {
-                                        length: Length::Calc {
-                                            px: px_units as i32,
-                                            pct: val.pct as i32,
-                                            vw: val.vw as i32,
-                                            vh: val.vh as i32,
-                                            vmin: val.vmin as i32,
-                                            vmax: val.vmax as i32,
-                                            em: val.em as i32,
-                                            rem: val.rem as i32
-                                        }
-                                    },
-                                false -> Specified::Invalid
-                            }
-                        }
-                    }
+                |calc|::ParseResult::Ready { expr } -> expr_to_specified(expr, false, true)
             },
         input.length >= 2 && input[0] == 45 && input[1] != 43 && input[1] != 45 ->
             match numeric(@input[1..]) {
@@ -773,14 +1173,34 @@ machine numeric_border(
 ) -> Specified
     reaches none
 {
-    let result: Specified = match |calc|::starts_with_calc(input, 0) {
+    let result: Specified = match |calc|::starts_with_math(input, 0) {
         true ->
             match |calc|::parse_length_calc(input) {
-                |calc|::ParseResult::Ready { val } ->
-                    match {
-                        val.pct != 0 || val.vw != 0 || val.vh != 0 || val.vmin != 0 || val.vmax != 0 -> Specified::Invalid,
-                        val.em != 0 || val.rem != 0 -> calc_to_specified(val, true),
-                        _ -> snap_border_micro(val.px)
+                |calc|::ParseResult::Ready { expr } ->
+                    match expr.op == |calc|::MATH_LINEAR {
+                        true -> {
+                            let val: |calc|::CalcVal = expr.t0;
+                            match {
+                                val.pct != 0 || val.vw != 0 || val.vh != 0 || val.vmin != 0 || val.vmax != 0 -> Specified::Invalid,
+                                val.em != 0 || val.rem != 0 -> calc_to_specified(val, true),
+                                _ -> snap_border_micro(val.px)
+                            }
+                        },
+                        false -> {
+                            let spec: Specified = expr_to_specified(expr, true, false);
+                            match spec {
+                                Specified::Explicit { length } ->
+                                    match length {
+                                        Length::Math { op, t0, t1, t2 } ->
+                                            match math_has_non_font_rel(op, t0, t1, t2) {
+                                                true -> Specified::Invalid,
+                                                false -> spec
+                                            },
+                                        _ -> Specified::Invalid
+                                    },
+                                _ -> Specified::Invalid
+                            }
+                        }
                     },
                 |calc|::ParseResult::Invalid -> Specified::Invalid
             },
@@ -1172,6 +1592,136 @@ machine scale_signed_percent_of_font(
     fs * q + (fs * r) / 100000000
 }
 
+machine resolve_axis_font(
+    unit: u8,
+    val: i32,
+    font_size: u32,
+    root_font_size: u32,
+    pct_is_font: bool8
+) -> i64
+    ensures result >= -20000000000000, result <= 20000000000000
+    reaches none
+{
+    transition {
+        unit == |calc|::UNIT_EM -> scale_signed_font_units(font_size, val),
+        unit == |calc|::UNIT_REM -> scale_signed_font_units(root_font_size, val),
+        pct_is_font && unit == |calc|::UNIT_PCT -> scale_signed_percent_of_font(font_size, val),
+        _ -> 0
+    }
+}
+
+machine resolve_term_font(
+    term: |calc|::MathTerm,
+    font_size: u32,
+    root_font_size: u32
+) -> |calc|::MathTerm
+    reaches none
+{
+    let max_px_i64: i64 = (MAX_PX as i64) * 64;
+    let a_font: bool8 = term.unit_a == |calc|::UNIT_EM || term.unit_a == |calc|::UNIT_REM;
+    let b_font: bool8 = term.unit_b == |calc|::UNIT_EM || term.unit_b == |calc|::UNIT_REM;
+    let total_px: i64 = (term.px as i64) + resolve_axis_font(term.unit_a, term.val_a, font_size, root_font_size, false) + resolve_axis_font(
+        term.unit_b,
+        term.val_b,
+        font_size,
+        root_font_size,
+        false
+    );
+    let clamped_px: i32 = match {
+        total_px < -max_px_i64 -> -(MAX_PX as i32) * 64,
+        total_px > max_px_i64 -> (MAX_PX as i32) * 64,
+        _ -> total_px as i32
+    };
+    let next_ua: u8 = match a_font {
+        true -> |calc|::UNIT_NONE,
+        false -> term.unit_a
+    };
+    let next_va: i32 = match a_font {
+        true -> 0,
+        false -> term.val_a
+    };
+    let next_ub: u8 = match b_font {
+        true -> |calc|::UNIT_NONE,
+        false -> term.unit_b
+    };
+    let next_vb: i32 = match b_font {
+        true -> 0,
+        false -> term.val_b
+    };
+    |calc|::MathTerm {
+        px: clamped_px,
+        val_a: next_va,
+        val_b: next_vb,
+        unit_a: next_ua,
+        unit_b: next_ub
+    }
+}
+
+machine resolve_term_font_pct_px(
+    term: |calc|::MathTerm,
+    font_size: u32,
+    root_font_size: u32
+) -> i64
+    reaches none
+{
+    (term.px as i64) + resolve_axis_font(term.unit_a, term.val_a, font_size, root_font_size, true) + resolve_axis_font(
+        term.unit_b,
+        term.val_b,
+        font_size,
+        root_font_size,
+        true
+    )
+}
+
+machine resolve_math_font(
+    op: u8,
+    t0: |calc|::MathTerm,
+    t1: |calc|::MathTerm,
+    t2: |calc|::MathTerm,
+    font_size: u32,
+    root_font_size: u32,
+    clamp_neg: bool8
+) -> Length
+    reaches none
+{
+    let max_px_i64: i64 = (MAX_PX as i64) * 64;
+    let r0: |calc|::MathTerm = resolve_term_font(t0, font_size, root_font_size);
+    let r1: |calc|::MathTerm = resolve_term_font(t1, font_size, root_font_size);
+    let r2: |calc|::MathTerm = resolve_term_font(t2, font_size, root_font_size);
+    let result: Length = match !math_has_non_font_rel(op, r0, r1, r2) {
+        true -> {
+            let total_px: i64 = eval_math_op(op, r0.px as i64, r1.px as i64, r2.px as i64);
+            match clamp_neg {
+                true ->
+                    match {
+                        total_px <= 0 -> Length::Fixed { units: 0 },
+                        total_px >= max_px_i64 -> Length::Fixed { units: MAX_PX * 64 },
+                        _ -> Length::Fixed { units: total_px as u32 }
+                    },
+                false -> {
+                    let clamped_px: i32 = match {
+                        total_px < -max_px_i64 -> -(MAX_PX as i32) * 64,
+                        total_px > max_px_i64 -> (MAX_PX as i32) * 64,
+                        _ -> total_px as i32
+                    };
+                    Length::Calc {
+                        px: clamped_px,
+                        pct: 0,
+                        vw: 0,
+                        vh: 0,
+                        vmin: 0,
+                        vmax: 0,
+                        em: 0,
+                        rem: 0
+                    }
+                }
+            }
+        },
+        false -> Length::Math { op: op, t0: r0, t1: r1, t2: r2 }
+    };
+    result
+}
+
 // Resolve em and rem font-relative units into px (1/64 CSS pixel) at computed-value time.
 public machine resolve_font_units(
     length: Length,
@@ -1217,6 +1767,11 @@ public machine resolve_font_units(
                     }
                 }
             },
+        Length::Math { op, t0, t1, t2 } ->
+            match !math_has_font(op, t0, t1, t2) {
+                true -> length,
+                false -> resolve_math_font(op, t0, t1, t2, font_size, root_font_size, true)
+            },
         _ -> length
     };
     result
@@ -1256,6 +1811,11 @@ public machine resolve_signed_font_units(
                     }
                 }
             },
+        Length::Math { op, t0, t1, t2 } ->
+            match !math_has_font(op, t0, t1, t2) {
+                true -> length,
+                false -> resolve_math_font(op, t0, t1, t2, font_size, root_font_size, false)
+            },
         _ -> length
     };
     result
@@ -1276,6 +1836,16 @@ public machine is_negative_const_font_calc(
                 Length::Calc { px, pct, vw, vh, vmin, vmax, em, rem } ->
                     match (em != 0 || rem != 0) && pct == 0 && vw == 0 && vh == 0 && vmin == 0 && vmax == 0 {
                         true -> (px as i64) + scale_signed_font_units(font_size, em) + scale_signed_font_units(root_font_size, rem) < 0,
+                        false -> false
+                    },
+                Length::Math { op, t0, t1, t2 } ->
+                    match math_has_font(op, t0, t1, t2) && !math_has_non_font_rel(op, t0, t1, t2) {
+                        true -> {
+                            let r0: |calc|::MathTerm = resolve_term_font(t0, font_size, root_font_size);
+                            let r1: |calc|::MathTerm = resolve_term_font(t1, font_size, root_font_size);
+                            let r2: |calc|::MathTerm = resolve_term_font(t2, font_size, root_font_size);
+                            eval_math_op(op, r0.px as i64, r1.px as i64, r2.px as i64) < 0
+                        },
                         false -> false
                     },
                 _ -> false
@@ -1330,6 +1900,12 @@ public machine resolve_border_width_font(
                             let total_px: i64 = (px as i64) + scale_signed_font_units(font_size, em) + scale_signed_font_units(root_font_size, rem);
                             snap_border_units(total_px, false)
                         },
+                        Length::Math { op, t0, t1, t2 } -> {
+                            let r0: |calc|::MathTerm = resolve_term_font(t0, font_size, root_font_size);
+                            let r1: |calc|::MathTerm = resolve_term_font(t1, font_size, root_font_size);
+                            let r2: |calc|::MathTerm = resolve_term_font(t2, font_size, root_font_size);
+                            snap_border_units(eval_math_op(op, r0.px as i64, r1.px as i64, r2.px as i64), false)
+                        },
                         _ -> 192
                     },
                 Specified::Inherit -> parent,
@@ -1375,6 +1951,11 @@ public machine parse_outline_offset(
                                 true -> Specified::Invalid,
                                 false -> parsed
                             },
+                        Length::Math { op, t0, t1, t2 } ->
+                            match math_has_non_font_rel(op, t0, t1, t2) {
+                                true -> Specified::Invalid,
+                                false -> parsed
+                            },
                         _ -> Specified::Invalid
                     },
                 _ -> Specified::Invalid
@@ -1415,6 +1996,11 @@ public machine parse_text_spacing(
                         Length::Percent { millionths as _ } -> Specified::Invalid,
                         Length::Calc { px as _, pct, vw as _, vh as _, vmin as _, vmax as _, em as _, rem as _ } ->
                             match pct != 0 {
+                                true -> Specified::Invalid,
+                                false -> parsed
+                            },
+                        Length::Math { op, t0, t1, t2 } ->
+                            match math_has_unit(op, t0, t1, t2, |calc|::UNIT_PCT) {
                                 true -> Specified::Invalid,
                                 false -> parsed
                             },
@@ -1484,6 +2070,12 @@ public machine resolve_outline_offset_font(
                 Length::Rem { millionths } -> scale_font_units(root_font_size, millionths) as i64,
                 Length::Calc { px, pct as _, vw as _, vh as _, vmin as _, vmax as _, em, rem } ->
                     (px as i64) + scale_signed_font_units(font_size, em) + scale_signed_font_units(root_font_size, rem),
+                Length::Math { op, t0, t1, t2 } -> {
+                    let r0: |calc|::MathTerm = resolve_term_font(t0, font_size, root_font_size);
+                    let r1: |calc|::MathTerm = resolve_term_font(t1, font_size, root_font_size);
+                    let r2: |calc|::MathTerm = resolve_term_font(t2, font_size, root_font_size);
+                    eval_math_op(op, r0.px as i64, r1.px as i64, r2.px as i64)
+                },
                 _ -> 0
             }
     };
@@ -1511,6 +2103,11 @@ machine numeric_font_size(
                 Length::Vmax { millionths as _ } -> Specified::Invalid,
                 Length::Calc { vw, vh, vmin, vmax,.. } ->
                     match vw != 0 || vh != 0 || vmin != 0 || vmax != 0 {
+                        true -> Specified::Invalid,
+                        false -> parsed
+                    },
+                Length::Math { op, t0, t1, t2 } ->
+                    match math_has_viewport(op, t0, t1, t2) {
                         true -> Specified::Invalid,
                         false -> parsed
                     },
@@ -1590,6 +2187,17 @@ public machine resolve_font_size(
                         _ -> total_px as u32
                     }
                 },
+                Length::Math { op, t0, t1, t2 } -> {
+                    let v0: i64 = resolve_term_font_pct_px(t0, parent_font_size, root_font_size);
+                    let v1: i64 = resolve_term_font_pct_px(t1, parent_font_size, root_font_size);
+                    let v2: i64 = resolve_term_font_pct_px(t2, parent_font_size, root_font_size);
+                    let total_px: i64 = eval_math_op(op, v0, v1, v2);
+                    match {
+                        total_px <= 0 -> 0,
+                        total_px >= max_px_i64 -> MAX_PX * 64,
+                        _ -> total_px as u32
+                    }
+                },
                 _ -> parent_font_size
             }
     };
@@ -1616,6 +2224,11 @@ public machine parse_signed_font_length_pct(
                         true -> Specified::Invalid,
                         false -> parsed
                     },
+                Length::Math { op, t0, t1, t2 } ->
+                    match math_has_viewport(op, t0, t1, t2) {
+                        true -> Specified::Invalid,
+                        false -> parsed
+                    },
                 _ -> parsed
             },
         _ -> Specified::Invalid
@@ -1639,6 +2252,12 @@ public machine resolve_signed_font_length_pct(
         Length::Rem { millionths } -> scale_font_units(root_font_size, millionths) as i64,
         Length::Calc { px, pct, vw as _, vh as _, vmin as _, vmax as _, em, rem } ->
             (px as i64) + scale_signed_percent_of_font(font_size, pct) + scale_signed_font_units(font_size, em) + scale_signed_font_units(root_font_size, rem),
+        Length::Math { op, t0, t1, t2 } -> {
+            let v0: i64 = resolve_term_font_pct_px(t0, font_size, root_font_size);
+            let v1: i64 = resolve_term_font_pct_px(t1, font_size, root_font_size);
+            let v2: i64 = resolve_term_font_pct_px(t2, font_size, root_font_size);
+            eval_math_op(op, v0, v1, v2)
+        },
         _ -> 0
     };
     let clamped: i32 = match {
