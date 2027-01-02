@@ -796,7 +796,7 @@ machine is_stmt_completable(
     reaches none
 {
     let is_non_const_bound: bool8 = match phase {
-        |grammar|::Phase::Bound { kind } -> !(kind in |grammar|::DeclKind::Const),
+        |grammar|::Phase::Bound { kind } -> !|grammar|::requires_initializer(kind),
         _ -> false
     };
     is_expr_complete(phase) || (phase in |grammar|::Phase::DoEnd) || (phase in |grammar|::Phase::JumpEnd) || (phase in |grammar|::Phase::Yield)
@@ -1003,6 +1003,93 @@ machine check_label_start(
     res
 }
 
+data UsingLookahead [copy] {
+    case None;
+    case Using;
+    case AwaitUsing;
+}
+
+// Look ahead past contextual `using` or `await using` to distinguish an Explicit
+// Resource Management declaration (or invalid destructuring head) from an
+// identifier reference or `for (using of ...)` loop.
+machine peek_using_after<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
+    input: @[u8],
+    after_using: u64,
+    strict: bool8,
+    in_for_init: bool8
+) -> bool8
+    requires after_using <= input.length
+    reaches none
+{
+    let t1: |lex|::Token = |lex|::scan_with::<Read, Check>(input, after_using, |trivia|::Goal::Script, |punct|::Goal::Div, strict);
+    let r1: @[u8] = @input[t1.start..t1.next];
+    let is_decl: bool8 = match t1.line {
+        true -> false,
+        false ->
+            match {
+                r1 == "{" -> true,
+                r1 == "[" -> {
+                    let t2: |lex|::Token = |lex|::scan_with::<Read, Check>(input, t1.next, |trivia|::Goal::Script, |punct|::Goal::Div, strict);
+                    @input[t2.start..t2.next] == "]"
+                },
+                _ ->
+                    match t1.kind {
+                        |lex|::Kind::Identifier { escaped } ->
+                            match {
+                                !escaped && (r1 == "in" || r1 == "instanceof") -> false,
+                                in_for_init && !escaped && r1 == "of" -> {
+                                    let t2: |lex|::Token = |lex|::scan_with::<Read, Check>(input, t1.next, |trivia|::Goal::Script, |punct|::Goal::Div, strict);
+                                    let r2: @[u8] = @input[t2.start..t2.next];
+                                    let t2_unescaped_of: bool8 = match t2.kind {
+                                        |lex|::Kind::Identifier { escaped as esc2 } -> !esc2 && r2 == "of",
+                                        _ -> false
+                                    };
+                                    r2 == "=" || t2_unescaped_of
+                                },
+                                _ -> true
+                            },
+                        _ -> false
+                    }
+            }
+    };
+    is_decl
+}
+
+machine peek_using<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
+    input: @[u8],
+    token: |lex|::Token,
+    raw: @[u8],
+    strict: bool8,
+    in_for_init: bool8
+) -> UsingLookahead
+    requires token.next <= input.length
+    reaches none
+{
+    let is_unescaped: bool8 = match token.kind {
+        |lex|::Kind::Identifier { escaped } -> !escaped,
+        _ -> false
+    };
+    let head: UsingLookahead = match {
+        !is_unescaped -> UsingLookahead::None,
+        raw == "using" ->
+            match peek_using_after::<Read,
+        Check>(input, token.next, strict, in_for_init) { true -> UsingLookahead::Using, false -> UsingLookahead::None }, raw == "await" -> {
+            let t1: |lex|::Token = |lex|::scan_with::<Read, Check>(input, token.next, |trivia|::Goal::Script, |punct|::Goal::Div, strict);
+            let r1: @[u8] = @input[t1.start..t1.next];
+            let t1_is_using: bool8 = !t1.line && match t1.kind {
+                |lex|::Kind::Identifier { escaped } -> !escaped && r1 == "using",
+                _ -> false
+            };
+            match t1_is_using && peek_using_after::<Read, Check>(input, t1.next, strict, in_for_init) {
+                true -> UsingLookahead::AwaitUsing,
+                false -> UsingLookahead::None
+            }
+        },
+        _ -> UsingLookahead::None
+    };
+    head
+}
+
 // 0 = ok non-iteration statement, 1 = ok iteration statement, 2 = invalid (forbidden decl or premature end).
 machine check_label_body<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
     input: @[u8],
@@ -1020,9 +1107,10 @@ machine check_label_body<const Read: |lex|::NameReader, const Check: |names|::Lo
         |lex|::Kind::Identifier { escaped } -> !escaped,
         _ -> false
     };
-    let forbidden: bool8 = premature || (is_unescaped_ident && (raw == "const" || raw == "class" || (effective_strict && raw == "let") || (raw == "function"
-        && (effective_strict || in_non_label_single || peek_is_star::<Read, Check>(input, token.next, effective_strict))))) || (arrow_head in |grammar|::ArrowHead::AsyncFunction)
-        || (arrow_head in |grammar|::ArrowHead::AsyncGen);
+    let using_decl: bool8 = !(peek_using::<Read, Check>(input, token, raw, effective_strict, false) in UsingLookahead::None);
+    let forbidden: bool8 = premature || using_decl || (is_unescaped_ident && (raw == "const" || raw == "class" || (effective_strict && raw == "let")
+        || (raw == "function" && (effective_strict || in_non_label_single || peek_is_star::<Read, Check>(input, token.next, effective_strict)))))
+        || (arrow_head in |grammar|::ArrowHead::AsyncFunction) || (arrow_head in |grammar|::ArrowHead::AsyncGen);
     let is_iter: bool8 = !forbidden && is_unescaped_ident && (raw == "while" || raw == "do" || raw == "for");
     let res: u8 = match {
         forbidden -> 2,
@@ -1155,10 +1243,27 @@ machine step_with_labels<const Read: |lex|::NameReader, const Check: |names|::Lo
         true -> |grammar|::Phase::Statement,
         false -> step_phase
     };
+    let using_head: UsingLookahead = match label_start.status == 0 && label_body_dec != 2 && ((grammar_phase in |grammar|::Phase::Statement) || (grammar_phase in |grammar|::Phase::ForInit)) {
+        true -> peek_using::<Read,
+        Check>(input, token, raw, effective_strict, grammar_phase in |grammar|::Phase::ForInit), false -> UsingLookahead::None
+    };
+    let using_in_stmt_allowed: bool8 = step_nesting.blocks > 0 && !step_in_switch_body && !|delimiters|::at_single_stmt(stack, step_nesting);
     let action: |grammar|::Action = match {
         label_start.status == 1 -> |grammar|::Action::Advance { phase: |grammar|::Phase::LabelColon },
         label_start.status == 2 || label_body_dec == 2 -> |grammar|::Action::Invalid,
         label_start.status == 3 -> |grammar|::Action::Unsupported,
+        using_head in UsingLookahead::Using ->
+            match (grammar_phase in |grammar|::Phase::ForInit) || using_in_stmt_allowed {
+                true -> |grammar|::Action::Advance {
+                        phase: |grammar|::Phase::Binding { kind: |grammar|::DeclKind::Using }
+                    },
+                false -> |grammar|::Action::Invalid
+            },
+        using_head in UsingLookahead::AwaitUsing ->
+            match step_allow_await_expr && ((grammar_phase in |grammar|::Phase::ForInit) || using_in_stmt_allowed) {
+                true -> |grammar|::Action::Advance { phase: |grammar|::Phase::AwaitUsingKeyword },
+                false -> |grammar|::Action::Invalid
+            },
         _ -> |grammar|::step::<Resolve,
         Decode, Properties>(
             grammar_phase,
@@ -1269,7 +1374,8 @@ machine single_body_decision<const Read: |lex|::NameReader, const Check: |names|
         false -> 0,
         true -> {
             let is_loop_body: bool8 = (pre_phase in |grammar|::Phase::Do) || (pre_phase in |grammar|::Phase::WhileBody) || (pre_phase in |grammar|::Phase::ForBody);
-            let forbidden: bool8 = (pre_ident && (raw == "const" || raw == "class" || (effective_strict && raw == "let") || (raw == "function"
+            let using_decl: bool8 = !(peek_using::<Read, Check>(input, token, raw, effective_strict, false) in UsingLookahead::None);
+            let forbidden: bool8 = using_decl || (pre_ident && (raw == "const" || raw == "class" || (effective_strict && raw == "let") || (raw == "function"
                 && (is_loop_body || effective_strict || peek_is_star::<Read, Check>(input, token.next, effective_strict))))) || (arrow_head in |grammar|::ArrowHead::AsyncFunction)
                 || (arrow_head in |grammar|::ArrowHead::AsyncGen);
             match forbidden {

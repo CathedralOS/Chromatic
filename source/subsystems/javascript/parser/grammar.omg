@@ -13,6 +13,24 @@ public data DeclKind [copy] {
     case Var;
     case Let;
     case Const;
+    case Using;
+    case AwaitUsing;
+}
+
+public machine is_using_kind(
+    kind: DeclKind
+) -> bool8
+    reaches none
+{
+    (kind in DeclKind::Using) || (kind in DeclKind::AwaitUsing)
+}
+
+public machine requires_initializer(
+    kind: DeclKind
+) -> bool8
+    reaches none
+{
+    (kind in DeclKind::Const) || (kind in DeclKind::Using) || (kind in DeclKind::AwaitUsing)
 }
 
 public data PatKind [copy] {
@@ -108,6 +126,7 @@ public data Phase [copy] {
     case ArrowEnd;
     case Yield;
     case YieldStar;
+    case AwaitUsingKeyword;
     case Binding(kind: DeclKind);
     case Bound(kind: DeclKind);
     case BoundPattern(kind: DeclKind);
@@ -673,7 +692,9 @@ machine decl_to_pat(
     transition decl {
         DeclKind::Var -> PatKind::Var,
         DeclKind::Let -> PatKind::Let,
-        DeclKind::Const -> PatKind::Const
+        DeclKind::Const -> PatKind::Const,
+        DeclKind::Using -> PatKind::Const,
+        DeclKind::AwaitUsing -> PatKind::Const
     }
 }
 
@@ -1076,6 +1097,10 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         Enclosure::ForInit { kind,.. } -> kind in DeclKind::Var,
         _ -> false
     };
+    let for_init_is_using: bool8 = match enclosure {
+        Enclosure::ForInit { kind,.. } -> is_using_kind(kind),
+        _ -> false
+    };
     let for_init_multi: bool8 = match enclosure {
         Enclosure::ForInit { multi,.. } -> multi,
         _ -> false
@@ -1129,7 +1154,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
     let ops_active: bool8 = |operators|::active(operators, calls, keys, funcs);
     let allow_priv_in: bool8 = !for_init && !class_heritage && |operators|::allows_private_in(operators, calls, keys, funcs);
     let bound_const: bool8 = match phase {
-        Phase::Bound { kind } -> kind in DeclKind::Const,
+        Phase::Bound { kind } -> requires_initializer(kind),
         Phase::BoundPattern { kind as _ } -> true,
         _ -> false
     };
@@ -1149,6 +1174,11 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
     let operator: |operators|::Family = |operators|::classify(raw);
     let action: Action = match {
         phase_has_cover_init && !cover_init_consumed -> Action::Invalid,
+        phase in Phase::AwaitUsingKeyword ->
+            match !token.line && unescaped_ident && raw == "using" {
+                true -> Action::Advance { phase: Phase::Binding { kind: DeclKind::AwaitUsing } },
+                false -> Action::Invalid
+            },
         phase in Phase::PrivateIn ->
             match unescaped_ident && raw == "in" {
                 true -> operand(|operators|::extend_binary(operators, calls, keys, funcs, |operators|::Family::Binary, 7)),
@@ -2007,7 +2037,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
             match {
                 for_await_init && !is_of -> Action::Invalid,
                 (phase in Phase::Bound) || (phase in Phase::BoundPattern) ->
-                    match for_init_multi {
+                    match for_init_multi || (!is_of && for_init_is_using) {
                         true -> Action::Invalid,
                         false -> Action::Advance { phase: next_rhs }
                     },
@@ -2183,6 +2213,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
             match phase {
                 Phase::Binding { kind } ->
                     match {
+                        is_using_kind(kind) && (raw == "[" || raw == "{") -> Action::Invalid,
                         raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: decl_to_pat(kind) } },
                         raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: decl_to_pat(kind) } },
                         _ -> binding(kind, token.kind, raw, strict, forbid_yield, forbid_await)
@@ -2643,6 +2674,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         opt_chain && raw == "." -> Action::Advance { phase: Phase::OptionalDotProperty },
         complete && raw == "." -> Action::Advance { phase: Phase::Property },
         complete && raw == "(" -> Action::Advance { phase: Phase::Arguments },
+        complete && !token.line && (token.kind in |lex|::Kind::Identifier) -> Action::Invalid,
         complete && unescaped_ident && (raw == "else" || raw == "while") -> Action::Invalid,
         raw == "=>" -> Action::Invalid,
         (phase in Phase::Statement) && raw == "," -> Action::Invalid,
@@ -2677,7 +2709,7 @@ public machine separates(
     reaches none
 {
     let is_bound_const: bool8 = match phase {
-        Phase::Bound { kind } -> kind in DeclKind::Const,
+        Phase::Bound { kind } -> requires_initializer(kind),
         _ -> false
     };
     let sep: bool8 = match {
