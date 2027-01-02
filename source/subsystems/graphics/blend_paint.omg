@@ -1,0 +1,1095 @@
+use {omega}/language/core/float/float.omg as ieee;
+use {omega}/language/core/float/float_operations.omg;
+use subsystems/css/declarations.omg;
+use subsystems/layout/blocks.omg;
+use subsystems/graphics/clip_paint.omg;
+
+// Pure W3C CSS Compositing and Blending Level 1 engine.
+// Implements all 16 <blend-mode> operators (12 separable + 4 non-separable HSL)
+// and Porter-Duff source-over compositing for both opaque RGB8 backdrops and
+// isolated dual-backdrop (black + white) premultiplied RGBA8 groups.
+// Zero libm, deterministic across native and Psi.
+
+data RgbF64 [copy] {
+    r: f64;
+    g: f64;
+    b: f64;
+}
+
+data RgbU8 [copy] {
+    r: u8;
+    g: u8;
+    b: u8;
+}
+
+data RgbaU8 [copy] {
+    r: u8;
+    g: u8;
+    b: u8;
+    a: u8;
+}
+
+machine clamp_unit(
+    value: f64
+) -> f64
+    reaches none
+{
+    transition {
+        !(value > 0.0f64) -> 0.0f64,
+        value >= 1.0f64 -> 1.0f64,
+        _ -> value
+    }
+}
+
+machine round_unit_u8(
+    unit_value: f64
+) -> u8
+    reaches none
+{
+    let clamped: f64 = clamp_unit(unit_value);
+    let scaled: f64 = clamped * 255.0f64;
+    let byte_u32: u32 = match {
+        !(scaled > 0.0f64) -> 0u32,
+        scaled >= 254.5f64 -> 255u32,
+        _ -> {
+            let shifted: f64 = scaled + 0.5f64;
+            let bits: u64 = |ieee|::to_bits(shifted);
+            let exp: u64 = (bits >> 52u64) & 0x7ffu64;
+            match {
+                exp < 1023 -> 0u32,
+                exp >= 1031 -> 255u32,
+                _ -> {
+                    let mant: u64 = (bits & 0x000fffffffffffffu64) | 0x0010000000000000u64;
+                    let shift: u64 = 1075 - exp;
+                    let n: u64 = mant >> shift;
+                    match n > 255 {
+                        true -> 255u32,
+                        false -> n as u32
+                    }
+                }
+            }
+        }
+    };
+    byte_u32 as u8
+}
+
+machine min_f64(
+    left: f64,
+    right: f64
+) -> f64
+    reaches none
+{
+    transition left <= right {
+        true -> left,
+        false -> right
+    }
+}
+
+machine max_f64(
+    left: f64,
+    right: f64
+) -> f64
+    reaches none
+{
+    transition left >= right {
+        true -> left,
+        false -> right
+    }
+}
+
+machine abs_f64(
+    value: f64
+) -> f64
+    reaches none
+{
+    transition value < 0.0f64 {
+        true -> 0.0f64 - value,
+        false -> value
+    }
+}
+
+machine min_u32(
+    left: u32,
+    right: u32
+) -> u32
+    ensures result <= left, result <= right
+    reaches none
+{
+    transition left <= right {
+        true -> left,
+        false -> right
+    }
+}
+
+machine min_u8(
+    left: u8,
+    right: u8
+) -> u8
+    reaches none
+{
+    transition left <= right {
+        true -> left,
+        false -> right
+    }
+}
+
+machine hard_light_channel(
+    cb: f64,
+    cs: f64
+) -> f64
+    reaches none
+{
+    transition cs <= 0.5f64 {
+        true -> 2.0f64 * cb * cs,
+        false -> 1.0f64 - 2.0f64 * (1.0f64 - cb) * (1.0f64 - cs)
+    }
+}
+
+machine soft_light_channel(
+    cb: f64,
+    cs: f64
+) -> f64
+    reaches none
+{
+    let out: f64 = match cs <= 0.5f64 {
+        true -> cb - (1.0f64 - 2.0f64 * cs) * cb * (1.0f64 - cb),
+        false -> {
+            let d: f64 = match cb <= 0.25f64 {
+                true -> ((16.0f64 * cb - 12.0f64) * cb + 4.0f64) * cb,
+                false -> |float_operations|::F64::square_root(cb)
+            };
+            cb + (2.0f64 * cs - 1.0f64) * (d - cb)
+        }
+    };
+    clamp_unit(out)
+}
+
+machine blend_separable_channel(
+    mode: |declarations|::BlendMode,
+    cb: f64,
+    cs: f64
+) -> f64
+    reaches none
+{
+    let out: f64 = match mode {
+        |declarations|::BlendMode::Normal -> cs,
+        |declarations|::BlendMode::Multiply -> cb * cs,
+        |declarations|::BlendMode::Screen -> cb + cs - cb * cs,
+        |declarations|::BlendMode::Overlay -> hard_light_channel(cs, cb),
+        |declarations|::BlendMode::Darken -> min_f64(cb, cs),
+        |declarations|::BlendMode::Lighten -> max_f64(cb, cs),
+        |declarations|::BlendMode::ColorDodge ->
+            match {
+                cb <= 0.0f64 -> 0.0f64,
+                cs >= 1.0f64 -> 1.0f64,
+                _ -> min_f64(1.0f64, cb / (1.0f64 - cs))
+            },
+        |declarations|::BlendMode::ColorBurn ->
+            match {
+                cb >= 1.0f64 -> 1.0f64,
+                cs <= 0.0f64 -> 0.0f64,
+                _ -> 1.0f64 - min_f64(1.0f64, (1.0f64 - cb) / cs)
+            },
+        |declarations|::BlendMode::HardLight -> hard_light_channel(cb, cs),
+        |declarations|::BlendMode::SoftLight -> soft_light_channel(cb, cs),
+        |declarations|::BlendMode::Difference -> abs_f64(cb - cs),
+        |declarations|::BlendMode::Exclusion -> cb + cs - 2.0f64 * cb * cs,
+        _ -> cs
+    };
+    out
+}
+
+// W3C Compositing and Blending Level 1 section 10.2 non-separable HSL helpers.
+machine lum_rgb(
+    color: RgbF64
+) -> f64
+    reaches none
+{
+    0.3f64 * color.r + 0.59f64 * color.g + 0.11f64 * color.b
+}
+
+machine sat_rgb(
+    color: RgbF64
+) -> f64
+    reaches none
+{
+    let lo: f64 = min_f64(color.r, min_f64(color.g, color.b));
+    let hi: f64 = max_f64(color.r, max_f64(color.g, color.b));
+    hi - lo
+}
+
+machine clip_color(
+    color: RgbF64
+) -> RgbF64
+    reaches none
+{
+    let l: f64 = lum_rgb(color);
+    let n: f64 = min_f64(color.r, min_f64(color.g, color.b));
+    let x: f64 = max_f64(color.r, max_f64(color.g, color.b));
+    let after_low: RgbF64 = match n < 0.0f64 && l > n {
+        true -> {
+            let denom: f64 = l - n;
+            RgbF64 {
+                r: l + ((color.r - l) * l) / denom,
+                g: l + ((color.g - l) * l) / denom,
+                b: l + ((color.b - l) * l) / denom
+            }
+        },
+        false -> color
+    };
+    let after_high: RgbF64 = match x > 1.0f64 && x > l {
+        true -> {
+            let denom: f64 = x - l;
+            let one_minus_l: f64 = 1.0f64 - l;
+            RgbF64 {
+                r: l + ((after_low.r - l) * one_minus_l) / denom,
+                g: l + ((after_low.g - l) * one_minus_l) / denom,
+                b: l + ((after_low.b - l) * one_minus_l) / denom
+            }
+        },
+        false -> after_low
+    };
+    RgbF64 {
+        r: clamp_unit(after_high.r),
+        g: clamp_unit(after_high.g),
+        b: clamp_unit(after_high.b)
+    }
+}
+
+machine set_lum(
+    color: RgbF64,
+    target_lum: f64
+) -> RgbF64
+    reaches none
+{
+    let delta: f64 = target_lum - lum_rgb(color);
+    clip_color(RgbF64 { r: color.r + delta, g: color.g + delta, b: color.b + delta })
+}
+
+machine set_sat_ordered(
+    c_min: f64,
+    c_mid: f64,
+    c_max: f64,
+    target_sat: f64
+) -> RgbF64
+    reaches none
+{
+    let out: RgbF64 = match c_max > c_min {
+        true -> RgbF64 {
+                r: 0.0f64,
+                g: ((c_mid - c_min) * target_sat) / (c_max - c_min),
+                b: target_sat
+            },
+        false -> RgbF64 { r: 0.0f64, g: 0.0f64, b: 0.0f64 }
+    };
+    out
+}
+
+machine set_sat(
+    color: RgbF64,
+    target_sat: f64
+) -> RgbF64
+    reaches none
+{
+    let r: f64 = color.r;
+    let g: f64 = color.g;
+    let b: f64 = color.b;
+    let result: RgbF64 = match {
+        r <= g && g <= b -> {
+            let s: RgbF64 = set_sat_ordered(r, g, b, target_sat);
+            RgbF64 { r: s.r, g: s.g, b: s.b }
+        },
+        r <= b && b <= g -> {
+            let s: RgbF64 = set_sat_ordered(r, b, g, target_sat);
+            RgbF64 { r: s.r, g: s.b, b: s.g }
+        },
+        g <= r && r <= b -> {
+            let s: RgbF64 = set_sat_ordered(g, r, b, target_sat);
+            RgbF64 { r: s.g, g: s.r, b: s.b }
+        },
+        g <= b && b <= r -> {
+            let s: RgbF64 = set_sat_ordered(g, b, r, target_sat);
+            RgbF64 { r: s.b, g: s.r, b: s.g }
+        },
+        b <= r && r <= g -> {
+            let s: RgbF64 = set_sat_ordered(b, r, g, target_sat);
+            RgbF64 { r: s.g, g: s.b, b: s.r }
+        },
+        _ -> {
+            let s: RgbF64 = set_sat_ordered(b, g, r, target_sat);
+            RgbF64 { r: s.b, g: s.g, b: s.r }
+        }
+    };
+    result
+}
+
+machine blend_rgb(
+    mode: |declarations|::BlendMode,
+    cb: RgbF64,
+    cs: RgbF64
+) -> RgbF64
+    reaches none
+{
+    let out: RgbF64 = match mode {
+        |declarations|::BlendMode::Hue -> set_lum(set_sat(cs, sat_rgb(cb)), lum_rgb(cb)),
+        |declarations|::BlendMode::Saturation -> set_lum(set_sat(cb, sat_rgb(cs)), lum_rgb(cb)),
+        |declarations|::BlendMode::Color -> set_lum(cs, lum_rgb(cb)),
+        |declarations|::BlendMode::Luminosity -> set_lum(cb, lum_rgb(cs)),
+        _ -> RgbF64 {
+                r: blend_separable_channel(mode, cb.r, cs.r),
+                g: blend_separable_channel(mode, cb.g, cs.g),
+                b: blend_separable_channel(mode, cb.b, cs.b)
+            }
+    };
+    out
+}
+
+// Composite premultiplied source (sr, sg, sb, sa) onto opaque backdrop (br, bg, bb).
+machine composite_pixel_opaque(
+    br: u8,
+    bg: u8,
+    bb: u8,
+    sr: u32,
+    sg: u32,
+    sb: u32,
+    sa: u32,
+    mode: |declarations|::BlendMode
+) -> RgbU8
+    requires sr <= 255, sg <= 255, sb <= 255, sa <= 255
+    reaches none
+{
+    let out: RgbU8 = match {
+        sa == 0u32 -> RgbU8 { r: br, g: bg, b: bb },
+        mode in |declarations|::BlendMode::Normal -> {
+            let inv: u32 = 255u32 - sa;
+            let r_raw: u32 = sr + ((br as u32) * inv + 127u32) / 255u32;
+            let g_raw: u32 = sg + ((bg as u32) * inv + 127u32) / 255u32;
+            let b_raw: u32 = sb + ((bb as u32) * inv + 127u32) / 255u32;
+            RgbU8 {
+                r: min_u32(r_raw, 255u32) as u8,
+                g: min_u32(g_raw, 255u32) as u8,
+                b: min_u32(b_raw, 255u32) as u8
+            }
+        },
+        _ -> {
+            let cb: RgbF64 = RgbF64 {
+                r: |float_operations|::F64::from_u32(br as u32) / 255.0f64,
+                g: |float_operations|::F64::from_u32(bg as u32) / 255.0f64,
+                b: |float_operations|::F64::from_u32(bb as u32) / 255.0f64
+            };
+            let as_f: f64 = |float_operations|::F64::from_u32(sa) / 255.0f64;
+            let cs: RgbF64 = match sa == 255u32 {
+                true ->
+                    RgbF64 {
+                        r: |float_operations|::F64::from_u32(sr) / 255.0f64,
+                        g: |float_operations|::F64::from_u32(sg) / 255.0f64,
+                        b: |float_operations|::F64::from_u32(sb) / 255.0f64
+                    },
+                false -> {
+                    let denom: f64 = |float_operations|::F64::from_u32(sa);
+                    RgbF64 {
+                        r: clamp_unit(|float_operations|::F64::from_u32(sr) / denom),
+                        g: clamp_unit(|float_operations|::F64::from_u32(sg) / denom),
+                        b: clamp_unit(|float_operations|::F64::from_u32(sb) / denom)
+                    }
+                }
+            };
+            let blended: RgbF64 = blend_rgb(mode, cb, cs);
+            let inv_f: f64 = 1.0f64 - as_f;
+            RgbU8 {
+                r: round_unit_u8(inv_f * cb.r + as_f * blended.r),
+                g: round_unit_u8(inv_f * cb.g + as_f * blended.g),
+                b: round_unit_u8(inv_f * cb.b + as_f * blended.b)
+            }
+        }
+    };
+    out
+}
+
+// Composite premultiplied source (sr, sg, sb, sa) onto premultiplied backdrop
+// (br, bg, bb, ba) per W3C Compositing and Blending Level 1 sections 5.1 & 9:
+//   ao = as + ab * (1 - as)
+//   Co * ao = as * (1 - ab) * Cs + as * ab * B(Cb, Cs) + (1 - as) * ab * Cb
+machine composite_pixel_dual(
+    br: u32,
+    bg: u32,
+    bb: u32,
+    ba: u32,
+    sr: u32,
+    sg: u32,
+    sb: u32,
+    sa: u32,
+    mode: |declarations|::BlendMode
+) -> RgbaU8
+    requires br <= 255, bg <= 255, bb <= 255, ba <= 255, sr <= 255, sg <= 255, sb <= 255, sa <= 255
+    reaches none
+{
+    let out: RgbaU8 = match {
+        sa == 0u32 -> RgbaU8 {
+                r: min_u32(br, ba) as u8,
+                g: min_u32(bg, ba) as u8,
+                b: min_u32(bb, ba) as u8,
+                a: ba as u8
+            },
+        ba == 0u32 -> RgbaU8 {
+                r: min_u32(sr, sa) as u8,
+                g: min_u32(sg, sa) as u8,
+                b: min_u32(sb, sa) as u8,
+                a: sa as u8
+            },
+        mode in |declarations|::BlendMode::Normal -> {
+            let inv: u32 = 255u32 - sa;
+            let oa: u32 = min_u32(sa + (ba * inv + 127u32) / 255u32, 255u32);
+            let or_u: u32 = min_u32(sr + (br * inv + 127u32) / 255u32, oa);
+            let og_u: u32 = min_u32(sg + (bg * inv + 127u32) / 255u32, oa);
+            let ob_u: u32 = min_u32(sb + (bb * inv + 127u32) / 255u32, oa);
+            RgbaU8 { r: or_u as u8, g: og_u as u8, b: ob_u as u8, a: oa as u8 }
+        },
+        _ -> {
+            let as_f: f64 = |float_operations|::F64::from_u32(sa) / 255.0f64;
+            let ab_f: f64 = |float_operations|::F64::from_u32(ba) / 255.0f64;
+            let denom_s: f64 = |float_operations|::F64::from_u32(sa);
+            let denom_b: f64 = |float_operations|::F64::from_u32(ba);
+            let cs: RgbF64 = RgbF64 {
+                r: clamp_unit(|float_operations|::F64::from_u32(sr) / denom_s),
+                g: clamp_unit(|float_operations|::F64::from_u32(sg) / denom_s),
+                b: clamp_unit(|float_operations|::F64::from_u32(sb) / denom_s)
+            };
+            let cb: RgbF64 = RgbF64 {
+                r: clamp_unit(|float_operations|::F64::from_u32(br) / denom_b),
+                g: clamp_unit(|float_operations|::F64::from_u32(bg) / denom_b),
+                b: clamp_unit(|float_operations|::F64::from_u32(bb) / denom_b)
+            };
+            let blended: RgbF64 = blend_rgb(mode, cb, cs);
+            let inv_as: f64 = 1.0f64 - as_f;
+            let inv_ab: f64 = 1.0f64 - ab_f;
+            let w_src: f64 = as_f * inv_ab;
+            let w_blend: f64 = as_f * ab_f;
+            let br_p: f64 = |float_operations|::F64::from_u32(br) / 255.0f64;
+            let bg_p: f64 = |float_operations|::F64::from_u32(bg) / 255.0f64;
+            let bb_p: f64 = |float_operations|::F64::from_u32(bb) / 255.0f64;
+            let oa: u8 = round_unit_u8(as_f + ab_f * inv_as);
+            let or_u: u8 = min_u8(round_unit_u8(w_src * cs.r + w_blend * blended.r + inv_as * br_p), oa);
+            let og_u: u8 = min_u8(round_unit_u8(w_src * cs.g + w_blend * blended.g + inv_as * bg_p), oa);
+            let ob_u: u8 = min_u8(round_unit_u8(w_src * cs.b + w_blend * blended.b + inv_as * bb_p), oa);
+            RgbaU8 { r: or_u, g: og_u, b: ob_u, a: oa }
+        }
+    };
+    out
+}
+
+machine recover_alpha_u32(
+    b_r: u32,
+    b_g: u32,
+    b_b: u32,
+    w_r: u32,
+    w_g: u32,
+    w_b: u32
+) -> u32
+    requires b_r <= 255, b_g <= 255, b_b <= 255, w_r <= 255, w_g <= 255, w_b <= 255
+    ensures result <= 255
+    reaches none
+{
+    let dr: u32 = match w_r >= b_r {
+        true -> w_r - b_r,
+        false -> 0u32
+    };
+    let dg: u32 = match w_g >= b_g {
+        true -> w_g - b_g,
+        false -> 0u32
+    };
+    let db: u32 = match w_b >= b_b {
+        true -> w_b - b_b,
+        false -> 0u32
+    };
+    let avg_diff: u32 = (dr + dg + db + 1u32) / 3u32;
+    let clamped: u32 = match avg_diff > 255u32 {
+        true -> 255u32,
+        false -> avg_diff
+    };
+    255u32 - clamped
+}
+
+machine scale_channel(
+    value: u32,
+    layer_alpha: u32
+) -> u32
+    requires value <= 255, layer_alpha <= 255
+    ensures result <= 255
+    reaches none
+{
+    transition layer_alpha == 255u32 {
+        true -> value,
+        false -> (value * layer_alpha + 127u32) / 255u32
+    }
+}
+
+machine layer_alpha_at(
+    prep: @|clip_paint|::PreparedClip,
+    use_clip: bool8,
+    opacity: u32,
+    col_x: u64,
+    row_y: u64
+) -> u32
+    requires opacity <= 255
+    ensures result <= 255
+    reaches none
+{
+    let cov: u32 = match use_clip {
+        true -> |clip_paint|::pixel_coverage(prep, col_x, row_y) as u32,
+        false -> 255u32
+    };
+    let out: u32 = match {
+        cov == 0u32 || opacity == 0u32 -> 0u32,
+        cov == 255u32 -> opacity,
+        opacity == 255u32 -> cov,
+        _ -> (cov * opacity + 127u32) / 255u32
+    };
+    out
+}
+
+machine copy_slice(
+    src: @[u8],
+    dst: @mutable [u8],
+    index: u64
+)
+    requires index <= src.length, src.length == dst.length
+    terminates by src.length - index
+    reaches none
+{
+    match index < src.length {
+        false -> {},
+        true -> {
+            dst[index] = src[index];
+        }
+    };
+    transition index < src.length {
+        false -> {},
+        true -> copy_slice(src, dst, index + 1)
+    }
+}
+
+machine composite_rgba_opaque_row(
+    pixels: @mutable [u8],
+    backdrop: @[u8],
+    rgba: @[u8],
+    prep: @|clip_paint|::PreparedClip,
+    use_clip: bool8,
+    opacity: u32,
+    mode: |declarations|::BlendMode,
+    width: u64,
+    row_y: u64,
+    col_x: u64,
+    stop_x: u64
+)
+    requires col_x <= stop_x, stop_x <= width, width <= 4096, row_y < 4096, opacity <= 255, pixels.length == backdrop.length
+    terminates by stop_x - col_x
+    reaches none
+{
+    match col_x < stop_x {
+        false -> {},
+        true -> {
+            let pix_idx: u64 = row_y * width + col_x;
+            let rgb_off: u64 = pix_idx * 3;
+            let rgba_off: u64 = pix_idx * 4;
+            match rgb_off <= pixels.length && pixels.length - rgb_off >= 3 && rgba_off <= rgba.length && rgba.length - rgba_off >= 4 {
+                true -> {
+                    let pa: u32 = rgba[rgba_off + 3] as u32;
+                    match pa == 0u32 {
+                        true -> {},
+                        false -> {
+                            let la: u32 = layer_alpha_at(prep, use_clip, opacity, col_x, row_y);
+                            match la == 0u32 {
+                                true -> {},
+                                false -> {
+                                    let sr: u32 = scale_channel(rgba[rgba_off] as u32, la);
+                                    let sg: u32 = scale_channel(rgba[rgba_off + 1] as u32, la);
+                                    let sb: u32 = scale_channel(rgba[rgba_off + 2] as u32, la);
+                                    let sa: u32 = scale_channel(pa, la);
+                                    let blended: RgbU8 = composite_pixel_opaque(
+                                        backdrop[rgb_off],
+                                        backdrop[rgb_off + 1],
+                                        backdrop[rgb_off + 2],
+                                        sr,
+                                        sg,
+                                        sb,
+                                        sa,
+                                        mode
+                                    );
+                                    pixels[rgb_off] = blended.r;
+                                    pixels[rgb_off + 1] = blended.g;
+                                    pixels[rgb_off + 2] = blended.b;
+                                }
+                            };
+                        }
+                    };
+                },
+                false -> {}
+            };
+        }
+    };
+    transition col_x < stop_x {
+        false -> {},
+        true -> composite_rgba_opaque_row(pixels, backdrop, rgba, prep, use_clip, opacity, mode, width, row_y, col_x + 1, stop_x)
+    }
+}
+
+public machine composite_rgba_onto_opaque(
+    pixels: @mutable [u8],
+    backdrop: @[u8],
+    rgba: @[u8],
+    prep: @|clip_paint|::PreparedClip,
+    use_clip: bool8,
+    opacity: u32,
+    mode: |declarations|::BlendMode,
+    width: u64,
+    row_y: u64,
+    stop_y: u64,
+    min_x: u64,
+    max_x: u64
+)
+    requires row_y <= stop_y, stop_y <= 4096, min_x <= max_x, max_x <= width, width <= 4096, opacity <= 255, pixels.length == backdrop.length
+    terminates by stop_y - row_y
+    reaches none
+{
+    match row_y < stop_y {
+        false -> {},
+        true -> {
+            composite_rgba_opaque_row(pixels, backdrop, rgba, prep, use_clip, opacity, mode, width, row_y, min_x, max_x);
+        }
+    };
+    transition row_y < stop_y {
+        false -> {},
+        true -> composite_rgba_onto_opaque(pixels, backdrop, rgba, prep, use_clip, opacity, mode, width, row_y + 1, stop_y, min_x, max_x)
+    }
+}
+
+machine composite_rgba_dual_row(
+    pixels: @mutable [u8],
+    parent_white: @mutable [u8],
+    backdrop_black: @[u8],
+    rgba: @[u8],
+    prep: @|clip_paint|::PreparedClip,
+    use_clip: bool8,
+    opacity: u32,
+    mode: |declarations|::BlendMode,
+    width: u64,
+    row_y: u64,
+    col_x: u64,
+    stop_x: u64
+)
+    requires col_x <= stop_x, stop_x <= width, width <= 4096, row_y < 4096, opacity <= 255, pixels.length == backdrop_black.length, pixels.length == parent_white.length
+    terminates by stop_x - col_x
+    reaches none
+{
+    match col_x < stop_x {
+        false -> {},
+        true -> {
+            let pix_idx: u64 = row_y * width + col_x;
+            let rgb_off: u64 = pix_idx * 3;
+            let rgba_off: u64 = pix_idx * 4;
+            match rgb_off <= pixels.length && pixels.length - rgb_off >= 3 && rgba_off <= rgba.length && rgba.length - rgba_off >= 4 {
+                true -> {
+                    let pa: u32 = rgba[rgba_off + 3] as u32;
+                    match pa == 0u32 {
+                        true -> {},
+                        false -> {
+                            let la: u32 = layer_alpha_at(prep, use_clip, opacity, col_x, row_y);
+                            match la == 0u32 {
+                                true -> {},
+                                false -> {
+                                    let sr: u32 = scale_channel(rgba[rgba_off] as u32, la);
+                                    let sg: u32 = scale_channel(rgba[rgba_off + 1] as u32, la);
+                                    let sb: u32 = scale_channel(rgba[rgba_off + 2] as u32, la);
+                                    let sa: u32 = scale_channel(pa, la);
+                                    let br: u32 = backdrop_black[rgb_off] as u32;
+                                    let bg: u32 = backdrop_black[rgb_off + 1] as u32;
+                                    let bb: u32 = backdrop_black[rgb_off + 2] as u32;
+                                    let bw_r: u32 = parent_white[rgb_off] as u32;
+                                    let bw_g: u32 = parent_white[rgb_off + 1] as u32;
+                                    let bw_b: u32 = parent_white[rgb_off + 2] as u32;
+                                    let ba: u32 = recover_alpha_u32(br, bg, bb, bw_r, bw_g, bw_b);
+                                    let blended: RgbaU8 = composite_pixel_dual(min_u32(br, ba), min_u32(bg, ba), min_u32(bb, ba), ba, sr, sg, sb, sa, mode);
+                                    let inv_oa: u32 = 255u32 - (blended.a as u32);
+                                    pixels[rgb_off] = blended.r;
+                                    pixels[rgb_off + 1] = blended.g;
+                                    pixels[rgb_off + 2] = blended.b;
+                                    parent_white[rgb_off] = min_u32((blended.r as u32) + inv_oa, 255u32) as u8;
+                                    parent_white[rgb_off + 1] = min_u32((blended.g as u32) + inv_oa, 255u32) as u8;
+                                    parent_white[rgb_off + 2] = min_u32((blended.b as u32) + inv_oa, 255u32) as u8;
+                                }
+                            };
+                        }
+                    };
+                },
+                false -> {}
+            };
+        }
+    };
+    transition col_x < stop_x {
+        false -> {},
+        true -> composite_rgba_dual_row(pixels, parent_white, backdrop_black, rgba, prep, use_clip, opacity, mode, width, row_y, col_x + 1, stop_x)
+    }
+}
+
+public machine composite_rgba_onto_dual(
+    pixels: @mutable [u8],
+    parent_white: @mutable [u8],
+    backdrop_black: @[u8],
+    rgba: @[u8],
+    prep: @|clip_paint|::PreparedClip,
+    use_clip: bool8,
+    opacity: u32,
+    mode: |declarations|::BlendMode,
+    width: u64,
+    row_y: u64,
+    stop_y: u64,
+    min_x: u64,
+    max_x: u64
+)
+    requires row_y <= stop_y, stop_y <= 4096, min_x <= max_x, max_x <= width, width <= 4096, opacity <= 255, pixels.length == backdrop_black.length, pixels.length == parent_white.length
+    terminates by stop_y - row_y
+    reaches none
+{
+    match row_y < stop_y {
+        false -> {},
+        true -> {
+            composite_rgba_dual_row(pixels, parent_white, backdrop_black, rgba, prep, use_clip, opacity, mode, width, row_y, min_x, max_x);
+        }
+    };
+    transition row_y < stop_y {
+        false -> {},
+        true -> composite_rgba_onto_dual(pixels, parent_white, backdrop_black, rgba, prep, use_clip, opacity, mode, width, row_y + 1, stop_y, min_x, max_x)
+    }
+}
+
+// Direct dual-backdrop -> opaque-backdrop blend pass (no RGBA scratch buffer needed
+// when filter is inactive).
+machine direct_opaque_row(
+    pixels: @mutable [u8],
+    child_white: @[u8],
+    backdrop: @[u8],
+    prep: @|clip_paint|::PreparedClip,
+    use_clip: bool8,
+    opacity: u32,
+    mode: |declarations|::BlendMode,
+    width: u64,
+    row_y: u64,
+    col_x: u64
+)
+    requires col_x <= width, width <= 4096, row_y < 4096, opacity <= 255, pixels.length == child_white.length, pixels.length == backdrop.length
+    terminates by width - col_x
+    reaches none
+{
+    match col_x < width {
+        false -> {},
+        true -> {
+            let off: u64 = (row_y * width + col_x) * 3;
+            match off <= pixels.length && pixels.length - off >= 3 {
+                true -> {
+                    let b_r: u32 = pixels[off] as u32;
+                    let b_g: u32 = pixels[off + 1] as u32;
+                    let b_b: u32 = pixels[off + 2] as u32;
+                    let w_r: u32 = child_white[off] as u32;
+                    let w_g: u32 = child_white[off + 1] as u32;
+                    let w_b: u32 = child_white[off + 2] as u32;
+                    let pa: u32 = recover_alpha_u32(b_r, b_g, b_b, w_r, w_g, w_b);
+                    match pa == 0u32 {
+                        true -> {
+                            pixels[off] = backdrop[off];
+                            pixels[off + 1] = backdrop[off + 1];
+                            pixels[off + 2] = backdrop[off + 2];
+                        },
+                        false -> {
+                            let la: u32 = layer_alpha_at(prep, use_clip, opacity, col_x, row_y);
+                            match la == 0u32 {
+                                true -> {
+                                    pixels[off] = backdrop[off];
+                                    pixels[off + 1] = backdrop[off + 1];
+                                    pixels[off + 2] = backdrop[off + 2];
+                                },
+                                false -> {
+                                    let pr: u32 = min_u32(b_r, pa);
+                                    let pg: u32 = min_u32(b_g, pa);
+                                    let pb: u32 = min_u32(b_b, pa);
+                                    let sr: u32 = scale_channel(pr, la);
+                                    let sg: u32 = scale_channel(pg, la);
+                                    let sb: u32 = scale_channel(pb, la);
+                                    let sa: u32 = scale_channel(pa, la);
+                                    let blended: RgbU8 = composite_pixel_opaque(backdrop[off], backdrop[off + 1], backdrop[off + 2], sr, sg, sb, sa, mode);
+                                    pixels[off] = blended.r;
+                                    pixels[off + 1] = blended.g;
+                                    pixels[off + 2] = blended.b;
+                                }
+                            };
+                        }
+                    };
+                },
+                false -> {}
+            };
+        }
+    };
+    transition col_x < width {
+        false -> {},
+        true -> direct_opaque_row(pixels, child_white, backdrop, prep, use_clip, opacity, mode, width, row_y, col_x + 1)
+    }
+}
+
+machine direct_opaque_rows(
+    pixels: @mutable [u8],
+    child_white: @[u8],
+    backdrop: @[u8],
+    prep: @|clip_paint|::PreparedClip,
+    use_clip: bool8,
+    opacity: u32,
+    mode: |declarations|::BlendMode,
+    width: u64,
+    height: u64,
+    row_y: u64
+)
+    requires row_y <= height, height <= 4096, width <= 4096, opacity <= 255, pixels.length == child_white.length, pixels.length == backdrop.length
+    terminates by height - row_y
+    reaches none
+{
+    match row_y < height {
+        false -> {},
+        true -> {
+            direct_opaque_row(pixels, child_white, backdrop, prep, use_clip, opacity, mode, width, row_y, 0);
+        }
+    };
+    transition row_y < height {
+        false -> {},
+        true -> direct_opaque_rows(pixels, child_white, backdrop, prep, use_clip, opacity, mode, width, height, row_y + 1)
+    }
+}
+
+// Direct dual-backdrop -> dual-backdrop blend pass (parent white and child white
+// live in disjoint slots of `white_slots`).
+machine direct_dual_row(
+    pixels: @mutable [u8],
+    white_slots: @mutable [u8],
+    parent_w_off: u64,
+    child_w_off: u64,
+    backdrop_black: @[u8],
+    prep: @|clip_paint|::PreparedClip,
+    use_clip: bool8,
+    opacity: u32,
+    mode: |declarations|::BlendMode,
+    width: u64,
+    row_y: u64,
+    col_x: u64
+)
+    requires col_x <= width, width <= 4096, row_y < 4096, opacity <= 255, pixels.length == backdrop_black.length, parent_w_off <= white_slots.length, child_w_off <= white_slots.length
+    terminates by width - col_x
+    reaches none
+{
+    match col_x < width {
+        false -> {},
+        true -> {
+            let off: u64 = (row_y * width + col_x) * 3;
+            match off <= pixels.length && pixels.length - off >= 3 && off <= white_slots.length - parent_w_off && off <= white_slots.length - child_w_off {
+                true -> {
+                    let pw_idx: u64 = parent_w_off + off;
+                    let cw_idx: u64 = child_w_off + off;
+                    match white_slots.length - pw_idx >= 3 && white_slots.length - cw_idx >= 3 {
+                        true -> {
+                            let b_r: u32 = pixels[off] as u32;
+                            let b_g: u32 = pixels[off + 1] as u32;
+                            let b_b: u32 = pixels[off + 2] as u32;
+                            let w_r: u32 = white_slots[cw_idx] as u32;
+                            let w_g: u32 = white_slots[cw_idx + 1] as u32;
+                            let w_b: u32 = white_slots[cw_idx + 2] as u32;
+                            let pa: u32 = recover_alpha_u32(b_r, b_g, b_b, w_r, w_g, w_b);
+                            match pa == 0u32 {
+                                true -> {
+                                    pixels[off] = backdrop_black[off];
+                                    pixels[off + 1] = backdrop_black[off + 1];
+                                    pixels[off + 2] = backdrop_black[off + 2];
+                                },
+                                false -> {
+                                    let la: u32 = layer_alpha_at(prep, use_clip, opacity, col_x, row_y);
+                                    match la == 0u32 {
+                                        true -> {
+                                            pixels[off] = backdrop_black[off];
+                                            pixels[off + 1] = backdrop_black[off + 1];
+                                            pixels[off + 2] = backdrop_black[off + 2];
+                                        },
+                                        false -> {
+                                            let pr: u32 = min_u32(b_r, pa);
+                                            let pg: u32 = min_u32(b_g, pa);
+                                            let pb: u32 = min_u32(b_b, pa);
+                                            let sr: u32 = scale_channel(pr, la);
+                                            let sg: u32 = scale_channel(pg, la);
+                                            let sb: u32 = scale_channel(pb, la);
+                                            let sa: u32 = scale_channel(pa, la);
+                                            let br: u32 = backdrop_black[off] as u32;
+                                            let bg: u32 = backdrop_black[off + 1] as u32;
+                                            let bb: u32 = backdrop_black[off + 2] as u32;
+                                            let bw_r: u32 = white_slots[pw_idx] as u32;
+                                            let bw_g: u32 = white_slots[pw_idx + 1] as u32;
+                                            let bw_b: u32 = white_slots[pw_idx + 2] as u32;
+                                            let ba: u32 = recover_alpha_u32(br, bg, bb, bw_r, bw_g, bw_b);
+                                            let blended: RgbaU8 = composite_pixel_dual(
+                                                min_u32(br, ba),
+                                                min_u32(bg, ba),
+                                                min_u32(bb, ba),
+                                                ba,
+                                                sr,
+                                                sg,
+                                                sb,
+                                                sa,
+                                                mode
+                                            );
+                                            let inv_oa: u32 = 255u32 - (blended.a as u32);
+                                            pixels[off] = blended.r;
+                                            pixels[off + 1] = blended.g;
+                                            pixels[off + 2] = blended.b;
+                                            white_slots[pw_idx] = min_u32((blended.r as u32) + inv_oa, 255u32) as u8;
+                                            white_slots[pw_idx + 1] = min_u32((blended.g as u32) + inv_oa, 255u32) as u8;
+                                            white_slots[pw_idx + 2] = min_u32((blended.b as u32) + inv_oa, 255u32) as u8;
+                                        }
+                                    };
+                                }
+                            };
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        }
+    };
+    transition col_x < width {
+        false -> {},
+        true -> direct_dual_row(pixels, white_slots, parent_w_off, child_w_off, backdrop_black, prep, use_clip, opacity, mode, width, row_y, col_x + 1)
+    }
+}
+
+machine direct_dual_rows(
+    pixels: @mutable [u8],
+    white_slots: @mutable [u8],
+    parent_w_off: u64,
+    child_w_off: u64,
+    backdrop_black: @[u8],
+    prep: @|clip_paint|::PreparedClip,
+    use_clip: bool8,
+    opacity: u32,
+    mode: |declarations|::BlendMode,
+    width: u64,
+    height: u64,
+    row_y: u64
+)
+    requires row_y <= height, height <= 4096, width <= 4096, opacity <= 255, pixels.length == backdrop_black.length, parent_w_off <= white_slots.length, child_w_off <= white_slots.length
+    terminates by height - row_y
+    reaches none
+{
+    match row_y < height {
+        false -> {},
+        true -> {
+            direct_dual_row(pixels, white_slots, parent_w_off, child_w_off, backdrop_black, prep, use_clip, opacity, mode, width, row_y, 0);
+        }
+    };
+    transition row_y < height {
+        false -> {},
+        true -> direct_dual_rows(pixels, white_slots, parent_w_off, child_w_off, backdrop_black, prep, use_clip, opacity, mode, width, height, row_y + 1)
+    }
+}
+
+public machine apply_blend_layer_opaque(
+    pixels: @mutable [u8],
+    child_white: @[u8],
+    backdrop: @[u8],
+    width: u64,
+    height: u64,
+    style: |declarations|::Style,
+    box: |blocks|::Box
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match width > 4096 || height > 4096 {
+        true -> false,
+        false -> {
+            let rgb_len: u64 = width * height * 3;
+            match {
+                pixels.length != rgb_len || child_white.length != rgb_len || backdrop.length != rgb_len -> false,
+                style.opacity == 0 -> {
+                    copy_slice(backdrop, pixels, 0);
+                    true
+                },
+                _ -> {
+                    let use_clip: bool8 = style.clip_path.active;
+                    let prep: |clip_paint|::PreparedClip = |clip_paint|::prepare_clip_path(style, box, width, height);
+                    match use_clip && prep.always_empty {
+                        true -> {
+                            copy_slice(backdrop, pixels, 0);
+                            true
+                        },
+                        false -> {
+                            direct_opaque_rows(pixels, child_white, backdrop, @prep, use_clip, style.opacity as u32, style.mix_blend_mode, width, height, 0);
+                            true
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+public machine apply_blend_layer_dual(
+    pixels: @mutable [u8],
+    white_slots: @mutable [u8],
+    parent_w_off: u64,
+    child_w_off: u64,
+    backdrop_black: @[u8],
+    width: u64,
+    height: u64,
+    style: |declarations|::Style,
+    box: |blocks|::Box
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match width > 4096 || height > 4096 {
+        true -> false,
+        false -> {
+            let rgb_len: u64 = width * height * 3;
+            match {
+                pixels.length != rgb_len || backdrop_black.length != rgb_len -> false,
+                parent_w_off > white_slots.length || white_slots.length - parent_w_off < rgb_len -> false,
+                child_w_off > white_slots.length || white_slots.length - child_w_off < rgb_len -> false,
+                style.opacity == 0 -> {
+                    copy_slice(backdrop_black, pixels, 0);
+                    true
+                },
+                _ -> {
+                    let use_clip: bool8 = style.clip_path.active;
+                    let prep: |clip_paint|::PreparedClip = |clip_paint|::prepare_clip_path(style, box, width, height);
+                    match use_clip && prep.always_empty {
+                        true -> {
+                            copy_slice(backdrop_black, pixels, 0);
+                            true
+                        },
+                        false -> {
+                            direct_dual_rows(
+                                pixels,
+                                white_slots,
+                                parent_w_off,
+                                child_w_off,
+                                backdrop_black,
+                                @prep,
+                                use_clip,
+                                style.opacity as u32,
+                                style.mix_blend_mode,
+                                width,
+                                height,
+                                0
+                            );
+                            true
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
