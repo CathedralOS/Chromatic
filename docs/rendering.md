@@ -6,14 +6,28 @@ Run these commands from the [project root](../README.md).
 
 The first CSS module parses single values independently of the DOM. It accepts
 the 148 named colors, 3, 4, 6 and 8 digit hex colors, `transparent`,
-`currentColor`, `inherit`, `initial` and `unset`. Keywords use ASCII case
-folding. Comments and whitespace can surround a token.
+`currentColor`, `inherit`, `initial` and `unset`, and CSS Color Level 4
+functional notations:
 
-Comma-separated `rgb()` and `rgba()` accept three decimal numbers or three
-percentages, plus optional alpha as a number or percentage. The parser
-clamps each channel, then rounds to the nearest byte with ties upward.
-Modern space-separated syntax, exponents, escapes, system colors and other
-functions remain open.
+- `rgb()` and `rgba()` in both legacy comma-separated syntax (three decimal
+  numbers or three percentages plus optional alpha, including scientific
+  notation) and modern space-separated syntax (mixed numbers, percentages, and
+  `none` with optional `/ alpha`).
+- `hsl()` and `hsla()` in both legacy comma-separated syntax (hue number or
+  `deg`/`rad`/`grad`/`turn` angle, percentage saturation and lightness,
+  optional alpha) and modern space-separated syntax (with number/percentage/
+  `none` components and `/ alpha`).
+- `hwb()`, `oklab()`, `oklch()`, `lab()`, `lch()`, and `color()` (`srgb`,
+  `srgb-linear`, `display-p3`, `a98-rgb`, `prophoto-rgb`, `rec2020`, `xyz`,
+  `xyz-d65`, `xyz-d50`) in modern space-separated syntax with optional
+  `/ alpha` and `none` components, converted to sRGB via exact rational-root
+  transfer functions and CSS Color 4 matrices in
+  [color_space.omg](../source/subsystems/css/color_space.omg).
+
+Keywords and function names use ASCII case folding. Comments and whitespace
+can surround tokens. Channels clamp to `[0, 255]` and round half-up.
+`color-mix()`, relative color syntax, `calc()` inside color channels, CSS
+escapes, and system colors remain open.
 
 ```sh
 omega build --build-dir build/tests/rgb --profile rgb tests/omega/build.omg </dev/null
@@ -31,8 +45,8 @@ python3 -m tests.css.colors
 The [runner](../tests/css/colors.py) reads 685 data rows from five pinned CSS Color
 WPT files without executing their scripts. It checks validity and sRGB bytes
 on native and Psi. The computed-value examples use the same red parent color
-as the fixtures. Each executable also runs 37 local color checks, 200 declaration
-checks and 24 sizing checks.
+as the fixtures. Each executable also runs 71 local color checks, 200 declaration
+checks and 39 sizing checks.
 The declaration tests exercise inline `color`, `background-color`, `display`,
 `box-sizing`, `margin`, `padding`, `border`, Flexbox, `overflow`, `position`,
 `top`/`right`/`bottom`/`left`/`inset`, `z-index` and `opacity` values, source order, `!important`,
