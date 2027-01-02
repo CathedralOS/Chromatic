@@ -1410,8 +1410,15 @@ support nested ES6 array and object destructuring binding patterns:
     `[object AsyncFunction]` without an own `.prototype`, suspends and resumes full expression and control-flow
     stacks (`try`/`catch`/`finally`, loops, `switch`, closures) across `await` using recyclable bounded slots
     (`MAX_GENERATORS = 8`) with cached native resume callbacks, and preserves ES2019 single-tick microtask
-    ordering for native Promises. Async generators (`async function*`) and `for await (... of ...)` remain
-    explicitly `Unsupported` (fail closed).
+    ordering for native Promises.
+  - **ES2018 async generators and `for await...of`:** supports `async function*` declarations and expressions,
+    object and class `async *m()` methods (instance, static, computed, and private), `AsyncGenerator.prototype`
+    (`.next()`, `.return()`, `.throw()`, `[Symbol.asyncIterator]()`, `[Symbol.toStringTag]`), bounded FIFO
+    request queueing (`AGEN_MAX_QUEUE = 16`), awaited `yield` and `return` expressions, `yield*` delegation
+    across both async and sync iterables, and `for await (... of ...)` loops inside async functions and async
+    generators with `AsyncIteratorClose` on `break` (including across `try`/`finally`). Async generators remain
+    bounded by `MAX_GENERATORS = 8` and fail closed with `Result::Limit` when the request queue or generator
+    slot pool is exhausted.
 
 ## Verification
 
