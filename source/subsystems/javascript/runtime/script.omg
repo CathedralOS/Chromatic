@@ -270,7 +270,6 @@ machine hoist_scope(
                     },
                 |list|::Kind::LexDeclare ->
                     match {
-                        item.target >= 2 -> Result::Unsupported { offset: item.start },
                         item.stop <= item.start || item.stop > source.length -> Result::Limit,
                         _ ->
                             match |bindings|::push_lexical(env, @source[item.start..item.stop], item.target != 0) {
@@ -515,6 +514,8 @@ const GEN_MAX_SCOPES: u64 = 16;
 const GEN_MAX_ITERS: u64 = 6;
 const GEN_MAX_DESTRUCT_VALS: u64 = 8;
 const GEN_MAX_DESTRUCT_FRAMES: u64 = 6;
+const GEN_MAX_DISPOSES: u64 = 16;
+const GEN_MAX_DISPOSE_TASKS: u64 = 4;
 
 const GEN_SUSPENDED_START: u8 = 0;
 const GEN_SUSPENDED_YIELD: u8 = 1;
@@ -536,6 +537,53 @@ const AWAIT_FOR_AWAIT_VAL: u8 = 5;
 const AWAIT_FOR_AWAIT_CLOSE: u8 = 6;
 const AWAIT_YIELD_STAR_NEXT: u8 = 7;
 const AWAIT_YIELD_STAR_RETURN: u8 = 8;
+const AWAIT_DISPOSE: u8 = 9;
+
+const RK_USING_SYNC_GETTER: u8 = 61;
+const RK_USING_ASYNC_GETTER: u8 = 62;
+const RK_USING_ASYNC_SYNC_GETTER: u8 = 63;
+const RK_DISPOSE_SYNC: u8 = 64;
+const RK_DISPOSE_ASYNC: u8 = 65;
+const RK_DISPOSE_ASYNC_WRAP: u8 = 66;
+
+data DisposeEntry [copy] {
+    resource: |primitive|::Value;
+    method: |primitive|::Value;
+    is_async: bool8;
+    wrap_sync: bool8;
+    scope_depth: u64;
+    call_depth: u64;
+}
+
+data DisposeStack {
+    items: [DisposeEntry; 64];
+    count: u64;
+}
+
+data DisposeContKind [copy] {
+    case Normal;
+    case Jump;
+    case Return;
+    case Throw;
+}
+
+data DisposeTask [copy] {
+    owner_call_depth: u64;
+    target_call_depth: u64;
+    target_scope_depth: u64;
+    is_frame_exit: bool8;
+    has_err: bool8;
+    err_val: |primitive|::Value;
+    cont_kind: DisposeContKind;
+    cont_pc: u64;
+    cont_val: |primitive|::Value;
+    err_off: u64;
+}
+
+data DisposeTaskStack {
+    items: [DisposeTask; 16];
+    count: u64;
+}
 
 data AsyncGenRequest [copy] {
     op: u8;
@@ -560,6 +608,8 @@ data GeneratorState [copy] {
     iter_count: u64;
     destruct_val_count: u64;
     destruct_frame_count: u64;
+    dispose_count: u64;
+    dispose_task_count: u64;
     in_yield_star: bool8;
     delegate_is_async: bool8;
     delegate_iter: |primitive|::Value;
@@ -592,6 +642,8 @@ data GeneratorPool {
     iters: [ForIterFrame; 48];
     destruct_vals: [|primitive|::Value; 64];
     destruct_frames: [DestructFrame; 48];
+    disposes: [DisposeEntry; 128];
+    dispose_tasks: [DisposeTask; 32];
     agen_queue: [AsyncGenRequest; 128];
 }
 
@@ -654,6 +706,8 @@ data VmPools {
     destruct: DestructStack;
     class_builds: ClassBuildStack;
     field_inits: FieldInitStack;
+    disposes: DisposeStack;
+    dispose_tasks: DisposeTaskStack;
     generators: GeneratorPool;
     promises: |promise|::PromisePool;
     top_value_saved: |primitive|::Value;
@@ -937,6 +991,8 @@ machine alloc_gen_from_func(
                         iter_count: 0,
                         destruct_val_count: 0,
                         destruct_frame_count: 0,
+                        dispose_count: 0,
+                        dispose_task_count: 0,
                         in_yield_star: false,
                         delegate_is_async: false,
                         delegate_iter: |primitive|::Value::Undefined,
@@ -1014,6 +1070,8 @@ machine alloc_async_slot(
                 iter_count: 0,
                 destruct_val_count: 0,
                 destruct_frame_count: 0,
+                dispose_count: 0,
+                dispose_task_count: 0,
                 in_yield_star: false,
                 delegate_is_async: false,
                 delegate_iter: |primitive|::Value::Undefined,
@@ -1052,6 +1110,8 @@ machine alloc_async_slot(
                 iter_count: 0,
                 destruct_val_count: 0,
                 destruct_frame_count: 0,
+                dispose_count: 0,
+                dispose_task_count: 0,
                 in_yield_star: false,
                 delegate_is_async: false,
                 delegate_iter: |primitive|::Value::Undefined,
@@ -1598,9 +1658,190 @@ machine restore_gen_expr(
     ok
 }
 
+machine find_gen_dispose_base(
+    items: @[DisposeEntry],
+    cursor: u64,
+    gen_call_depth: u64
+) -> u64
+    requires cursor <= items.length
+    ensures result <= cursor
+    terminates by cursor
+    reaches none
+{
+    let more: bool8 = cursor > 0 && items[cursor - 1].call_depth >= gen_call_depth;
+    transition more {
+        true -> find_gen_dispose_base(items, cursor - 1, gen_call_depth),
+        false -> cursor
+    }
+}
+
+machine find_gen_dispose_task_base(
+    items: @[DisposeTask],
+    cursor: u64,
+    gen_call_depth: u64
+) -> u64
+    requires cursor <= items.length
+    ensures result <= cursor
+    terminates by cursor
+    reaches none
+{
+    let more: bool8 = cursor > 0 && items[cursor - 1].owner_call_depth >= gen_call_depth;
+    transition more {
+        true -> find_gen_dispose_task_base(items, cursor - 1, gen_call_depth),
+        false -> cursor
+    }
+}
+
+machine copy_gen_disposes_save(
+    src: @[DisposeEntry],
+    dst: @mutable [DisposeEntry],
+    src_base: u64,
+    dst_base: u64,
+    count: u64,
+    index: u64,
+    scope_mark: u64
+)
+    requires index <= count, src_base <= src.length, count <= src.length - src_base, dst_base <= dst.length, count <= dst.length - dst_base
+    terminates by count - index
+    reaches none
+{
+    match index < count {
+        true -> {
+            let item: DisposeEntry = src[src_base + index];
+            dst[dst_base + index] = DisposeEntry {
+                resource: item.resource,
+                method: item.method,
+                is_async: item.is_async,
+                wrap_sync: item.wrap_sync,
+                scope_depth: sub_mark(item.scope_depth, scope_mark),
+                call_depth: 0
+            };
+        },
+        false -> {}
+    };
+    transition index < count {
+        true -> copy_gen_disposes_save(src, dst, src_base, dst_base, count, index + 1, scope_mark),
+        false -> {}
+    }
+}
+
+machine copy_gen_disposes_restore(
+    src: @[DisposeEntry],
+    dst: @mutable [DisposeEntry],
+    src_base: u64,
+    dst_base: u64,
+    count: u64,
+    index: u64,
+    scope_mark: u64,
+    gen_call_depth: u64
+)
+    requires index <= count, src_base <= src.length, count <= src.length - src_base, dst_base <= dst.length, count <= dst.length - dst_base
+    terminates by count - index
+    reaches none
+{
+    match index < count {
+        true -> {
+            let item: DisposeEntry = src[src_base + index];
+            dst[dst_base + index] = DisposeEntry {
+                resource: item.resource,
+                method: item.method,
+                is_async: item.is_async,
+                wrap_sync: item.wrap_sync,
+                scope_depth: add_mark(item.scope_depth, scope_mark),
+                call_depth: gen_call_depth
+            };
+        },
+        false -> {}
+    };
+    transition index < count {
+        true -> copy_gen_disposes_restore(src, dst, src_base, dst_base, count, index + 1, scope_mark, gen_call_depth),
+        false -> {}
+    }
+}
+
+machine copy_gen_dispose_tasks_save(
+    src: @[DisposeTask],
+    dst: @mutable [DisposeTask],
+    src_base: u64,
+    dst_base: u64,
+    count: u64,
+    index: u64,
+    scope_mark: u64
+)
+    requires index <= count, src_base <= src.length, count <= src.length - src_base, dst_base <= dst.length, count <= dst.length - dst_base
+    terminates by count - index
+    reaches none
+{
+    match index < count {
+        true -> {
+            let item: DisposeTask = src[src_base + index];
+            dst[dst_base + index] = DisposeTask {
+                owner_call_depth: 0,
+                target_call_depth: 0,
+                target_scope_depth: sub_mark(item.target_scope_depth, scope_mark),
+                is_frame_exit: item.is_frame_exit,
+                has_err: item.has_err,
+                err_val: item.err_val,
+                cont_kind: item.cont_kind,
+                cont_pc: item.cont_pc,
+                cont_val: item.cont_val,
+                err_off: item.err_off
+            };
+        },
+        false -> {}
+    };
+    transition index < count {
+        true -> copy_gen_dispose_tasks_save(src, dst, src_base, dst_base, count, index + 1, scope_mark),
+        false -> {}
+    }
+}
+
+machine copy_gen_dispose_tasks_restore(
+    src: @[DisposeTask],
+    dst: @mutable [DisposeTask],
+    src_base: u64,
+    dst_base: u64,
+    count: u64,
+    index: u64,
+    scope_mark: u64,
+    gen_call_depth: u64
+)
+    requires index <= count, src_base <= src.length, count <= src.length - src_base, dst_base <= dst.length, count <= dst.length - dst_base
+    terminates by count - index
+    reaches none
+{
+    match index < count {
+        true -> {
+            let item: DisposeTask = src[src_base + index];
+            let next_target_call: u64 = match item.is_frame_exit && gen_call_depth > 0 {
+                true -> gen_call_depth - 1,
+                false -> gen_call_depth
+            };
+            dst[dst_base + index] = DisposeTask {
+                owner_call_depth: gen_call_depth,
+                target_call_depth: next_target_call,
+                target_scope_depth: add_mark(item.target_scope_depth, scope_mark),
+                is_frame_exit: item.is_frame_exit,
+                has_err: item.has_err,
+                err_val: item.err_val,
+                cont_kind: item.cont_kind,
+                cont_pc: item.cont_pc,
+                cont_val: item.cont_val,
+                err_off: item.err_off
+            };
+        },
+        false -> {}
+    };
+    transition index < count {
+        true -> copy_gen_dispose_tasks_restore(src, dst, src_base, dst_base, count, index + 1, scope_mark, gen_call_depth),
+        false -> {}
+    }
+}
+
 machine save_gen_stacks(
     slot: u64,
     cf: CallFrame,
+    gen_call_depth: u64,
     env: @mutable |bindings|::Environment,
     handlers: @mutable HandlerStack,
     switches: @mutable SwitchStack,
@@ -1622,6 +1863,8 @@ machine save_gen_stacks(
         pools.destruct.val_count > pools.destruct.vals.length -> false,
         pools.destruct.frame_count < cf.destruct_frame_mark -> false,
         pools.destruct.frame_count > pools.destruct.frames.length -> false,
+        pools.disposes.count > pools.disposes.items.length -> false,
+        pools.dispose_tasks.count > pools.dispose_tasks.items.length -> false,
         _ -> {
             let hc: u64 = handlers.count - cf.handler_mark;
             let swc: u64 = switches.count - cf.switch_mark;
@@ -1629,6 +1872,10 @@ machine save_gen_stacks(
             let itc: u64 = pools.iters.count - cf.iter_mark;
             let dvc: u64 = pools.destruct.val_count - cf.destruct_val_mark;
             let dfc: u64 = pools.destruct.frame_count - cf.destruct_frame_mark;
+            let d_base: u64 = find_gen_dispose_base(@pools.disposes.items[..], pools.disposes.count, gen_call_depth);
+            let dt_base: u64 = find_gen_dispose_task_base(@pools.dispose_tasks.items[..], pools.dispose_tasks.count, gen_call_depth);
+            let dc: u64 = pools.disposes.count - d_base;
+            let dtc: u64 = pools.dispose_tasks.count - dt_base;
             match {
                 hc > GEN_MAX_HANDLERS -> false,
                 swc > GEN_MAX_SWITCHES -> false,
@@ -1636,6 +1883,8 @@ machine save_gen_stacks(
                 itc > GEN_MAX_ITERS -> false,
                 dvc > GEN_MAX_DESTRUCT_VALS -> false,
                 dfc > GEN_MAX_DESTRUCT_FRAMES -> false,
+                dc > GEN_MAX_DISPOSES -> false,
+                dtc > GEN_MAX_DISPOSE_TASKS -> false,
                 _ -> {
                     |bindings|::capture_env(env, env.current_env);
                     copy_gen_handlers_save(@handlers.items[..], @mutable pools.generators.handlers[..], cf.handler_mark, slot * GEN_MAX_HANDLERS, hc, 0, cf);
@@ -1658,6 +1907,24 @@ machine save_gen_stacks(
                         dfc,
                         0
                     );
+                    copy_gen_disposes_save(
+                        @pools.disposes.items[..],
+                        @mutable pools.generators.disposes[..],
+                        d_base,
+                        slot * GEN_MAX_DISPOSES,
+                        dc,
+                        0,
+                        cf.scope_mark
+                    );
+                    copy_gen_dispose_tasks_save(
+                        @pools.dispose_tasks.items[..],
+                        @mutable pools.generators.dispose_tasks[..],
+                        dt_base,
+                        slot * GEN_MAX_DISPOSE_TASKS,
+                        dtc,
+                        0,
+                        cf.scope_mark
+                    );
                     pools.generators.items[slot].current_env_id = env.current_env;
                     pools.generators.items[slot].handler_count = hc;
                     pools.generators.items[slot].switch_count = swc;
@@ -1665,12 +1932,16 @@ machine save_gen_stacks(
                     pools.generators.items[slot].iter_count = itc;
                     pools.generators.items[slot].destruct_val_count = dvc;
                     pools.generators.items[slot].destruct_frame_count = dfc;
+                    pools.generators.items[slot].dispose_count = dc;
+                    pools.generators.items[slot].dispose_task_count = dtc;
                     handlers.count = cf.handler_mark;
                     switches.count = cf.switch_mark;
                     scopes.count = cf.scope_mark;
                     pools.iters.count = cf.iter_mark;
                     pools.destruct.val_count = cf.destruct_val_mark;
                     pools.destruct.frame_count = cf.destruct_frame_mark;
+                    pools.disposes.count = d_base;
+                    pools.dispose_tasks.count = dt_base;
                     true
                 }
             }
@@ -1682,6 +1953,7 @@ machine save_gen_stacks(
 machine restore_gen_stacks(
     slot: u64,
     cf: CallFrame,
+    gen_call_depth: u64,
     handlers: @mutable HandlerStack,
     switches: @mutable SwitchStack,
     scopes: @mutable ScopeStack,
@@ -1701,6 +1973,8 @@ machine restore_gen_stacks(
             let itc: u64 = g.iter_count;
             let dvc: u64 = g.destruct_val_count;
             let dfc: u64 = g.destruct_frame_count;
+            let dc: u64 = g.dispose_count;
+            let dtc: u64 = g.dispose_task_count;
             match {
                 hc > GEN_MAX_HANDLERS -> false,
                 swc > GEN_MAX_SWITCHES -> false,
@@ -1708,6 +1982,8 @@ machine restore_gen_stacks(
                 itc > GEN_MAX_ITERS -> false,
                 dvc > GEN_MAX_DESTRUCT_VALS -> false,
                 dfc > GEN_MAX_DESTRUCT_FRAMES -> false,
+                dc > GEN_MAX_DISPOSES -> false,
+                dtc > GEN_MAX_DISPOSE_TASKS -> false,
                 hc > handlers.items.length - handlers.count -> false,
                 swc > switches.items.length - switches.count -> false,
                 scc > scopes.items.length - scopes.count -> false,
@@ -1717,6 +1993,10 @@ machine restore_gen_stacks(
                 dvc > pools.destruct.vals.length - pools.destruct.val_count -> false,
                 pools.destruct.frame_count > pools.destruct.frames.length -> false,
                 dfc > pools.destruct.frames.length - pools.destruct.frame_count -> false,
+                pools.disposes.count > pools.disposes.items.length -> false,
+                dc > pools.disposes.items.length - pools.disposes.count -> false,
+                pools.dispose_tasks.count > pools.dispose_tasks.items.length -> false,
+                dtc > pools.dispose_tasks.items.length - pools.dispose_tasks.count -> false,
                 _ -> {
                     copy_gen_handlers_restore(@pools.generators.handlers[..], @mutable handlers.items[..], slot * GEN_MAX_HANDLERS, handlers.count, hc, 0, cf);
                     copy_gen_switches(@pools.generators.switches[..], @mutable switches.items[..], slot * GEN_MAX_SWITCHES, switches.count, swc, 0);
@@ -1738,12 +2018,34 @@ machine restore_gen_stacks(
                         dfc,
                         0
                     );
+                    copy_gen_disposes_restore(
+                        @pools.generators.disposes[..],
+                        @mutable pools.disposes.items[..],
+                        slot * GEN_MAX_DISPOSES,
+                        pools.disposes.count,
+                        dc,
+                        0,
+                        cf.scope_mark,
+                        gen_call_depth
+                    );
+                    copy_gen_dispose_tasks_restore(
+                        @pools.generators.dispose_tasks[..],
+                        @mutable pools.dispose_tasks.items[..],
+                        slot * GEN_MAX_DISPOSE_TASKS,
+                        pools.dispose_tasks.count,
+                        dtc,
+                        0,
+                        cf.scope_mark,
+                        gen_call_depth
+                    );
                     handlers.count = handlers.count + hc;
                     switches.count = switches.count + swc;
                     scopes.count = scopes.count + scc;
                     pools.iters.count = pools.iters.count + itc;
                     pools.destruct.val_count = pools.destruct.val_count + dvc;
                     pools.destruct.frame_count = pools.destruct.frame_count + dfc;
+                    pools.disposes.count = pools.disposes.count + dc;
+                    pools.dispose_tasks.count = pools.dispose_tasks.count + dtc;
                     true
                 }
             }
@@ -1806,6 +2108,9 @@ data GenAction [copy] {
     case DrainAsyncGen(slot: u64);
     case StepClassBuild(pc: u64, previous: |primitive|::Value);
     case StepFieldInit(pc: u64, previous: |primitive|::Value);
+    case StepDispose(pc: u64);
+    case CatchDispose(pc: u64, thrown: |primitive|::Value);
+    case ThrowTypeError(pc: u64, err_off: u64);
     case ConstructDefaultDerived(pc: u64, callee: |primitive|::Value, inst_proto: |heap|::Proto, arg_base: u64, argc: u64, derived_ctor: |primitive|::Value);
     case CatchPromise(cf: CallFrame, thrown: |primitive|::Value);
     case Finish(result: Result);
@@ -1817,6 +2122,7 @@ data ExecMode [copy] {
     case YieldForIter(yielded: |primitive|::Value);
     case StepClassBuild;
     case StepFieldInit;
+    case StepDispose;
     case ConstructDefaultDerived(callee: |primitive|::Value, inst_proto: |heap|::Proto, arg_base: u64, argc: u64, derived_ctor: |primitive|::Value);
     case RunGenAction(action: GenAction);
     case DrainMicrotasks;
@@ -1828,6 +2134,8 @@ data UnwindOutcome [copy] {
     case ReturnFrame(saved_ret: |primitive|::Value);
     case Thrown(value: |primitive|::Value);
     case CatchPromise(cf: CallFrame, thrown: |primitive|::Value);
+    case Dispose;
+    case CatchDispose(thrown: |primitive|::Value);
     case Limit;
     case Unsupported;
 }
@@ -4988,6 +5296,101 @@ machine strict_equal_saved(
     equal
 }
 
+const SCOPE_DEPTH_MAX: u64 = 18446744073709551615;
+
+machine has_disposes_above(
+    disposes: @DisposeStack,
+    target_call_depth: u64,
+    target_scope_depth: u64
+) -> bool8
+    reaches none
+{
+    let has: bool8 = match disposes.count == 0 || disposes.count > disposes.items.length {
+        true -> false,
+        false -> {
+            let top: DisposeEntry = disposes.items[disposes.count - 1];
+            top.call_depth > target_call_depth || (top.call_depth == target_call_depth && top.scope_depth > target_scope_depth)
+        }
+    };
+    has
+}
+
+machine push_dispose_entry(
+    pools: @mutable VmPools,
+    entry: DisposeEntry
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match pools.disposes.count >= pools.disposes.items.length {
+        true -> false,
+        false -> {
+            let slot: u64 = pools.disposes.count;
+            pools.disposes.items[slot] = entry;
+            pools.disposes.count = slot + 1;
+            true
+        }
+    };
+    ok
+}
+
+machine push_dispose_task(
+    pools: @mutable VmPools,
+    task: DisposeTask
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match pools.dispose_tasks.count >= pools.dispose_tasks.items.length {
+        true -> false,
+        false -> {
+            let slot: u64 = pools.dispose_tasks.count;
+            pools.dispose_tasks.items[slot] = task;
+            pools.dispose_tasks.count = slot + 1;
+            true
+        }
+    };
+    ok
+}
+
+// Record a disposal error on the active DisposeTask, wrapping in SuppressedError
+// per ES2025 DisposeResources when an earlier error is already active.
+machine chain_dispose_error(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    task_idx: u64,
+    pools: @mutable VmPools,
+    new_err: |primitive|::Value
+) -> |builtins|::CallResult
+    requires task_idx < pools.dispose_tasks.items.length
+    reaches none
+{
+    let res: |builtins|::CallResult = match pools.dispose_tasks.items[task_idx].has_err {
+        false -> {
+            pools.dispose_tasks.items[task_idx].has_err = true;
+            pools.dispose_tasks.items[task_idx].err_val = new_err;
+            |builtins|::CallResult::Value { value: new_err }
+        },
+        true -> {
+            let prev_err: |primitive|::Value = pools.dispose_tasks.items[task_idx].err_val;
+            match |bindings|::save_ascii(env, env_units, "An error was suppressed during disposal.") {
+                |bindings|::ReadResult::Limit -> |builtins|::CallResult::Limit,
+                |bindings|::ReadResult::Unsupported -> |builtins|::CallResult::Unsupported,
+                |bindings|::ReadResult::Value { value as msg_val } -> {
+                    let args: [|primitive|::Value; 3] = [new_err, prev_err, msg_val];
+                    match |builtins|::construct_suppressed_error_with_proto(env, env_units, |heap|::Proto::SuppressedErrorProto, @args[..]) {
+                        |builtins|::CallResult::Value { value as sup_err } -> {
+                            pools.dispose_tasks.items[task_idx].err_val = sup_err;
+                            |builtins|::CallResult::Value { value: sup_err }
+                        },
+                        |builtins|::CallResult::Unsupported -> |builtins|::CallResult::Unsupported,
+                        |builtins|::CallResult::Limit -> |builtins|::CallResult::Limit
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
 // Unwind active try/catch/finally handlers AND function call frames on a thrown value
 // already saved in env_units. On uncaught top-level throw, restores the string into units[0..].
 machine unwind_throw_saved(
@@ -5014,44 +5417,131 @@ machine unwind_throw_saved(
         handlers.count > h_mark -> {
             let top_index: u64 = handlers.count - 1;
             let top: Handler = handlers.items[top_index];
-            match top.phase {
-                HandlerPhase::InTry ->
-                    match {
-                        top.catch_pc != 0 ->
-                            match top.catch_pc <= pending_length {
-                                true -> {
+            match has_disposes_above(@pools.disposes, calls.count, top.scope_mark) {
+                true -> {
+                    pop_scopes_to(scopes, env, top.scope_mark);
+                    match push_dispose_task(
+                            pools,
+                            DisposeTask {
+                                owner_call_depth: calls.count,
+                                target_call_depth: calls.count,
+                                target_scope_depth: top.scope_mark,
+                                is_frame_exit: false,
+                                has_err: true,
+                                err_val: saved_thrown,
+                                cont_kind: DisposeContKind::Throw,
+                                cont_pc: 0,
+                                cont_val: |primitive|::Value::Undefined,
+                                err_off: 0
+                            }
+                        ) {
+                        true -> UnwindOutcome::Dispose,
+                        false -> UnwindOutcome::Limit
+                    }
+                },
+                false ->
+                    match top.phase {
+                        HandlerPhase::InTry ->
+                            match {
+                                top.catch_pc != 0 ->
+                                    match top.catch_pc <= pending_length {
+                                        true -> {
+                                            pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
+                                            pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
+                                            pop_scopes_to(scopes, env, top.scope_mark);
+                                            pop_switches_to(switches, top.switch_mark);
+                                            pop_iters_to(@mutable pools.iters, top.iter_mark);
+                                            restore_destruct(@mutable pools.destruct, top.destruct_val_mark, top.destruct_frame_mark, top.destruct_key_mark);
+                                            handlers.items[top_index].phase = HandlerPhase::InCatch;
+                                            handlers.items[top_index].env_mark = env.count;
+                                            handlers.items[top_index].has_catch_env = false;
+                                            handlers.items[top_index].scope_mark = scopes.count;
+                                            handlers.items[top_index].pending_value = saved_thrown;
+                                            UnwindOutcome::Jump { pc: top.catch_pc, value: |primitive|::Value::Undefined }
+                                        },
+                                        false -> UnwindOutcome::Limit
+                                    },
+                                top.finally_pc != 0 ->
+                                    match top.finally_pc <= pending_length {
+                                        true -> {
+                                            pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
+                                            pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
+                                            pop_scopes_to(scopes, env, top.scope_mark);
+                                            pop_switches_to(switches, top.switch_mark);
+                                            pop_iters_to(@mutable pools.iters, top.iter_mark);
+                                            restore_destruct(@mutable pools.destruct, top.destruct_val_mark, top.destruct_frame_mark, top.destruct_key_mark);
+                                            handlers.items[top_index].phase = HandlerPhase::InFinally;
+                                            handlers.items[top_index].pending_kind = PendingKind::Throw;
+                                            handlers.items[top_index].pending_value = saved_thrown;
+                                            UnwindOutcome::Jump { pc: top.finally_pc, value: |primitive|::Value::Undefined }
+                                        },
+                                        false -> UnwindOutcome::Limit
+                                    },
+                                _ -> {
                                     pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
                                     pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
                                     pop_scopes_to(scopes, env, top.scope_mark);
                                     pop_switches_to(switches, top.switch_mark);
                                     pop_iters_to(@mutable pools.iters, top.iter_mark);
                                     restore_destruct(@mutable pools.destruct, top.destruct_val_mark, top.destruct_frame_mark, top.destruct_key_mark);
-                                    handlers.items[top_index].phase = HandlerPhase::InCatch;
-                                    handlers.items[top_index].env_mark = env.count;
-                                    handlers.items[top_index].has_catch_env = false;
-                                    handlers.items[top_index].scope_mark = scopes.count;
-                                    handlers.items[top_index].pending_value = saved_thrown;
-                                    UnwindOutcome::Jump { pc: top.catch_pc, value: |primitive|::Value::Undefined }
-                                },
-                                false -> UnwindOutcome::Limit
+                                    handlers.count = top_index;
+                                    unwind_throw_saved(
+                                        pending_length,
+                                        saved_thrown,
+                                        env,
+                                        env_units,
+                                        units,
+                                        handlers,
+                                        switches,
+                                        scopes,
+                                        calls,
+                                        pools,
+                                        budget - 1
+                                    )
+                                }
                             },
-                        top.finally_pc != 0 ->
-                            match top.finally_pc <= pending_length {
-                                true -> {
-                                    pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
-                                    pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
-                                    pop_scopes_to(scopes, env, top.scope_mark);
+                        HandlerPhase::InCatch -> {
+                            pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
+                            pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
+                            pop_scopes_to(scopes, env, top.scope_mark);
+                            exit_catch_env(env, top);
+                            handlers.items[top_index].has_catch_env = false;
+                            match top.finally_pc != 0 {
+                                true ->
+                                    match top.finally_pc <= pending_length {
+                                        true -> {
+                                            pop_switches_to(switches, top.switch_mark);
+                                            pop_iters_to(@mutable pools.iters, top.iter_mark);
+                                            restore_destruct(@mutable pools.destruct, top.destruct_val_mark, top.destruct_frame_mark, top.destruct_key_mark);
+                                            handlers.items[top_index].phase = HandlerPhase::InFinally;
+                                            handlers.items[top_index].pending_kind = PendingKind::Throw;
+                                            handlers.items[top_index].pending_value = saved_thrown;
+                                            UnwindOutcome::Jump { pc: top.finally_pc, value: |primitive|::Value::Undefined }
+                                        },
+                                        false -> UnwindOutcome::Limit
+                                    },
+                                false -> {
                                     pop_switches_to(switches, top.switch_mark);
                                     pop_iters_to(@mutable pools.iters, top.iter_mark);
                                     restore_destruct(@mutable pools.destruct, top.destruct_val_mark, top.destruct_frame_mark, top.destruct_key_mark);
-                                    handlers.items[top_index].phase = HandlerPhase::InFinally;
-                                    handlers.items[top_index].pending_kind = PendingKind::Throw;
-                                    handlers.items[top_index].pending_value = saved_thrown;
-                                    UnwindOutcome::Jump { pc: top.finally_pc, value: |primitive|::Value::Undefined }
-                                },
-                                false -> UnwindOutcome::Limit
-                            },
-                        _ -> {
+                                    handlers.count = top_index;
+                                    unwind_throw_saved(
+                                        pending_length,
+                                        saved_thrown,
+                                        env,
+                                        env_units,
+                                        units,
+                                        handlers,
+                                        switches,
+                                        scopes,
+                                        calls,
+                                        pools,
+                                        budget - 1
+                                    )
+                                }
+                            }
+                        },
+                        HandlerPhase::InFinally -> {
                             pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
                             pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
                             pop_scopes_to(scopes, env, top.scope_mark);
@@ -5061,111 +5551,122 @@ machine unwind_throw_saved(
                             handlers.count = top_index;
                             unwind_throw_saved(pending_length, saved_thrown, env, env_units, units, handlers, switches, scopes, calls, pools, budget - 1)
                         }
-                    },
-                HandlerPhase::InCatch -> {
-                    pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
-                    pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
-                    pop_scopes_to(scopes, env, top.scope_mark);
-                    exit_catch_env(env, top);
-                    handlers.items[top_index].has_catch_env = false;
-                    match top.finally_pc != 0 {
-                        true ->
-                            match top.finally_pc <= pending_length {
-                                true -> {
-                                    pop_switches_to(switches, top.switch_mark);
-                                    pop_iters_to(@mutable pools.iters, top.iter_mark);
-                                    restore_destruct(@mutable pools.destruct, top.destruct_val_mark, top.destruct_frame_mark, top.destruct_key_mark);
-                                    handlers.items[top_index].phase = HandlerPhase::InFinally;
-                                    handlers.items[top_index].pending_kind = PendingKind::Throw;
-                                    handlers.items[top_index].pending_value = saved_thrown;
-                                    UnwindOutcome::Jump { pc: top.finally_pc, value: |primitive|::Value::Undefined }
-                                },
-                                false -> UnwindOutcome::Limit
-                            },
-                        false -> {
-                            pop_switches_to(switches, top.switch_mark);
-                            pop_iters_to(@mutable pools.iters, top.iter_mark);
-                            restore_destruct(@mutable pools.destruct, top.destruct_val_mark, top.destruct_frame_mark, top.destruct_key_mark);
-                            handlers.count = top_index;
-                            unwind_throw_saved(pending_length, saved_thrown, env, env_units, units, handlers, switches, scopes, calls, pools, budget - 1)
-                        }
                     }
-                },
-                HandlerPhase::InFinally -> {
-                    pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
-                    pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
-                    pop_scopes_to(scopes, env, top.scope_mark);
-                    pop_switches_to(switches, top.switch_mark);
-                    pop_iters_to(@mutable pools.iters, top.iter_mark);
-                    restore_destruct(@mutable pools.destruct, top.destruct_val_mark, top.destruct_frame_mark, top.destruct_key_mark);
-                    handlers.count = top_index;
-                    unwind_throw_saved(pending_length, saved_thrown, env, env_units, units, handlers, switches, scopes, calls, pools, budget - 1)
-                }
             }
         },
         calls.count > 0 -> {
             let cf_index: u64 = calls.count - 1;
             let cf: CallFrame = calls.items[cf_index];
-            calls.count = cf_index;
-            match cf.is_generator_resume {
-                true ->
-                    match cf.gen_slot < MAX_GENERATORS {
+            match has_disposes_above(@pools.disposes, cf_index, SCOPE_DEPTH_MAX) {
+                true -> {
+                    pop_scopes_to(scopes, env, cf.scope_mark);
+                    match push_dispose_task(
+                            pools,
+                            DisposeTask {
+                                owner_call_depth: calls.count,
+                                target_call_depth: cf_index,
+                                target_scope_depth: SCOPE_DEPTH_MAX,
+                                is_frame_exit: true,
+                                has_err: true,
+                                err_val: saved_thrown,
+                                cont_kind: DisposeContKind::Throw,
+                                cont_pc: 0,
+                                cont_val: |primitive|::Value::Undefined,
+                                err_off: 0
+                            }
+                        ) {
+                        true -> UnwindOutcome::Dispose,
+                        false -> UnwindOutcome::Limit
+                    }
+                },
+                false -> {
+                    calls.count = cf_index;
+                    match cf.is_generator_resume {
                         true ->
-                            match cf.gen_slot < pools.generators.count {
-                                true -> {
-                                    pools.generators.items[cf.gen_slot].state = GEN_COMPLETED;
-                                    pools.generators.items[cf.gen_slot].in_yield_star = false;
-                                    match pools.generators.items[cf.gen_slot].is_async && !pools.generators.items[cf.gen_slot].is_async_gen {
+                            match cf.gen_slot < MAX_GENERATORS {
+                                true ->
+                                    match cf.gen_slot < pools.generators.count {
                                         true -> {
-                                            pools.generators.items[cf.gen_slot].is_async_free = true;
+                                            pools.generators.items[cf.gen_slot].state = GEN_COMPLETED;
+                                            pools.generators.items[cf.gen_slot].in_yield_star = false;
+                                            match pools.generators.items[cf.gen_slot].is_async && !pools.generators.items[cf.gen_slot].is_async_gen {
+                                                true -> {
+                                                    pools.generators.items[cf.gen_slot].is_async_free = true;
+                                                },
+                                                false -> {}
+                                            };
                                         },
                                         false -> {}
-                                    };
-                                },
+                                    },
                                 false -> {}
                             },
                         false -> {}
-                    },
-                false -> {}
-            };
-            pop_field_inits_to(@mutable pools.field_inits, env, cf.field_init_mark);
-            pop_class_builds_to(@mutable pools.class_builds, env, cf.class_build_mark);
-            pop_scopes_to(scopes, env, cf.scope_mark);
-            pop_switches_to(switches, cf.switch_mark);
-            pop_iters_to(@mutable pools.iters, cf.iter_mark);
-            restore_destruct(@mutable pools.destruct, cf.destruct_val_mark, cf.destruct_frame_mark, cf.destruct_key_mark);
-            match cf.has_var_env {
-                true -> {
-                    |bindings|::exit_env(env, cf.var_env_id, cf.callee_env_id, cf.var_env_mark);
-                },
-                false -> {}
-            };
-            match cf.callee_env_id != 0 {
-                true -> {
-                    |bindings|::exit_env(env, cf.callee_env_id, cf.caller_env_id, cf.env_mark);
-                },
-                false -> {
-                    env.current_env = cf.caller_env_id;
+                    };
+                    pop_field_inits_to(@mutable pools.field_inits, env, cf.field_init_mark);
+                    pop_class_builds_to(@mutable pools.class_builds, env, cf.class_build_mark);
+                    pop_scopes_to(scopes, env, cf.scope_mark);
+                    pop_switches_to(switches, cf.switch_mark);
+                    pop_iters_to(@mutable pools.iters, cf.iter_mark);
+                    restore_destruct(@mutable pools.destruct, cf.destruct_val_mark, cf.destruct_frame_mark, cf.destruct_key_mark);
+                    match cf.has_var_env {
+                        true -> {
+                            |bindings|::exit_env(env, cf.var_env_id, cf.callee_env_id, cf.var_env_mark);
+                        },
+                        false -> {}
+                    };
+                    match cf.callee_env_id != 0 {
+                        true -> {
+                            |bindings|::exit_env(env, cf.callee_env_id, cf.caller_env_id, cf.env_mark);
+                        },
+                        false -> {
+                            env.current_env = cf.caller_env_id;
+                        }
+                    };
+                    pools.node_base = cf.node_base;
+                    pools.frame_base = cf.frame_base;
+                    pools.unit_base = cf.caller_unit_base;
+                    pools.call_arg_count = cf.arg_base;
+                    match {
+                        cf.resume_kind >= RK_DISPOSE_SYNC && cf.resume_kind <= RK_DISPOSE_ASYNC_WRAP -> UnwindOutcome::CatchDispose { thrown: saved_thrown },
+                        cf.resume_kind >= 40 && cf.resume_kind <= 46 -> UnwindOutcome::CatchPromise { cf: cf, thrown: saved_thrown },
+                        _ -> unwind_throw_saved(pending_length, saved_thrown, env, env_units, units, handlers, switches, scopes, calls, pools, budget - 1)
+                    }
                 }
-            };
-            pools.node_base = cf.node_base;
-            pools.frame_base = cf.frame_base;
-            pools.unit_base = cf.caller_unit_base;
-            pools.call_arg_count = cf.arg_base;
-            match cf.resume_kind >= 40 && cf.resume_kind <= 46 {
-                true -> UnwindOutcome::CatchPromise { cf: cf, thrown: saved_thrown },
-                false -> unwind_throw_saved(pending_length, saved_thrown, env, env_units, units, handlers, switches, scopes, calls, pools, budget - 1)
             }
         },
         _ ->
-            match (saved_thrown in |primitive|::Value::Function) || (saved_thrown in |primitive|::Value::Array) || (saved_thrown in |primitive|::Value::Object)
-                    || (saved_thrown in |primitive|::Value::RegExp) || (saved_thrown in |primitive|::Value::Builtin) {
-                true -> UnwindOutcome::Unsupported,
+            match has_disposes_above(@pools.disposes, 0, 0) {
+                true -> {
+                    pop_scopes_to(scopes, env, 0);
+                    match push_dispose_task(
+                            pools,
+                            DisposeTask {
+                                owner_call_depth: 0,
+                                target_call_depth: 0,
+                                target_scope_depth: 0,
+                                is_frame_exit: false,
+                                has_err: true,
+                                err_val: saved_thrown,
+                                cont_kind: DisposeContKind::Throw,
+                                cont_pc: 0,
+                                cont_val: |primitive|::Value::Undefined,
+                                err_off: 0
+                            }
+                        ) {
+                        true -> UnwindOutcome::Dispose,
+                        false -> UnwindOutcome::Limit
+                    }
+                },
                 false ->
-                    match |bindings|::restore_value(env_units, saved_thrown, units) {
-                        |bindings|::ReadResult::Value { value as restored } -> UnwindOutcome::Thrown { value: restored },
-                        |bindings|::ReadResult::Unsupported -> UnwindOutcome::Unsupported,
-                        |bindings|::ReadResult::Limit -> UnwindOutcome::Limit
+                    match (saved_thrown in |primitive|::Value::Function) || (saved_thrown in |primitive|::Value::Array) || (saved_thrown in |primitive|::Value::Object)
+                            || (saved_thrown in |primitive|::Value::RegExp) || (saved_thrown in |primitive|::Value::Builtin) {
+                        true -> UnwindOutcome::Unsupported,
+                        false ->
+                            match |bindings|::restore_value(env_units, saved_thrown, units) {
+                                |bindings|::ReadResult::Value { value as restored } -> UnwindOutcome::Thrown { value: restored },
+                                |bindings|::ReadResult::Unsupported -> UnwindOutcome::Unsupported,
+                                |bindings|::ReadResult::Limit -> UnwindOutcome::Limit
+                            }
                     }
             }
     };
@@ -5192,30 +5693,120 @@ machine unwind_return_saved(
     let h_mark: u64 = current_handler_mark(calls);
     let outcome: UnwindOutcome = match {
         calls.count == 0 -> UnwindOutcome::Limit,
-        handlers.count <= h_mark -> UnwindOutcome::ReturnFrame { saved_ret: saved_ret },
+        handlers.count <= h_mark -> {
+            let cf_index: u64 = calls.count - 1;
+            let cf: CallFrame = calls.items[cf_index];
+            match has_disposes_above(@pools.disposes, cf_index, SCOPE_DEPTH_MAX) {
+                true -> {
+                    pop_scopes_to(scopes, env, cf.scope_mark);
+                    match push_dispose_task(
+                            pools,
+                            DisposeTask {
+                                owner_call_depth: calls.count,
+                                target_call_depth: cf_index,
+                                target_scope_depth: SCOPE_DEPTH_MAX,
+                                is_frame_exit: true,
+                                has_err: false,
+                                err_val: |primitive|::Value::Undefined,
+                                cont_kind: DisposeContKind::Return,
+                                cont_pc: 0,
+                                cont_val: saved_ret,
+                                err_off: 0
+                            }
+                        ) {
+                        true -> UnwindOutcome::Dispose,
+                        false -> UnwindOutcome::Limit
+                    }
+                },
+                false -> UnwindOutcome::ReturnFrame { saved_ret: saved_ret }
+            }
+        },
         _ -> {
             let top_index: u64 = handlers.count - 1;
             let top: Handler = handlers.items[top_index];
-            match top.phase {
-                HandlerPhase::InTry ->
-                    match top.finally_pc != 0 {
-                        true ->
-                            match top.finally_pc <= pending_length {
-                                true -> {
+            match has_disposes_above(@pools.disposes, calls.count, top.scope_mark) {
+                true -> {
+                    pop_scopes_to(scopes, env, top.scope_mark);
+                    match push_dispose_task(
+                            pools,
+                            DisposeTask {
+                                owner_call_depth: calls.count,
+                                target_call_depth: calls.count,
+                                target_scope_depth: top.scope_mark,
+                                is_frame_exit: false,
+                                has_err: false,
+                                err_val: |primitive|::Value::Undefined,
+                                cont_kind: DisposeContKind::Return,
+                                cont_pc: 0,
+                                cont_val: saved_ret,
+                                err_off: 0
+                            }
+                        ) {
+                        true -> UnwindOutcome::Dispose,
+                        false -> UnwindOutcome::Limit
+                    }
+                },
+                false ->
+                    match top.phase {
+                        HandlerPhase::InTry ->
+                            match top.finally_pc != 0 {
+                                true ->
+                                    match top.finally_pc <= pending_length {
+                                        true -> {
+                                            pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
+                                            pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
+                                            pop_scopes_to(scopes, env, top.scope_mark);
+                                            pop_switches_to(switches, top.switch_mark);
+                                            pop_iters_to(@mutable pools.iters, top.iter_mark);
+                                            restore_destruct(@mutable pools.destruct, top.destruct_val_mark, top.destruct_frame_mark, top.destruct_key_mark);
+                                            handlers.items[top_index].phase = HandlerPhase::InFinally;
+                                            handlers.items[top_index].pending_kind = PendingKind::Return;
+                                            handlers.items[top_index].pending_value = saved_ret;
+                                            UnwindOutcome::Jump { pc: top.finally_pc, value: |primitive|::Value::Undefined }
+                                        },
+                                        false -> UnwindOutcome::Limit
+                                    },
+                                false -> {
                                     pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
                                     pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
                                     pop_scopes_to(scopes, env, top.scope_mark);
                                     pop_switches_to(switches, top.switch_mark);
                                     pop_iters_to(@mutable pools.iters, top.iter_mark);
                                     restore_destruct(@mutable pools.destruct, top.destruct_val_mark, top.destruct_frame_mark, top.destruct_key_mark);
-                                    handlers.items[top_index].phase = HandlerPhase::InFinally;
-                                    handlers.items[top_index].pending_kind = PendingKind::Return;
-                                    handlers.items[top_index].pending_value = saved_ret;
-                                    UnwindOutcome::Jump { pc: top.finally_pc, value: |primitive|::Value::Undefined }
-                                },
-                                false -> UnwindOutcome::Limit
+                                    handlers.count = top_index;
+                                    unwind_return_saved(pending_length, saved_ret, env, handlers, switches, scopes, calls, pools)
+                                }
                             },
-                        false -> {
+                        HandlerPhase::InCatch -> {
+                            pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
+                            pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
+                            pop_scopes_to(scopes, env, top.scope_mark);
+                            exit_catch_env(env, top);
+                            handlers.items[top_index].has_catch_env = false;
+                            match top.finally_pc != 0 {
+                                true ->
+                                    match top.finally_pc <= pending_length {
+                                        true -> {
+                                            pop_switches_to(switches, top.switch_mark);
+                                            pop_iters_to(@mutable pools.iters, top.iter_mark);
+                                            restore_destruct(@mutable pools.destruct, top.destruct_val_mark, top.destruct_frame_mark, top.destruct_key_mark);
+                                            handlers.items[top_index].phase = HandlerPhase::InFinally;
+                                            handlers.items[top_index].pending_kind = PendingKind::Return;
+                                            handlers.items[top_index].pending_value = saved_ret;
+                                            UnwindOutcome::Jump { pc: top.finally_pc, value: |primitive|::Value::Undefined }
+                                        },
+                                        false -> UnwindOutcome::Limit
+                                    },
+                                false -> {
+                                    pop_switches_to(switches, top.switch_mark);
+                                    pop_iters_to(@mutable pools.iters, top.iter_mark);
+                                    restore_destruct(@mutable pools.destruct, top.destruct_val_mark, top.destruct_frame_mark, top.destruct_key_mark);
+                                    handlers.count = top_index;
+                                    unwind_return_saved(pending_length, saved_ret, env, handlers, switches, scopes, calls, pools)
+                                }
+                            }
+                        },
+                        HandlerPhase::InFinally -> {
                             pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
                             pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
                             pop_scopes_to(scopes, env, top.scope_mark);
@@ -5225,46 +5816,7 @@ machine unwind_return_saved(
                             handlers.count = top_index;
                             unwind_return_saved(pending_length, saved_ret, env, handlers, switches, scopes, calls, pools)
                         }
-                    },
-                HandlerPhase::InCatch -> {
-                    pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
-                    pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
-                    pop_scopes_to(scopes, env, top.scope_mark);
-                    exit_catch_env(env, top);
-                    handlers.items[top_index].has_catch_env = false;
-                    match top.finally_pc != 0 {
-                        true ->
-                            match top.finally_pc <= pending_length {
-                                true -> {
-                                    pop_switches_to(switches, top.switch_mark);
-                                    pop_iters_to(@mutable pools.iters, top.iter_mark);
-                                    restore_destruct(@mutable pools.destruct, top.destruct_val_mark, top.destruct_frame_mark, top.destruct_key_mark);
-                                    handlers.items[top_index].phase = HandlerPhase::InFinally;
-                                    handlers.items[top_index].pending_kind = PendingKind::Return;
-                                    handlers.items[top_index].pending_value = saved_ret;
-                                    UnwindOutcome::Jump { pc: top.finally_pc, value: |primitive|::Value::Undefined }
-                                },
-                                false -> UnwindOutcome::Limit
-                            },
-                        false -> {
-                            pop_switches_to(switches, top.switch_mark);
-                            pop_iters_to(@mutable pools.iters, top.iter_mark);
-                            restore_destruct(@mutable pools.destruct, top.destruct_val_mark, top.destruct_frame_mark, top.destruct_key_mark);
-                            handlers.count = top_index;
-                            unwind_return_saved(pending_length, saved_ret, env, handlers, switches, scopes, calls, pools)
-                        }
                     }
-                },
-                HandlerPhase::InFinally -> {
-                    pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
-                    pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
-                    pop_scopes_to(scopes, env, top.scope_mark);
-                    pop_switches_to(switches, top.switch_mark);
-                    pop_iters_to(@mutable pools.iters, top.iter_mark);
-                    restore_destruct(@mutable pools.destruct, top.destruct_val_mark, top.destruct_frame_mark, top.destruct_key_mark);
-                    handlers.count = top_index;
-                    unwind_return_saved(pending_length, saved_ret, env, handlers, switches, scopes, calls, pools)
-                }
             }
         }
     };
@@ -5287,7 +5839,8 @@ machine unwind_jump(
     h_mark: u64,
     sw_mark: u64,
     sc_mark: u64,
-    it_mark: u64
+    it_mark: u64,
+    call_depth: u64
 ) -> UnwindOutcome
     requires target <= pending_length, handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length, sw_mark <= switches.count, sc_mark <= scopes.count
     ensures handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length
@@ -5296,53 +5849,234 @@ machine unwind_jump(
 {
     let outcome: UnwindOutcome = match handlers.count <= h_mark {
         true -> {
-            pop_scopes_for_jump(scopes, env, sc_mark, target);
-            pop_switches_for_jump(switches, sw_mark, target);
-            pop_iters_for_jump(@mutable pools.iters, it_mark, target);
-            UnwindOutcome::Jump { pc: target, value: previous }
+            let keep: u64 = next_scope_count(scopes, scopes.count, sc_mark, target);
+            match has_disposes_above(@pools.disposes, call_depth, keep) {
+                true ->
+                    match |bindings|::save_value(env, env_units, previous, units) {
+                        |bindings|::ReadResult::Value { value as saved } -> {
+                            pop_scopes_to(scopes, env, keep);
+                            match push_dispose_task(
+                                    pools,
+                                    DisposeTask {
+                                        owner_call_depth: call_depth,
+                                        target_call_depth: call_depth,
+                                        target_scope_depth: keep,
+                                        is_frame_exit: false,
+                                        has_err: false,
+                                        err_val: |primitive|::Value::Undefined,
+                                        cont_kind: DisposeContKind::Jump,
+                                        cont_pc: target,
+                                        cont_val: saved,
+                                        err_off: 0
+                                    }
+                                ) {
+                                true -> UnwindOutcome::Dispose,
+                                false -> UnwindOutcome::Limit
+                            }
+                        },
+                        |bindings|::ReadResult::Unsupported -> UnwindOutcome::Unsupported,
+                        |bindings|::ReadResult::Limit -> UnwindOutcome::Limit
+                    },
+                false -> {
+                    pop_scopes_to(scopes, env, keep);
+                    pop_switches_for_jump(switches, sw_mark, target);
+                    pop_iters_for_jump(@mutable pools.iters, it_mark, target);
+                    UnwindOutcome::Jump { pc: target, value: previous }
+                }
+            }
         },
         false -> {
             let top_index: u64 = handlers.count - 1;
             let top: Handler = handlers.items[top_index];
             match target >= top.enter_pc && target < top.exit_pc {
                 true -> {
-                    pop_scopes_for_jump(scopes, env, sc_mark, target);
-                    pop_switches_for_jump(switches, sw_mark, target);
-                    pop_iters_for_jump(@mutable pools.iters, it_mark, target);
-                    UnwindOutcome::Jump { pc: target, value: previous }
+                    let keep: u64 = next_scope_count(scopes, scopes.count, sc_mark, target);
+                    match has_disposes_above(@pools.disposes, call_depth, keep) {
+                        true ->
+                            match |bindings|::save_value(env, env_units, previous, units) {
+                                |bindings|::ReadResult::Value { value as saved } -> {
+                                    pop_scopes_to(scopes, env, keep);
+                                    match push_dispose_task(
+                                            pools,
+                                            DisposeTask {
+                                                owner_call_depth: call_depth,
+                                                target_call_depth: call_depth,
+                                                target_scope_depth: keep,
+                                                is_frame_exit: false,
+                                                has_err: false,
+                                                err_val: |primitive|::Value::Undefined,
+                                                cont_kind: DisposeContKind::Jump,
+                                                cont_pc: target,
+                                                cont_val: saved,
+                                                err_off: 0
+                                            }
+                                        ) {
+                                        true -> UnwindOutcome::Dispose,
+                                        false -> UnwindOutcome::Limit
+                                    }
+                                },
+                                |bindings|::ReadResult::Unsupported -> UnwindOutcome::Unsupported,
+                                |bindings|::ReadResult::Limit -> UnwindOutcome::Limit
+                            },
+                        false -> {
+                            pop_scopes_to(scopes, env, keep);
+                            pop_switches_for_jump(switches, sw_mark, target);
+                            pop_iters_for_jump(@mutable pools.iters, it_mark, target);
+                            UnwindOutcome::Jump { pc: target, value: previous }
+                        }
+                    }
                 },
                 false ->
-                    match top.phase {
-                        HandlerPhase::InTry ->
-                            match top.finally_pc != 0 {
-                                true ->
-                                    match top.finally_pc <= pending_length {
-                                        true ->
-                                            match |bindings|::save_value(env, env_units, previous, units) {
-                                                |bindings|::ReadResult::Value { value as saved } -> {
-                                                    pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
-                                                    pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
-                                                    pop_scopes_to(scopes, env, top.scope_mark);
-                                                    pop_switches_to(switches, top.switch_mark);
-                                                    pop_iters_to(@mutable pools.iters, top.iter_mark);
-                                                    restore_destruct(
-                                                        @mutable pools.destruct,
-                                                        top.destruct_val_mark,
-                                                        top.destruct_frame_mark,
-                                                        top.destruct_key_mark
-                                                    );
-                                                    handlers.items[top_index].phase = HandlerPhase::InFinally;
-                                                    handlers.items[top_index].pending_kind = PendingKind::Jump;
-                                                    handlers.items[top_index].pending_value = saved;
-                                                    handlers.items[top_index].pending_target = target;
-                                                    UnwindOutcome::Jump { pc: top.finally_pc, value: |primitive|::Value::Undefined }
-                                                },
-                                                |bindings|::ReadResult::Unsupported -> UnwindOutcome::Unsupported,
-                                                |bindings|::ReadResult::Limit -> UnwindOutcome::Limit
-                                            },
+                    match has_disposes_above(@pools.disposes, call_depth, top.scope_mark) {
+                        true ->
+                            match |bindings|::save_value(env, env_units, previous, units) {
+                                |bindings|::ReadResult::Value { value as saved } -> {
+                                    pop_scopes_to(scopes, env, top.scope_mark);
+                                    match push_dispose_task(
+                                            pools,
+                                            DisposeTask {
+                                                owner_call_depth: call_depth,
+                                                target_call_depth: call_depth,
+                                                target_scope_depth: top.scope_mark,
+                                                is_frame_exit: false,
+                                                has_err: false,
+                                                err_val: |primitive|::Value::Undefined,
+                                                cont_kind: DisposeContKind::Jump,
+                                                cont_pc: target,
+                                                cont_val: saved,
+                                                err_off: 0
+                                            }
+                                        ) {
+                                        true -> UnwindOutcome::Dispose,
                                         false -> UnwindOutcome::Limit
+                                    }
+                                },
+                                |bindings|::ReadResult::Unsupported -> UnwindOutcome::Unsupported,
+                                |bindings|::ReadResult::Limit -> UnwindOutcome::Limit
+                            },
+                        false ->
+                            match top.phase {
+                                HandlerPhase::InTry ->
+                                    match top.finally_pc != 0 {
+                                        true ->
+                                            match top.finally_pc <= pending_length {
+                                                true ->
+                                                    match |bindings|::save_value(env, env_units, previous, units) {
+                                                        |bindings|::ReadResult::Value { value as saved } -> {
+                                                            pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
+                                                            pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
+                                                            pop_scopes_to(scopes, env, top.scope_mark);
+                                                            pop_switches_to(switches, top.switch_mark);
+                                                            pop_iters_to(@mutable pools.iters, top.iter_mark);
+                                                            restore_destruct(
+                                                                @mutable pools.destruct,
+                                                                top.destruct_val_mark,
+                                                                top.destruct_frame_mark,
+                                                                top.destruct_key_mark
+                                                            );
+                                                            handlers.items[top_index].phase = HandlerPhase::InFinally;
+                                                            handlers.items[top_index].pending_kind = PendingKind::Jump;
+                                                            handlers.items[top_index].pending_value = saved;
+                                                            handlers.items[top_index].pending_target = target;
+                                                            UnwindOutcome::Jump { pc: top.finally_pc, value: |primitive|::Value::Undefined }
+                                                        },
+                                                        |bindings|::ReadResult::Unsupported -> UnwindOutcome::Unsupported,
+                                                        |bindings|::ReadResult::Limit -> UnwindOutcome::Limit
+                                                    },
+                                                false -> UnwindOutcome::Limit
+                                            },
+                                        false -> {
+                                            pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
+                                            pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
+                                            pop_scopes_to(scopes, env, top.scope_mark);
+                                            pop_switches_to(switches, top.switch_mark);
+                                            pop_iters_to(@mutable pools.iters, top.iter_mark);
+                                            restore_destruct(@mutable pools.destruct, top.destruct_val_mark, top.destruct_frame_mark, top.destruct_key_mark);
+                                            handlers.count = top_index;
+                                            match sw_mark <= switches.count && sc_mark <= scopes.count {
+                                                true ->
+                                                    unwind_jump(
+                                                        pending_length,
+                                                        target,
+                                                        previous,
+                                                        env,
+                                                        env_units,
+                                                        units,
+                                                        handlers,
+                                                        switches,
+                                                        scopes,
+                                                        pools,
+                                                        h_mark,
+                                                        sw_mark,
+                                                        sc_mark,
+                                                        it_mark,
+                                                        call_depth
+                                                    ),
+                                                false -> UnwindOutcome::Limit
+                                            }
+                                        }
                                     },
-                                false -> {
+                                HandlerPhase::InCatch -> {
+                                    pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
+                                    pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
+                                    pop_scopes_to(scopes, env, top.scope_mark);
+                                    exit_catch_env(env, top);
+                                    handlers.items[top_index].has_catch_env = false;
+                                    match top.finally_pc != 0 {
+                                        true ->
+                                            match top.finally_pc <= pending_length {
+                                                true ->
+                                                    match |bindings|::save_value(env, env_units, previous, units) {
+                                                        |bindings|::ReadResult::Value { value as saved } -> {
+                                                            pop_switches_to(switches, top.switch_mark);
+                                                            pop_iters_to(@mutable pools.iters, top.iter_mark);
+                                                            restore_destruct(
+                                                                @mutable pools.destruct,
+                                                                top.destruct_val_mark,
+                                                                top.destruct_frame_mark,
+                                                                top.destruct_key_mark
+                                                            );
+                                                            handlers.items[top_index].phase = HandlerPhase::InFinally;
+                                                            handlers.items[top_index].pending_kind = PendingKind::Jump;
+                                                            handlers.items[top_index].pending_value = saved;
+                                                            handlers.items[top_index].pending_target = target;
+                                                            UnwindOutcome::Jump { pc: top.finally_pc, value: |primitive|::Value::Undefined }
+                                                        },
+                                                        |bindings|::ReadResult::Unsupported -> UnwindOutcome::Unsupported,
+                                                        |bindings|::ReadResult::Limit -> UnwindOutcome::Limit
+                                                    },
+                                                false -> UnwindOutcome::Limit
+                                            },
+                                        false -> {
+                                            pop_switches_to(switches, top.switch_mark);
+                                            pop_iters_to(@mutable pools.iters, top.iter_mark);
+                                            restore_destruct(@mutable pools.destruct, top.destruct_val_mark, top.destruct_frame_mark, top.destruct_key_mark);
+                                            handlers.count = top_index;
+                                            match sw_mark <= switches.count && sc_mark <= scopes.count {
+                                                true ->
+                                                    unwind_jump(
+                                                        pending_length,
+                                                        target,
+                                                        previous,
+                                                        env,
+                                                        env_units,
+                                                        units,
+                                                        handlers,
+                                                        switches,
+                                                        scopes,
+                                                        pools,
+                                                        h_mark,
+                                                        sw_mark,
+                                                        sc_mark,
+                                                        it_mark,
+                                                        call_depth
+                                                    ),
+                                                false -> UnwindOutcome::Limit
+                                            }
+                                        }
+                                    }
+                                },
+                                HandlerPhase::InFinally -> {
                                     pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
                                     pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
                                     pop_scopes_to(scopes, env, top.scope_mark);
@@ -5366,100 +6100,13 @@ machine unwind_jump(
                                                 h_mark,
                                                 sw_mark,
                                                 sc_mark,
-                                                it_mark
-                                            ),
-                                        false -> UnwindOutcome::Limit
-                                    }
-                                }
-                            },
-                        HandlerPhase::InCatch -> {
-                            pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
-                            pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
-                            pop_scopes_to(scopes, env, top.scope_mark);
-                            exit_catch_env(env, top);
-                            handlers.items[top_index].has_catch_env = false;
-                            match top.finally_pc != 0 {
-                                true ->
-                                    match top.finally_pc <= pending_length {
-                                        true ->
-                                            match |bindings|::save_value(env, env_units, previous, units) {
-                                                |bindings|::ReadResult::Value { value as saved } -> {
-                                                    pop_switches_to(switches, top.switch_mark);
-                                                    pop_iters_to(@mutable pools.iters, top.iter_mark);
-                                                    restore_destruct(
-                                                        @mutable pools.destruct,
-                                                        top.destruct_val_mark,
-                                                        top.destruct_frame_mark,
-                                                        top.destruct_key_mark
-                                                    );
-                                                    handlers.items[top_index].phase = HandlerPhase::InFinally;
-                                                    handlers.items[top_index].pending_kind = PendingKind::Jump;
-                                                    handlers.items[top_index].pending_value = saved;
-                                                    handlers.items[top_index].pending_target = target;
-                                                    UnwindOutcome::Jump { pc: top.finally_pc, value: |primitive|::Value::Undefined }
-                                                },
-                                                |bindings|::ReadResult::Unsupported -> UnwindOutcome::Unsupported,
-                                                |bindings|::ReadResult::Limit -> UnwindOutcome::Limit
-                                            },
-                                        false -> UnwindOutcome::Limit
-                                    },
-                                false -> {
-                                    pop_switches_to(switches, top.switch_mark);
-                                    pop_iters_to(@mutable pools.iters, top.iter_mark);
-                                    restore_destruct(@mutable pools.destruct, top.destruct_val_mark, top.destruct_frame_mark, top.destruct_key_mark);
-                                    handlers.count = top_index;
-                                    match sw_mark <= switches.count && sc_mark <= scopes.count {
-                                        true ->
-                                            unwind_jump(
-                                                pending_length,
-                                                target,
-                                                previous,
-                                                env,
-                                                env_units,
-                                                units,
-                                                handlers,
-                                                switches,
-                                                scopes,
-                                                pools,
-                                                h_mark,
-                                                sw_mark,
-                                                sc_mark,
-                                                it_mark
+                                                it_mark,
+                                                call_depth
                                             ),
                                         false -> UnwindOutcome::Limit
                                     }
                                 }
                             }
-                        },
-                        HandlerPhase::InFinally -> {
-                            pop_field_inits_to(@mutable pools.field_inits, env, top.field_init_mark);
-                            pop_class_builds_to(@mutable pools.class_builds, env, top.class_build_mark);
-                            pop_scopes_to(scopes, env, top.scope_mark);
-                            pop_switches_to(switches, top.switch_mark);
-                            pop_iters_to(@mutable pools.iters, top.iter_mark);
-                            restore_destruct(@mutable pools.destruct, top.destruct_val_mark, top.destruct_frame_mark, top.destruct_key_mark);
-                            handlers.count = top_index;
-                            match sw_mark <= switches.count && sc_mark <= scopes.count {
-                                true ->
-                                    unwind_jump(
-                                        pending_length,
-                                        target,
-                                        previous,
-                                        env,
-                                        env_units,
-                                        units,
-                                        handlers,
-                                        switches,
-                                        scopes,
-                                        pools,
-                                        h_mark,
-                                        sw_mark,
-                                        sc_mark,
-                                        it_mark
-                                    ),
-                                false -> UnwindOutcome::Limit
-                            }
-                        }
                     }
             }
         }
@@ -5753,6 +6400,8 @@ data ExprDone [copy] {
     case ThrowTypeError(offset: u64);
     case StepClassBuild;
     case StepFieldInit;
+    case StepDispose;
+    case CatchDispose(thrown: |primitive|::Value);
     case CatchPromise(cf: CallFrame, thrown: |primitive|::Value);
     case Finish(result: Result);
 }
@@ -5990,6 +6639,212 @@ machine start_for_await_lookup(
     done
 }
 
+machine init_using_binding(
+    source: @[u8],
+    pending: @[|list|::Span],
+    pc: u64,
+    saved_val: |primitive|::Value,
+    env: @mutable |bindings|::Environment
+) -> |bindings|::Outcome
+    requires pc < pending.length
+    reaches none
+{
+    let item: |list|::Span = pending[pc];
+    let out: |bindings|::Outcome = match item.kind {
+        |list|::Kind::LexInit ->
+            match item.target >= pending.length {
+                true -> |bindings|::Outcome::Limit,
+                false -> {
+                    let decl: |list|::Span = pending[item.target];
+                    match decl.stop <= decl.start || decl.stop > source.length {
+                        true -> |bindings|::Outcome::Limit,
+                        false -> |bindings|::init_lexical_saved(env, @source[decl.start..decl.stop], saved_val)
+                    }
+                }
+            },
+        |list|::Kind::ForIterNext ->
+            match item.stop <= item.start || item.stop > source.length {
+                true -> |bindings|::Outcome::Limit,
+                false -> |bindings|::init_lexical_saved(env, @source[item.start..item.stop], saved_val)
+            },
+        _ -> |bindings|::Outcome::Limit
+    };
+    out
+}
+
+machine finish_using_push_and_init(
+    source: @[u8],
+    pending: @[|list|::Span],
+    pc: u64,
+    previous: |primitive|::Value,
+    is_async: bool8,
+    wrap_sync: bool8,
+    saved_val: |primitive|::Value,
+    method: |primitive|::Value,
+    err_offset: u64,
+    env: @mutable |bindings|::Environment,
+    scopes: @ScopeStack,
+    calls: @CallStack,
+    pools: @mutable VmPools
+) -> ExprDone
+    requires pc < pending.length
+    reaches none
+{
+    let limit: ExprDone = ExprDone::Finish { result: Result::Limit };
+    let done: ExprDone = match !is_callable_stmt(method) {
+        true -> ExprDone::ThrowTypeError { offset: err_offset },
+        false ->
+            match push_dispose_entry(
+                    pools,
+                    DisposeEntry {
+                        resource: saved_val,
+                        method: method,
+                        is_async: is_async,
+                        wrap_sync: wrap_sync,
+                        scope_depth: scopes.count,
+                        call_depth: calls.count
+                    }
+                ) {
+                false -> limit,
+                true ->
+                    match init_using_binding(source, pending, pc, saved_val, env) {
+                        |bindings|::Outcome::Ready -> ExprDone::Next { pc: pc + 1, previous: previous },
+                        |bindings|::Outcome::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: err_offset } },
+                        |bindings|::Outcome::Limit -> limit
+                    }
+            }
+    };
+    done
+}
+
+machine start_using_sync_fallback(
+    source: @[u8],
+    pending: @[|list|::Span],
+    pc: u64,
+    previous: |primitive|::Value,
+    saved_val: |primitive|::Value,
+    err_offset: u64,
+    env: @mutable |bindings|::Environment,
+    scopes: @ScopeStack,
+    calls: @CallStack,
+    pools: @mutable VmPools
+) -> ExprDone
+    requires pc < pending.length
+    reaches none
+{
+    mutable empty_k: [u16; 1] = [0u16];
+    let done: ExprDone = match read_stmt_prop_k(@env.heap, saved_val, true, |heap|::SYM_DISPOSE, @empty_k[..0]) {
+        |heap|::PropGetResult::Limit -> ExprDone::Finish { result: Result::Limit },
+        |heap|::PropGetResult::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: err_offset } },
+        |heap|::PropGetResult::Getter { getter } ->
+            match is_callable_stmt(getter) {
+                true -> ExprDone::InvokeStmtCall {
+                        callee: getter,
+                        receiver: saved_val,
+                        resume_kind: RK_USING_ASYNC_SYNC_GETTER,
+                        aux: saved_val
+                    },
+                false -> ExprDone::ThrowTypeError { offset: err_offset }
+            },
+        |heap|::PropGetResult::Value { value as sync_method } ->
+            finish_using_push_and_init(source, pending, pc, previous, true, true, saved_val, sync_method, err_offset, env, scopes, calls, pools)
+    };
+    done
+}
+
+// ES2025 AddDisposableResource + InitializeBinding for `using` / `await using`.
+machine start_using_init(
+    source: @[u8],
+    pending: @[|list|::Span],
+    pc: u64,
+    previous: |primitive|::Value,
+    is_async: bool8,
+    saved_val: |primitive|::Value,
+    err_offset: u64,
+    env: @mutable |bindings|::Environment,
+    scopes: @ScopeStack,
+    calls: @CallStack,
+    pools: @mutable VmPools
+) -> ExprDone
+    requires pc < pending.length
+    reaches none
+{
+    let limit: ExprDone = ExprDone::Finish { result: Result::Limit };
+    let is_nullish: bool8 = (saved_val in |primitive|::Value::Undefined) || (saved_val in |primitive|::Value::Null);
+    let done: ExprDone = match {
+        is_nullish -> {
+            let push_ok: bool8 = match is_async {
+                false -> true,
+                true ->
+                    push_dispose_entry(
+                        pools,
+                        DisposeEntry {
+                            resource: |primitive|::Value::Undefined,
+                            method: |primitive|::Value::Undefined,
+                            is_async: true,
+                            wrap_sync: false,
+                            scope_depth: scopes.count,
+                            call_depth: calls.count
+                        }
+                    )
+            };
+            match push_ok {
+                false -> limit,
+                true ->
+                    match init_using_binding(source, pending, pc, saved_val, env) {
+                        |bindings|::Outcome::Ready -> ExprDone::Next { pc: pc + 1, previous: previous },
+                        |bindings|::Outcome::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: err_offset } },
+                        |bindings|::Outcome::Limit -> limit
+                    }
+            }
+        },
+        !is_js_obj_stmt(saved_val) -> ExprDone::ThrowTypeError { offset: err_offset },
+        !is_async -> {
+            mutable empty_k: [u16; 1] = [0u16];
+            match read_stmt_prop_k(@env.heap, saved_val, true, |heap|::SYM_DISPOSE, @empty_k[..0]) {
+                |heap|::PropGetResult::Limit -> limit,
+                |heap|::PropGetResult::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: err_offset } },
+                |heap|::PropGetResult::Getter { getter } ->
+                    match is_callable_stmt(getter) {
+                        true -> ExprDone::InvokeStmtCall {
+                                callee: getter,
+                                receiver: saved_val,
+                                resume_kind: RK_USING_SYNC_GETTER,
+                                aux: saved_val
+                            },
+                        false -> ExprDone::ThrowTypeError { offset: err_offset }
+                    },
+                |heap|::PropGetResult::Value { value as method } ->
+                    finish_using_push_and_init(source, pending, pc, previous, false, false, saved_val, method, err_offset, env, scopes, calls, pools)
+            }
+        },
+        _ -> {
+            mutable empty_k: [u16; 1] = [0u16];
+            match read_stmt_prop_k(@env.heap, saved_val, true, |heap|::SYM_ASYNC_DISPOSE, @empty_k[..0]) {
+                |heap|::PropGetResult::Limit -> limit,
+                |heap|::PropGetResult::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: err_offset } },
+                |heap|::PropGetResult::Getter { getter } ->
+                    match is_callable_stmt(getter) {
+                        true -> ExprDone::InvokeStmtCall {
+                                callee: getter,
+                                receiver: saved_val,
+                                resume_kind: RK_USING_ASYNC_GETTER,
+                                aux: saved_val
+                            },
+                        false -> ExprDone::ThrowTypeError { offset: err_offset }
+                    },
+                |heap|::PropGetResult::Value { value as method } ->
+                    match (method in |primitive|::Value::Undefined) || (method in |primitive|::Value::Null) {
+                        true -> start_using_sync_fallback(source, pending, pc, previous, saved_val, err_offset, env, scopes, calls, pools),
+                        false ->
+                            finish_using_push_and_init(source, pending, pc, previous, true, false, saved_val, method, err_offset, env, scopes, calls, pools)
+                    }
+            }
+        }
+    };
+    done
+}
+
 // Complete a statement after its expression finished evaluating to current (in units[expr_unit_base..]).
 machine complete_expr(
     source: @[u8],
@@ -6024,9 +6879,16 @@ machine complete_expr(
                         true -> limit,
                         false -> {
                             let decl: |list|::Span = pending[item.target];
-                            match decl.stop <= decl.start || decl.stop > source.length {
-                                true -> limit,
-                                false ->
+                            match {
+                                decl.stop <= decl.start || decl.stop > source.length -> limit,
+                                decl.target >= 2 ->
+                                    match |bindings|::save_value(env, env_units, current, @units[expr_unit_base..]) {
+                                        |bindings|::ReadResult::Value { value as saved_val } ->
+                                            start_using_init(source, pending, pc, previous, decl.target == 3, saved_val, decl.start, env, scopes, calls, pools),
+                                        |bindings|::ReadResult::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: decl.start } },
+                                        |bindings|::ReadResult::Limit -> limit
+                                    },
+                                _ ->
                                     match |bindings|::init_lexical(env, env_units, @source[decl.start..decl.stop], current, @units[expr_unit_base..]) {
                                         |bindings|::Outcome::Ready -> ExprDone::Next { pc: pc + 1, previous: previous },
                                         |bindings|::Outcome::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: decl.start } },
@@ -6071,8 +6933,6 @@ machine complete_expr(
                     },
                 |list|::Kind::ForAwaitOfEnter ->
                     match {
-                        pc + 1 < pending.length && (pending[pc + 1].kind in |list|::Kind::ForIterNext) && pending[pc + 1].target >= 7 ->
-                            ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
                         item.target > pending.length || pools.iters.count >= pools.iters.items.length || pools.iters.key_used > pools.iters.key_slots.length ->
                             limit,
                         _ -> {
@@ -6117,8 +6977,6 @@ machine complete_expr(
                     },
                 |list|::Kind::ForOfEnter ->
                     match {
-                        pc + 1 < pending.length && (pending[pc + 1].kind in |list|::Kind::ForIterNext) && pending[pc + 1].target >= 7 ->
-                            ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
                         item.target > pending.length || pools.iters.count >= pools.iters.items.length || pools.iters.key_used > pools.iters.key_slots.length ->
                             limit,
                         _ -> {
@@ -6312,6 +7170,8 @@ machine complete_expr(
                                     },
                                 UnwindOutcome::Thrown { value as thrown } -> ExprDone::Finish { result: Result::Thrown { value: thrown } },
                                 UnwindOutcome::CatchPromise { cf, thrown } -> ExprDone::CatchPromise { cf: cf, thrown: thrown },
+                                UnwindOutcome::Dispose -> ExprDone::StepDispose,
+                                UnwindOutcome::CatchDispose { thrown } -> ExprDone::CatchDispose { thrown: thrown },
                                 UnwindOutcome::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
                                 _ -> limit
                             },
@@ -6335,6 +7195,7 @@ machine complete_expr(
                                                 false -> limit
                                             },
                                         UnwindOutcome::ReturnFrame { saved_ret as ret_val } -> ExprDone::ReturnFrame { saved_ret: ret_val },
+                                        UnwindOutcome::Dispose -> ExprDone::StepDispose,
                                         UnwindOutcome::Unsupported -> ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
                                         _ -> limit
                                     }
@@ -6687,6 +7548,9 @@ machine complete_expr(
                                                                                     ExprDone::Finish { result: Result::Thrown { value: thrown } },
                                                                                 UnwindOutcome::CatchPromise { cf, thrown } ->
                                                                                     ExprDone::CatchPromise { cf: cf, thrown: thrown },
+                                                                                UnwindOutcome::Dispose -> ExprDone::StepDispose,
+                                                                                UnwindOutcome::CatchDispose { thrown } ->
+                                                                                    ExprDone::CatchDispose { thrown: thrown },
                                                                                 UnwindOutcome::Unsupported ->
                                                                                     ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
                                                                                 _ -> limit
@@ -6770,6 +7634,9 @@ machine complete_expr(
                                                                                     ExprDone::Finish { result: Result::Thrown { value: thrown } },
                                                                                 UnwindOutcome::CatchPromise { cf, thrown } ->
                                                                                     ExprDone::CatchPromise { cf: cf, thrown: thrown },
+                                                                                UnwindOutcome::Dispose -> ExprDone::StepDispose,
+                                                                                UnwindOutcome::CatchDispose { thrown } ->
+                                                                                    ExprDone::CatchDispose { thrown: thrown },
                                                                                 UnwindOutcome::Unsupported ->
                                                                                     ExprDone::Finish { result: Result::Unsupported { offset: item.start } },
                                                                                 _ -> limit
@@ -6996,6 +7863,8 @@ machine dispatch_expr(
                         4
                     ),
                 ExprDone::CatchPromise { cf, thrown } -> GenAction::CatchPromise { cf: cf, thrown: thrown },
+                ExprDone::StepDispose -> GenAction::StepDispose { pc: pc },
+                ExprDone::CatchDispose { thrown } -> GenAction::CatchDispose { pc: pc, thrown: thrown },
                 ExprDone::Finish { result as finished } -> GenAction::Finish { result: finished }
             },
         |expression|::StepResult::Call { callee, has_receiver, receiver, is_construct, is_super_call, super_target_owner, has_nt_proto, nt_proto, arg_base, argc, node_count, depth, cursor, offset } -> {
@@ -7281,6 +8150,8 @@ machine dispatch_expr(
                                 UnwindOutcome::Jump { pc as next_pc, value as next_value } -> GenAction::Fetch { pc: next_pc, previous: next_value },
                                 UnwindOutcome::Thrown { value as thrown } -> GenAction::Finish { result: Result::Thrown { value: thrown } },
                                 UnwindOutcome::CatchPromise { cf, thrown } -> GenAction::CatchPromise { cf: cf, thrown: thrown },
+                                UnwindOutcome::Dispose -> GenAction::StepDispose { pc: 0 },
+                                UnwindOutcome::CatchDispose { thrown } -> GenAction::CatchDispose { pc: 0, thrown: thrown },
                                 UnwindOutcome::Unsupported -> GenAction::Finish { result: Result::Unsupported { offset: item.start } },
                                 _ -> limit
                             },
@@ -8021,6 +8892,8 @@ data StmtCallNext [copy] {
     case YieldForIter(value: |primitive|::Value);
     case Call(callee: |primitive|::Value, receiver: |primitive|::Value, resume_kind: u8, aux: |primitive|::Value);
     case SuspendAsyncStmt(wait_kind: u8, awaited: |primitive|::Value, aux: |primitive|::Value);
+    case StepDispose;
+    case ThrowTypeError(offset: u64);
     case Finish(result: Result);
 }
 
@@ -8859,7 +9732,30 @@ machine step_for_await_resume(
     next
 }
 
-machine step_stmt_call_resume(
+machine expr_done_to_stmt_call_next(
+    done: ExprDone
+) -> StmtCallNext
+    reaches none
+{
+    transition done {
+        ExprDone::Next { pc, previous } -> StmtCallNext::Next { pc: pc, previous: previous },
+        ExprDone::InvokeStmtCall { callee, receiver, resume_kind, aux } ->
+            StmtCallNext::Call {
+                callee: callee,
+                receiver: receiver,
+                resume_kind: resume_kind,
+                aux: aux
+            },
+        ExprDone::SuspendAsyncStmt { wait_kind, awaited, aux } -> StmtCallNext::SuspendAsyncStmt { wait_kind: wait_kind, awaited: awaited, aux: aux },
+        ExprDone::ThrowTypeError { offset } -> StmtCallNext::ThrowTypeError { offset: offset },
+        ExprDone::StepDispose -> StmtCallNext::StepDispose,
+        ExprDone::Finish { result } -> StmtCallNext::Finish { result: result },
+        _ -> StmtCallNext::Finish { result: Result::Limit }
+    }
+}
+
+machine step_using_resume(
+    source: @[u8],
     pending: @[|list|::Span],
     pc: u64,
     previous: |primitive|::Value,
@@ -8867,6 +9763,95 @@ machine step_stmt_call_resume(
     aux: |primitive|::Value,
     saved_ret: |primitive|::Value,
     env: @mutable |bindings|::Environment,
+    scopes: @ScopeStack,
+    calls: @CallStack,
+    pools: @mutable VmPools
+) -> StmtCallNext
+    requires pc < pending.length
+    reaches none
+{
+    let item: |list|::Span = pending[pc];
+    let err_off: u64 = item.start;
+    let next: StmtCallNext = match resume_kind {
+        61 ->
+            expr_done_to_stmt_call_next(finish_using_push_and_init(
+                source,
+                pending,
+                pc,
+                previous,
+                false,
+                false,
+                aux,
+                saved_ret,
+                err_off,
+                env,
+                scopes,
+                calls,
+                pools
+            )),
+        62 ->
+            match (saved_ret in |primitive|::Value::Undefined) || (saved_ret in |primitive|::Value::Null) {
+                true -> expr_done_to_stmt_call_next(start_using_sync_fallback(source, pending, pc, previous, aux, err_off, env, scopes, calls, pools)),
+                false ->
+                    expr_done_to_stmt_call_next(finish_using_push_and_init(
+                        source,
+                        pending,
+                        pc,
+                        previous,
+                        true,
+                        false,
+                        aux,
+                        saved_ret,
+                        err_off,
+                        env,
+                        scopes,
+                        calls,
+                        pools
+                    ))
+            },
+        63 ->
+            expr_done_to_stmt_call_next(finish_using_push_and_init(
+                source,
+                pending,
+                pc,
+                previous,
+                true,
+                true,
+                aux,
+                saved_ret,
+                err_off,
+                env,
+                scopes,
+                calls,
+                pools
+            )),
+        64 -> StmtCallNext::StepDispose,
+        65 -> StmtCallNext::SuspendAsyncStmt {
+                wait_kind: AWAIT_DISPOSE,
+                awaited: saved_ret,
+                aux: |primitive|::Value::Undefined
+            },
+        66 -> StmtCallNext::SuspendAsyncStmt {
+                wait_kind: AWAIT_DISPOSE,
+                awaited: |primitive|::Value::Undefined,
+                aux: |primitive|::Value::Undefined
+            },
+        _ -> StmtCallNext::Finish { result: Result::Limit }
+    };
+    next
+}
+
+machine step_stmt_call_resume(
+    source: @[u8],
+    pending: @[|list|::Span],
+    pc: u64,
+    previous: |primitive|::Value,
+    resume_kind: u8,
+    aux: |primitive|::Value,
+    saved_ret: |primitive|::Value,
+    env: @mutable |bindings|::Environment,
+    scopes: @ScopeStack,
+    calls: @CallStack,
     pools: @mutable VmPools
 ) -> StmtCallNext
     requires pc < pending.length
@@ -8878,6 +9863,8 @@ machine step_stmt_call_resume(
         resume_kind >= 14 && resume_kind <= 18 -> step_destruct_elem_resume(pending, pc, previous, resume_kind, aux, saved_ret, env, pools),
         resume_kind >= 19 && resume_kind <= 21 -> step_destruct_rest_resume(pending, pc, previous, resume_kind, aux, saved_ret, env, pools),
         resume_kind >= 50 && resume_kind <= 60 -> step_for_await_resume(pending, pc, previous, resume_kind, aux, saved_ret, env, pools),
+        resume_kind >= RK_USING_SYNC_GETTER && resume_kind <= RK_DISPOSE_ASYNC_WRAP ->
+            step_using_resume(source, pending, pc, previous, resume_kind, aux, saved_ret, env, scopes, calls, pools),
         _ -> StmtCallNext::Finish { result: Result::Limit }
     };
     next
@@ -8972,6 +9959,51 @@ machine deliver_for_iter_yield(
     let limit: GenAction = GenAction::Finish { result: Result::Limit };
     let item: |list|::Span = pending[pc];
     let action: GenAction = match {
+        item.target == 7 || item.target == 8 ->
+            match item.stop <= item.start || item.stop > source.length || scopes.count >= scopes.items.length || pools.iters.count == 0 || pools.iters.count > pools.iters.items.length {
+                true -> limit,
+                false -> {
+                    let lhs_name: @[u8] = @source[item.start..item.stop];
+                    let iter_exit: u64 = pools.iters.items[pools.iters.count - 1].exit_pc;
+                    let restore_env: u64 = env.current_env;
+                    let env_mark: u64 = env.count;
+                    match |bindings|::enter_env(env, restore_env) {
+                        |bindings|::Outcome::Ready -> {
+                            let sslot: u64 = scopes.count;
+                            scopes.items[sslot] = ScopeFrame {
+                                enter_pc: pc + 1,
+                                exit_pc: iter_exit,
+                                env_mark: env_mark,
+                                closing_env: env.current_env,
+                                restore_env: restore_env
+                            };
+                            scopes.count = sslot + 1;
+                            match |bindings|::push_lexical(env, lhs_name, true) {
+                                |bindings|::Outcome::Ready -> {
+                                    let done: ExprDone = start_using_init(
+                                        source,
+                                        pending,
+                                        pc,
+                                        previous,
+                                        item.target == 8,
+                                        yielded,
+                                        item.start,
+                                        env,
+                                        scopes,
+                                        calls,
+                                        pools
+                                    );
+                                    stmt_call_next_to_action(pc, previous, expr_done_to_stmt_call_next(done))
+                                },
+                                |bindings|::Outcome::Unsupported -> GenAction::Finish { result: Result::Unsupported { offset: item.start } },
+                                |bindings|::Outcome::Limit -> limit
+                            }
+                        },
+                        |bindings|::Outcome::Unsupported -> GenAction::Finish { result: Result::Unsupported { offset: item.start } },
+                        |bindings|::Outcome::Limit -> limit
+                    }
+                }
+            },
         item.target == 6 -> {
             let expr_unit_base: u64 = expr_unit_offset(item.kind, previous, pools.unit_base);
             match {
@@ -9501,7 +10533,7 @@ machine step_resume_yield_star(
                                                                     },
                                                                 false -> {
                                                                     let cf: CallFrame = calls.items[calls.count - 1];
-                                                                    match !save_gen_stacks(slot, cf, env, handlers, switches, scopes, pools) {
+                                                                    match !save_gen_stacks(slot, cf, calls.count, env, handlers, switches, scopes, pools) {
                                                                         true -> GenStep::Limit,
                                                                         false -> {
                                                                             pools.generators.items[slot].state = GEN_SUSPENDED_YIELD;
@@ -9612,7 +10644,7 @@ machine step_suspend_gen(
                                             }
                                         },
                                         false ->
-                                            match !save_gen_stacks(slot, cf, env, handlers, switches, scopes, pools) {
+                                            match !save_gen_stacks(slot, cf, calls.count, env, handlers, switches, scopes, pools) {
                                                 true -> GenStep::Limit,
                                                 false -> {
                                                     pools.generators.items[slot].state = GEN_SUSPENDED_YIELD;
@@ -10109,7 +11141,7 @@ machine step_async_gen_method(
                                                     pools.call_arg_count = arg_base;
                                                     pools.generators.items[slot].state = GEN_EXECUTING;
                                                     env.current_env = gen_st.current_env_id;
-                                                    match restore_gen_stacks(slot, second_cf, handlers, switches, scopes, pools) {
+                                                    match restore_gen_stacks(slot, second_cf, calls.count, handlers, switches, scopes, pools) {
                                                         false -> GenStep::Limit,
                                                         true ->
                                                             match gen_st.in_yield_star {
@@ -10472,7 +11504,7 @@ machine step_gen_method(
                                                     pools.call_arg_count = arg_base;
                                                     pools.generators.items[slot].state = GEN_EXECUTING;
                                                     env.current_env = gen_st.current_env_id;
-                                                    match restore_gen_stacks(slot, new_cf, handlers, switches, scopes, pools) {
+                                                    match restore_gen_stacks(slot, new_cf, calls.count, handlers, switches, scopes, pools) {
                                                         false -> GenStep::Limit,
                                                         true ->
                                                             match gen_st.in_yield_star {
@@ -10531,6 +11563,8 @@ machine stmt_call_next_to_action(
                 awaited: awaited,
                 aux: aux
             },
+        StmtCallNext::StepDispose -> GenAction::StepDispose { pc: pc },
+        StmtCallNext::ThrowTypeError { offset } -> GenAction::ThrowTypeError { pc: pc, err_off: offset },
         StmtCallNext::Finish { result as finished } -> GenAction::Finish { result: finished }
     }
 }
@@ -10618,7 +11652,19 @@ machine advance_gen_step(
                                             )
                                         },
                                         false -> {
-                                            let step_next: StmtCallNext = step_stmt_call_resume(pending, pc, previous, resume_kind, aux, ret_val, env, pools);
+                                            let step_next: StmtCallNext = step_stmt_call_resume(
+                                                source,
+                                                pending,
+                                                pc,
+                                                previous,
+                                                resume_kind,
+                                                aux,
+                                                ret_val,
+                                                env,
+                                                scopes,
+                                                calls,
+                                                pools
+                                            );
                                             stmt_call_next_to_action(pc, previous, step_next)
                                         }
                                     }
@@ -10708,6 +11754,8 @@ machine advance_gen_step(
                         UnwindOutcome::Jump { pc as next_pc, value as next_value } -> GenAction::Fetch { pc: next_pc, previous: next_value },
                         UnwindOutcome::Thrown { value as thrown } -> GenAction::Finish { result: Result::Thrown { value: thrown } },
                         UnwindOutcome::CatchPromise { cf, thrown } -> GenAction::CatchPromise { cf: cf, thrown: thrown },
+                        UnwindOutcome::Dispose -> GenAction::StepDispose { pc: 0 },
+                        UnwindOutcome::CatchDispose { thrown } -> GenAction::CatchDispose { pc: 0, thrown: thrown },
                         UnwindOutcome::Unsupported -> GenAction::Finish { result: Result::Unsupported { offset: err_off } },
                         _ -> limit
                     },
@@ -10715,6 +11763,7 @@ machine advance_gen_step(
                     match unwind_return_saved(pending.length, ret_val, env, handlers, switches, scopes, calls, pools) {
                         UnwindOutcome::Jump { pc as next_pc, value as next_value } -> GenAction::Fetch { pc: next_pc, previous: next_value },
                         UnwindOutcome::ReturnFrame { saved_ret } -> GenAction::ResumeCall { pc: ret_pc, saved_ret: saved_ret },
+                        UnwindOutcome::Dispose -> GenAction::StepDispose { pc: 0 },
                         UnwindOutcome::Unsupported -> GenAction::Finish { result: Result::Unsupported { offset: err_off } },
                         _ -> limit
                     },
@@ -10930,7 +11979,19 @@ machine prepare_stmt_call_arg(
                                             )
                                         },
                                         false -> {
-                                            let step_next: StmtCallNext = step_stmt_call_resume(pending, pc, previous, resume_kind, aux, ret_val, env, pools);
+                                            let step_next: StmtCallNext = step_stmt_call_resume(
+                                                source,
+                                                pending,
+                                                pc,
+                                                previous,
+                                                resume_kind,
+                                                aux,
+                                                ret_val,
+                                                env,
+                                                scopes,
+                                                calls,
+                                                pools
+                                            );
                                             stmt_call_next_to_action(pc, previous, step_next)
                                         }
                                     }
@@ -11079,6 +12140,7 @@ machine prepare_stmt_call_arg(
                                                         },
                                                         false -> {
                                                             let step_next: StmtCallNext = step_stmt_call_resume(
+                                                                source,
                                                                 pending,
                                                                 pc,
                                                                 previous,
@@ -11086,6 +12148,8 @@ machine prepare_stmt_call_arg(
                                                                 aux,
                                                                 ret_val,
                                                                 env,
+                                                                scopes,
+                                                                calls,
                                                                 pools
                                                             );
                                                             stmt_call_next_to_action(pc, previous, step_next)
@@ -11497,6 +12561,8 @@ machine promise_throw_type_error(
                 UnwindOutcome::Jump { pc as next_pc, value as next_value } -> GenAction::Fetch { pc: next_pc, previous: next_value },
                 UnwindOutcome::Thrown { value as thrown } -> GenAction::Finish { result: Result::Thrown { value: thrown } },
                 UnwindOutcome::CatchPromise { cf, thrown } -> GenAction::CatchPromise { cf: cf, thrown: thrown },
+                UnwindOutcome::Dispose -> GenAction::StepDispose { pc: 0 },
+                UnwindOutcome::CatchDispose { thrown } -> GenAction::CatchDispose { pc: 0, thrown: thrown },
                 UnwindOutcome::Unsupported -> GenAction::Finish { result: Result::Unsupported { offset: err_off } },
                 _ -> GenAction::Finish { result: Result::Limit }
             }
@@ -11525,6 +12591,8 @@ machine promise_throw_val(
         UnwindOutcome::Jump { pc as next_pc, value as next_value } -> GenAction::Fetch { pc: next_pc, previous: next_value },
         UnwindOutcome::Thrown { value as thrown } -> GenAction::Finish { result: Result::Thrown { value: thrown } },
         UnwindOutcome::CatchPromise { cf, thrown } -> GenAction::CatchPromise { cf: cf, thrown: thrown },
+        UnwindOutcome::Dispose -> GenAction::StepDispose { pc: 0 },
+        UnwindOutcome::CatchDispose { thrown } -> GenAction::CatchDispose { pc: 0, thrown: thrown },
         UnwindOutcome::Unsupported -> GenAction::Finish { result: Result::Unsupported { offset: err_off } },
         _ -> GenAction::Finish { result: Result::Limit }
     };
@@ -14224,7 +15292,7 @@ machine step_async_await(
                                     pools.generators.items[slot].pc = pc;
                                     pools.generators.items[slot].previous = saved_prev;
                                     pools.call_arg_count = cf.arg_base;
-                                    match !save_gen_stacks(slot, cf, env, handlers, switches, scopes, pools) {
+                                    match !save_gen_stacks(slot, cf, calls.count, env, handlers, switches, scopes, pools) {
                                         true -> limit,
                                         false -> {
                                             pools.generators.items[slot].state = GEN_SUSPENDED_YIELD;
@@ -14324,7 +15392,7 @@ machine step_suspend_async_stmt(
                                 false -> {}
                             };
                             pools.call_arg_count = cf.arg_base;
-                            match !save_gen_stacks(slot, cf, env, handlers, switches, scopes, pools) {
+                            match !save_gen_stacks(slot, cf, calls.count, env, handlers, switches, scopes, pools) {
                                 true -> limit,
                                 false -> {
                                     pools.generators.items[slot].state = GEN_SUSPENDED_YIELD;
@@ -14647,7 +15715,7 @@ machine drain_async_gen_queue(
                                     };
                                     calls.items[cf_slot] = new_cf;
                                     calls.count = cf_slot + 1;
-                                    match !restore_gen_stacks(slot, new_cf, handlers, switches, scopes, pools) {
+                                    match !restore_gen_stacks(slot, new_cf, calls.count, handlers, switches, scopes, pools) {
                                         true -> limit,
                                         false -> {
                                             pools.generators.items[slot].state = GEN_EXECUTING;
@@ -14819,12 +15887,26 @@ machine step_async_resume_microtask(
                     };
                     calls.items[cf_slot] = new_cf;
                     calls.count = cf_slot + 1;
-                    match !restore_gen_stacks(slot, new_cf, handlers, switches, scopes, pools) {
+                    match !restore_gen_stacks(slot, new_cf, calls.count, handlers, switches, scopes, pools) {
                         true -> limit,
                         false -> {
                             pools.generators.items[slot].state = GEN_EXECUTING;
                             env.current_env = gen_st.current_env_id;
                             match wk {
+                                9 ->
+                                    match is_reject {
+                                        false -> GenAction::StepDispose { pc: gen_st.pc },
+                                        true ->
+                                            match pools.dispose_tasks.count == 0 || pools.dispose_tasks.count > pools.dispose_tasks.items.length {
+                                                true -> limit,
+                                                false ->
+                                                    match chain_dispose_error(env, env_units, pools.dispose_tasks.count - 1, pools, resume_val) {
+                                                        |builtins|::CallResult::Value { value as _ } -> GenAction::StepDispose { pc: gen_st.pc },
+                                                        |builtins|::CallResult::Unsupported -> GenAction::Finish { result: Result::Unsupported { offset: 0 } },
+                                                        |builtins|::CallResult::Limit -> limit
+                                                    }
+                                            }
+                                    },
                                 1 -> {
                                     pools.generators.items[slot].in_yield_star = false;
                                     advance_gen_step(
@@ -15810,6 +16892,168 @@ machine step_promise_throw(
     act
 }
 
+// Record a synchronous throw from a disposer CallFrame into the active DisposeTask
+// (chaining SuppressedError when an earlier error is active) and resume disposal.
+machine step_catch_dispose(
+    pc: u64,
+    thrown: |primitive|::Value,
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    pools: @mutable VmPools
+) -> GenAction
+    reaches none
+{
+    let limit: GenAction = GenAction::Finish { result: Result::Limit };
+    let act: GenAction = match pools.dispose_tasks.count == 0 || pools.dispose_tasks.count > pools.dispose_tasks.items.length {
+        true -> limit,
+        false ->
+            match chain_dispose_error(env, env_units, pools.dispose_tasks.count - 1, pools, thrown) {
+                |builtins|::CallResult::Value { value as _ } -> GenAction::StepDispose { pc: pc },
+                |builtins|::CallResult::Unsupported -> GenAction::Finish { result: Result::Unsupported { offset: 0 } },
+                |builtins|::CallResult::Limit -> limit
+            }
+    };
+    act
+}
+
+// Advance the active LIFO disposal task on pools.dispose_tasks:
+// either invoke/await the next resource above (target_call_depth, target_scope_depth),
+// or pop the task and resume its saved Normal/Jump/Return/Throw continuation.
+machine step_dispose(
+    source: @[u8],
+    pending: @[|list|::Span],
+    pc: u64,
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    handlers: @mutable HandlerStack,
+    switches: @mutable SwitchStack,
+    scopes: @mutable ScopeStack,
+    calls: @mutable CallStack,
+    pools: @mutable VmPools,
+    nodes: @mutable [|tree|::Node],
+    frames: @mutable [|expression|::Frame],
+    units: @mutable [u16]
+) -> GenAction
+    requires handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length, calls.count <= calls.items.length
+    ensures handlers.count <= handlers.items.length, switches.count <= switches.items.length, scopes.count <= scopes.items.length, calls.count <= calls.items.length
+    reaches none
+{
+    let limit: GenAction = GenAction::Finish { result: Result::Limit };
+    let act: GenAction = match {
+        pending.length == 0 -> limit,
+        pools.dispose_tasks.count == 0 || pools.dispose_tasks.count > pools.dispose_tasks.items.length -> limit,
+        pools.disposes.count > pools.disposes.items.length -> limit,
+        _ -> {
+            let safe_pc: u64 = match pc < pending.length {
+                true -> pc,
+                false -> 0
+            };
+            let task_idx: u64 = pools.dispose_tasks.count - 1;
+            let task: DisposeTask = pools.dispose_tasks.items[task_idx];
+            match has_disposes_above(@pools.disposes, task.target_call_depth, task.target_scope_depth) && pools.disposes.count > 0 {
+                true -> {
+                    let d_idx: u64 = pools.disposes.count - 1;
+                    let entry: DisposeEntry = pools.disposes.items[d_idx];
+                    pools.disposes.count = d_idx;
+                    match entry.method in |primitive|::Value::Undefined {
+                        true ->
+                            GenAction::SuspendAsyncStmt {
+                                pc: safe_pc,
+                                previous: |primitive|::Value::Undefined,
+                                wait_kind: AWAIT_DISPOSE,
+                                awaited: |primitive|::Value::Undefined,
+                                aux: |primitive|::Value::Undefined
+                            },
+                        false -> {
+                            let rk: u8 = match entry.is_async {
+                                false -> RK_DISPOSE_SYNC,
+                                true ->
+                                    match entry.wrap_sync {
+                                        true -> RK_DISPOSE_ASYNC_WRAP,
+                                        false -> RK_DISPOSE_ASYNC
+                                    }
+                            };
+                            prepare_stmt_call_arg(
+                                source,
+                                pending,
+                                safe_pc,
+                                |primitive|::Value::Undefined,
+                                entry.method,
+                                entry.resource,
+                                false,
+                                |primitive|::Value::Undefined,
+                                rk,
+                                |primitive|::Value::Undefined,
+                                env,
+                                env_units,
+                                handlers,
+                                switches,
+                                scopes,
+                                calls,
+                                pools,
+                                nodes,
+                                frames,
+                                units
+                            )
+                        }
+                    }
+                },
+                false -> {
+                    pools.dispose_tasks.count = task_idx;
+                    match task.has_err {
+                        true ->
+                            match unwind_throw_saved(pending.length, task.err_val, env, @env_units[..], units, handlers, switches, scopes, calls, pools, 128) {
+                                UnwindOutcome::Jump { pc as next_pc, value as next_value } -> GenAction::Fetch { pc: next_pc, previous: next_value },
+                                UnwindOutcome::Thrown { value as thrown } -> GenAction::Finish { result: Result::Thrown { value: thrown } },
+                                UnwindOutcome::CatchPromise { cf, thrown } -> GenAction::CatchPromise { cf: cf, thrown: thrown },
+                                UnwindOutcome::Dispose -> GenAction::StepDispose { pc: safe_pc },
+                                UnwindOutcome::CatchDispose { thrown } -> GenAction::CatchDispose { pc: safe_pc, thrown: thrown },
+                                UnwindOutcome::Unsupported -> GenAction::Finish { result: Result::Unsupported { offset: task.err_off } },
+                                _ -> limit
+                            },
+                        false ->
+                            match task.cont_kind {
+                                DisposeContKind::Normal ->
+                                    match task.cont_pc <= pending.length {
+                                        true -> GenAction::Fetch { pc: task.cont_pc, previous: task.cont_val },
+                                        false -> limit
+                                    },
+                                DisposeContKind::Jump ->
+                                    step_jump_action(
+                                        source,
+                                        pending,
+                                        safe_pc,
+                                        task.cont_val,
+                                        task.cont_pc,
+                                        env,
+                                        env_units,
+                                        handlers,
+                                        switches,
+                                        scopes,
+                                        calls,
+                                        pools,
+                                        nodes,
+                                        frames,
+                                        units
+                                    ),
+                                DisposeContKind::Return ->
+                                    match unwind_return_saved(pending.length, task.cont_val, env, handlers, switches, scopes, calls, pools) {
+                                        UnwindOutcome::Jump { pc as next_pc, value as next_value } -> GenAction::Fetch { pc: next_pc, previous: next_value },
+                                        UnwindOutcome::ReturnFrame { saved_ret } -> GenAction::ResumeCall { pc: safe_pc, saved_ret: saved_ret },
+                                        UnwindOutcome::Dispose -> GenAction::StepDispose { pc: safe_pc },
+                                        UnwindOutcome::Unsupported -> GenAction::Finish { result: Result::Unsupported { offset: task.err_off } },
+                                        _ -> limit
+                                    },
+                                DisposeContKind::Throw -> limit
+                            }
+                    }
+                }
+            }
+        }
+    };
+    act
+}
+
 // Execute a Jump (or FinallyEnd PendingKind::Jump), closing an active `for await`
 // iterator first when jumping out of its loop without an inner try handler.
 machine step_jump_action(
@@ -15842,7 +17086,9 @@ machine step_jump_action(
     let act: GenAction = match target > pending.length || pools.unit_base > units.length || sw_mark > switches.count || sc_mark > scopes.count {
         true -> limit,
         false -> {
-            let need_close: bool8 = match !current_in_async(calls) || pools.iters.count <= it_mark || pools.iters.count > pools.iters.items.length {
+            let keep_sc: u64 = next_scope_count(scopes, scopes.count, sc_mark, target);
+            let dispose_first: bool8 = has_disposes_above(@pools.disposes, calls.count, keep_sc);
+            let need_close: bool8 = match dispose_first || !current_in_async(calls) || pools.iters.count <= it_mark || pools.iters.count > pools.iters.items.length {
                 true -> false,
                 false -> {
                     let top_it: ForIterFrame = pools.iters.items[pools.iters.count - 1];
@@ -15891,12 +17137,15 @@ machine step_jump_action(
                                                     h_mark,
                                                     sw_mark,
                                                     sc_mark,
-                                                    it_mark
+                                                    it_mark,
+                                                    calls.count
                                                 ) {
                                                 UnwindOutcome::Jump { pc as next_pc, value as next_value } ->
                                                     GenAction::Fetch { pc: next_pc, previous: next_value },
                                                 UnwindOutcome::Thrown { value as thrown } -> GenAction::Finish { result: Result::Thrown { value: thrown } },
                                                 UnwindOutcome::CatchPromise { cf, thrown } -> GenAction::CatchPromise { cf: cf, thrown: thrown },
+                                                UnwindOutcome::Dispose -> GenAction::StepDispose { pc: 0 },
+                                                UnwindOutcome::CatchDispose { thrown } -> GenAction::CatchDispose { pc: 0, thrown: thrown },
                                                 UnwindOutcome::Unsupported -> GenAction::Finish { result: Result::Unsupported { offset: err_off } },
                                                 _ -> limit
                                             }
@@ -15966,11 +17215,14 @@ machine step_jump_action(
                             h_mark,
                             sw_mark,
                             sc_mark,
-                            it_mark
+                            it_mark,
+                            calls.count
                         ) {
                         UnwindOutcome::Jump { pc as next_pc, value as next_value } -> GenAction::Fetch { pc: next_pc, previous: next_value },
                         UnwindOutcome::Thrown { value as thrown } -> GenAction::Finish { result: Result::Thrown { value: thrown } },
                         UnwindOutcome::CatchPromise { cf, thrown } -> GenAction::CatchPromise { cf: cf, thrown: thrown },
+                        UnwindOutcome::Dispose -> GenAction::StepDispose { pc: 0 },
+                        UnwindOutcome::CatchDispose { thrown } -> GenAction::CatchDispose { pc: 0, thrown: thrown },
                         UnwindOutcome::Unsupported -> GenAction::Finish { result: Result::Unsupported { offset: err_off } },
                         _ -> limit
                     }
@@ -16003,92 +17255,88 @@ machine step_for_iter_action(
 {
     let limit: GenAction = GenAction::Finish { result: Result::Limit };
     let err_off: u64 = pending[pc].start;
-    let act: GenAction = match pending[pc].target >= 7 {
-        true -> GenAction::Finish { result: Result::Unsupported { offset: err_off } },
-        false ->
-            match step_for_iter(env, env_units, @mutable pools.iters, 513) {
-                ForIterStep::Done { exit_pc } -> GenAction::Fetch { pc: exit_pc, previous: previous },
-                ForIterStep::CustomNext { iter_obj, next_fn } ->
-                    prepare_stmt_call_arg(
-                        source,
-                        pending,
-                        pc,
-                        previous,
-                        next_fn,
-                        iter_obj,
-                        false,
-                        |primitive|::Value::Undefined,
-                        4,
-                        |primitive|::Value::Undefined,
-                        env,
-                        env_units,
-                        handlers,
-                        switches,
-                        scopes,
-                        calls,
-                        pools,
-                        nodes,
-                        frames,
-                        units
-                    ),
-                ForIterStep::AwaitYield { value as yielded } ->
-                    GenAction::SuspendAsyncStmt {
-                        pc: pc,
-                        previous: previous,
-                        wait_kind: AWAIT_FOR_AWAIT_VAL,
-                        awaited: yielded,
-                        aux: |primitive|::Value::Undefined
-                    },
-                ForIterStep::AwaitAsyncNext { iter_obj, next_fn } ->
-                    prepare_stmt_call_arg(
-                        source,
-                        pending,
-                        pc,
-                        previous,
-                        next_fn,
-                        iter_obj,
-                        false,
-                        |primitive|::Value::Undefined,
-                        56,
-                        |primitive|::Value::Undefined,
-                        env,
-                        env_units,
-                        handlers,
-                        switches,
-                        scopes,
-                        calls,
-                        pools,
-                        nodes,
-                        frames,
-                        units
-                    ),
-                ForIterStep::AwaitSyncCustomNext { iter_obj, next_fn } ->
-                    prepare_stmt_call_arg(
-                        source,
-                        pending,
-                        pc,
-                        previous,
-                        next_fn,
-                        iter_obj,
-                        false,
-                        |primitive|::Value::Undefined,
-                        57,
-                        |primitive|::Value::Undefined,
-                        env,
-                        env_units,
-                        handlers,
-                        switches,
-                        scopes,
-                        calls,
-                        pools,
-                        nodes,
-                        frames,
-                        units
-                    ),
-                ForIterStep::Yield { value as yielded } -> GenAction::YieldForIter { value: yielded },
-                ForIterStep::Unsupported -> GenAction::Finish { result: Result::Unsupported { offset: err_off } },
-                ForIterStep::Limit -> limit
-            }
+    let act: GenAction = match step_for_iter(env, env_units, @mutable pools.iters, 513) {
+        ForIterStep::Done { exit_pc } -> GenAction::Fetch { pc: exit_pc, previous: previous },
+        ForIterStep::CustomNext { iter_obj, next_fn } ->
+            prepare_stmt_call_arg(
+                source,
+                pending,
+                pc,
+                previous,
+                next_fn,
+                iter_obj,
+                false,
+                |primitive|::Value::Undefined,
+                4,
+                |primitive|::Value::Undefined,
+                env,
+                env_units,
+                handlers,
+                switches,
+                scopes,
+                calls,
+                pools,
+                nodes,
+                frames,
+                units
+            ),
+        ForIterStep::AwaitYield { value as yielded } ->
+            GenAction::SuspendAsyncStmt {
+                pc: pc,
+                previous: previous,
+                wait_kind: AWAIT_FOR_AWAIT_VAL,
+                awaited: yielded,
+                aux: |primitive|::Value::Undefined
+            },
+        ForIterStep::AwaitAsyncNext { iter_obj, next_fn } ->
+            prepare_stmt_call_arg(
+                source,
+                pending,
+                pc,
+                previous,
+                next_fn,
+                iter_obj,
+                false,
+                |primitive|::Value::Undefined,
+                56,
+                |primitive|::Value::Undefined,
+                env,
+                env_units,
+                handlers,
+                switches,
+                scopes,
+                calls,
+                pools,
+                nodes,
+                frames,
+                units
+            ),
+        ForIterStep::AwaitSyncCustomNext { iter_obj, next_fn } ->
+            prepare_stmt_call_arg(
+                source,
+                pending,
+                pc,
+                previous,
+                next_fn,
+                iter_obj,
+                false,
+                |primitive|::Value::Undefined,
+                57,
+                |primitive|::Value::Undefined,
+                env,
+                env_units,
+                handlers,
+                switches,
+                scopes,
+                calls,
+                pools,
+                nodes,
+                frames,
+                units
+            ),
+        ForIterStep::Yield { value as yielded } -> GenAction::YieldForIter { value: yielded },
+        ForIterStep::Unsupported -> GenAction::Finish { result: Result::Unsupported { offset: err_off } },
+        ForIterStep::Limit -> limit
     };
     act
 }
@@ -16315,6 +17563,7 @@ machine step_resume_call(
                                 },
                                 cf.resume_kind != 0 && cf.resume_kind != 40 && cf.resume_kind != 44 && cf.resume_kind != 46 -> {
                                     let step_next: StmtCallNext = step_stmt_call_resume(
+                                        source,
                                         pending,
                                         cf.pc,
                                         cf.caller_previous,
@@ -16322,6 +17571,8 @@ machine step_resume_call(
                                         cf.resume_aux,
                                         saved_ret,
                                         env,
+                                        scopes,
+                                        calls,
                                         pools
                                     );
                                     stmt_call_next_to_action(cf.pc, cf.caller_previous, step_next)
@@ -16689,6 +17940,7 @@ machine step_try_stmt(
                                     match unwind_return_saved(pending.length, top.pending_value, env, handlers, switches, scopes, calls, pools) {
                                         UnwindOutcome::Jump { pc as next_pc, value as next_value } -> GenAction::Fetch { pc: next_pc, previous: next_value },
                                         UnwindOutcome::ReturnFrame { saved_ret } -> GenAction::ResumeCall { pc: pc, saved_ret: saved_ret },
+                                        UnwindOutcome::Dispose -> GenAction::StepDispose { pc: 0 },
                                         UnwindOutcome::Unsupported -> GenAction::Finish { result: Result::Unsupported { offset: item.start } },
                                         _ -> limit
                                     },
@@ -16709,6 +17961,8 @@ machine step_try_stmt(
                                         UnwindOutcome::Jump { pc as next_pc, value as next_value } -> GenAction::Fetch { pc: next_pc, previous: next_value },
                                         UnwindOutcome::Thrown { value as thrown } -> GenAction::Finish { result: Result::Thrown { value: thrown } },
                                         UnwindOutcome::CatchPromise { cf, thrown } -> GenAction::CatchPromise { cf: cf, thrown: thrown },
+                                        UnwindOutcome::Dispose -> GenAction::StepDispose { pc: 0 },
+                                        UnwindOutcome::CatchDispose { thrown } -> GenAction::CatchDispose { pc: 0, thrown: thrown },
                                         UnwindOutcome::Unsupported -> GenAction::Finish { result: Result::Unsupported { offset: item.start } },
                                         _ -> limit
                                     },
@@ -16993,6 +18247,7 @@ machine step_func_class_stmt(
             match unwind_return_saved(pending.length, |primitive|::Value::Undefined, env, handlers, switches, scopes, calls, pools) {
                 UnwindOutcome::Jump { pc as next_pc, value as next_value } -> GenAction::Fetch { pc: next_pc, previous: next_value },
                 UnwindOutcome::ReturnFrame { saved_ret } -> GenAction::ResumeCall { pc: pc, saved_ret: saved_ret },
+                UnwindOutcome::Dispose -> GenAction::StepDispose { pc: 0 },
                 UnwindOutcome::Unsupported -> GenAction::Finish { result: Result::Unsupported { offset: item.start } },
                 _ -> limit
             },
@@ -17086,6 +18341,27 @@ machine statements(
                         fuel - 1
                     )
                 },
+                ExecMode::StepDispose -> {
+                    let d_act: GenAction = step_dispose(source, pending, pc, env, env_units, handlers, switches, scopes, calls, pools, nodes, frames, units);
+                    statements(
+                        source,
+                        pending,
+                        pc,
+                        previous,
+                        ExecMode::RunGenAction { action: d_act },
+                        env,
+                        env_units,
+                        handlers,
+                        switches,
+                        scopes,
+                        calls,
+                        pools,
+                        nodes,
+                        frames,
+                        units,
+                        fuel - 1
+                    )
+                },
                 ExecMode::RunGenAction { action as g_act } ->
                     match g_act {
                         GenAction::DrainMicrotasks ->
@@ -17162,6 +18438,92 @@ machine statements(
                                 units,
                                 fuel - 1
                             ),
+                        GenAction::StepDispose { pc as d_pc } ->
+                            match d_pc <= pending.length {
+                                true ->
+                                    statements(
+                                        source,
+                                        pending,
+                                        d_pc,
+                                        previous,
+                                        ExecMode::StepDispose,
+                                        env,
+                                        env_units,
+                                        handlers,
+                                        switches,
+                                        scopes,
+                                        calls,
+                                        pools,
+                                        nodes,
+                                        frames,
+                                        units,
+                                        fuel - 1
+                                    ),
+                                false -> limit
+                            },
+                        GenAction::CatchDispose { pc as d_pc, thrown } -> {
+                            let c_act: GenAction = step_catch_dispose(d_pc, thrown, env, env_units, pools);
+                            statements(
+                                source,
+                                pending,
+                                pc,
+                                previous,
+                                ExecMode::RunGenAction { action: c_act },
+                                env,
+                                env_units,
+                                handlers,
+                                switches,
+                                scopes,
+                                calls,
+                                pools,
+                                nodes,
+                                frames,
+                                units,
+                                fuel - 1
+                            )
+                        },
+                        GenAction::ThrowTypeError { pc as te_pc, err_off } ->
+                            match te_pc < pending.length {
+                                true -> {
+                                    let te_act: GenAction = advance_gen_step(
+                                        source,
+                                        pending,
+                                        te_pc,
+                                        previous,
+                                        GenStep::ThrowTypeError { err_off: err_off },
+                                        env,
+                                        env_units,
+                                        handlers,
+                                        switches,
+                                        scopes,
+                                        calls,
+                                        pools,
+                                        nodes,
+                                        frames,
+                                        units,
+                                        4
+                                    );
+                                    statements(
+                                        source,
+                                        pending,
+                                        te_pc,
+                                        previous,
+                                        ExecMode::RunGenAction { action: te_act },
+                                        env,
+                                        env_units,
+                                        handlers,
+                                        switches,
+                                        scopes,
+                                        calls,
+                                        pools,
+                                        nodes,
+                                        frames,
+                                        units,
+                                        fuel - 1
+                                    )
+                                },
+                                false -> limit
+                            },
                         GenAction::Finish { result as finished } -> finished,
                         GenAction::Fetch { pc as next_pc, previous as next_prev } ->
                             match next_pc <= pending.length {
@@ -17634,6 +18996,44 @@ machine statements(
                                                 units,
                                                 fuel - 1
                                             ),
+                                        UnwindOutcome::Dispose ->
+                                            statements(
+                                                source,
+                                                pending,
+                                                pc,
+                                                previous,
+                                                ExecMode::StepDispose,
+                                                env,
+                                                env_units,
+                                                handlers,
+                                                switches,
+                                                scopes,
+                                                calls,
+                                                pools,
+                                                nodes,
+                                                frames,
+                                                units,
+                                                fuel - 1
+                                            ),
+                                        UnwindOutcome::CatchDispose { thrown } ->
+                                            statements(
+                                                source,
+                                                pending,
+                                                pc,
+                                                previous,
+                                                ExecMode::RunGenAction { action: GenAction::CatchDispose { pc: pc, thrown: thrown } },
+                                                env,
+                                                env_units,
+                                                handlers,
+                                                switches,
+                                                scopes,
+                                                calls,
+                                                pools,
+                                                nodes,
+                                                frames,
+                                                units,
+                                                fuel - 1
+                                            ),
                                         UnwindOutcome::Unsupported ->
                                             match pc < pending.length {
                                                 true -> Result::Unsupported { offset: pending[pc].start },
@@ -17850,6 +19250,44 @@ machine statements(
                                                 pc,
                                                 previous,
                                                 ExecMode::HandlePromiseThrow { cf: cf, thrown: thrown },
+                                                env,
+                                                env_units,
+                                                handlers,
+                                                switches,
+                                                scopes,
+                                                calls,
+                                                pools,
+                                                nodes,
+                                                frames,
+                                                units,
+                                                fuel - 1
+                                            ),
+                                        UnwindOutcome::Dispose ->
+                                            statements(
+                                                source,
+                                                pending,
+                                                pc,
+                                                previous,
+                                                ExecMode::StepDispose,
+                                                env,
+                                                env_units,
+                                                handlers,
+                                                switches,
+                                                scopes,
+                                                calls,
+                                                pools,
+                                                nodes,
+                                                frames,
+                                                units,
+                                                fuel - 1
+                                            ),
+                                        UnwindOutcome::CatchDispose { thrown } ->
+                                            statements(
+                                                source,
+                                                pending,
+                                                pc,
+                                                previous,
+                                                ExecMode::RunGenAction { action: GenAction::CatchDispose { pc: pc, thrown: thrown } },
                                                 env,
                                                 env_units,
                                                 handlers,
@@ -18285,28 +19723,24 @@ machine statements(
                                                 fuel - 1
                                             ),
                                         |list|::Kind::LexDeclare ->
-                                            match item.target >= 2 {
-                                                true -> Result::Unsupported { offset: item.start },
-                                                false ->
-                                                    statements(
-                                                        source,
-                                                        pending,
-                                                        pc + 1,
-                                                        previous,
-                                                        ExecMode::Fetch,
-                                                        env,
-                                                        env_units,
-                                                        handlers,
-                                                        switches,
-                                                        scopes,
-                                                        calls,
-                                                        pools,
-                                                        nodes,
-                                                        frames,
-                                                        units,
-                                                        fuel - 1
-                                                    )
-                                            },
+                                            statements(
+                                                source,
+                                                pending,
+                                                pc + 1,
+                                                previous,
+                                                ExecMode::Fetch,
+                                                env,
+                                                env_units,
+                                                handlers,
+                                                switches,
+                                                scopes,
+                                                calls,
+                                                pools,
+                                                nodes,
+                                                frames,
+                                                units,
+                                                fuel - 1
+                                            ),
                                         |list|::Kind::FuncParamWithDefault ->
                                             statements(
                                                 source,
@@ -18508,25 +19942,76 @@ machine statements(
                                                     match scopes.count == 0 {
                                                         true -> limit,
                                                         false -> {
-                                                            pop_scopes_to(scopes, env, scopes.count - 1);
-                                                            statements(
-                                                                source,
-                                                                pending,
-                                                                pc + 1,
-                                                                previous,
-                                                                ExecMode::Fetch,
-                                                                env,
-                                                                env_units,
-                                                                handlers,
-                                                                switches,
-                                                                scopes,
-                                                                calls,
-                                                                pools,
-                                                                nodes,
-                                                                frames,
-                                                                units,
-                                                                fuel - 1
-                                                            )
+                                                            let next_scope: u64 = scopes.count - 1;
+                                                            pop_scopes_to(scopes, env, next_scope);
+                                                            match has_disposes_above(@pools.disposes, calls.count, next_scope) {
+                                                                false ->
+                                                                    statements(
+                                                                        source,
+                                                                        pending,
+                                                                        pc + 1,
+                                                                        previous,
+                                                                        ExecMode::Fetch,
+                                                                        env,
+                                                                        env_units,
+                                                                        handlers,
+                                                                        switches,
+                                                                        scopes,
+                                                                        calls,
+                                                                        pools,
+                                                                        nodes,
+                                                                        frames,
+                                                                        units,
+                                                                        fuel - 1
+                                                                    ),
+                                                                true ->
+                                                                    match pools.unit_base > units.length {
+                                                                        true -> limit,
+                                                                        false ->
+                                                                            match |bindings|::save_value(env, env_units, previous, @units[pools.unit_base..]) {
+                                                                                |bindings|::ReadResult::Value { value as saved_prev } ->
+                                                                                    match push_dispose_task(
+                                                                                            pools,
+                                                                                            DisposeTask {
+                                                                                                owner_call_depth: calls.count,
+                                                                                                target_call_depth: calls.count,
+                                                                                                target_scope_depth: next_scope,
+                                                                                                is_frame_exit: false,
+                                                                                                has_err: false,
+                                                                                                err_val: |primitive|::Value::Undefined,
+                                                                                                cont_kind: DisposeContKind::Normal,
+                                                                                                cont_pc: pc + 1,
+                                                                                                cont_val: saved_prev,
+                                                                                                err_off: item.start
+                                                                                            }
+                                                                                        ) {
+                                                                                        true ->
+                                                                                            statements(
+                                                                                                source,
+                                                                                                pending,
+                                                                                                pc,
+                                                                                                |primitive|::Value::Undefined,
+                                                                                                ExecMode::StepDispose,
+                                                                                                env,
+                                                                                                env_units,
+                                                                                                handlers,
+                                                                                                switches,
+                                                                                                scopes,
+                                                                                                calls,
+                                                                                                pools,
+                                                                                                nodes,
+                                                                                                frames,
+                                                                                                units,
+                                                                                                fuel - 1
+                                                                                            ),
+                                                                                        false -> limit
+                                                                                    },
+                                                                                |bindings|::ReadResult::Unsupported ->
+                                                                                    Result::Unsupported { offset: item.start },
+                                                                                |bindings|::ReadResult::Limit -> limit
+                                                                            }
+                                                                    }
+                                                            }
                                                         }
                                                     }
                                             },
@@ -18836,6 +20321,25 @@ machine statements(
                                                                         pc,
                                                                         |primitive|::Value::Undefined,
                                                                         ExecMode::ResumeCall { saved_ret: saved_ret },
+                                                                        env,
+                                                                        env_units,
+                                                                        handlers,
+                                                                        switches,
+                                                                        scopes,
+                                                                        calls,
+                                                                        pools,
+                                                                        nodes,
+                                                                        frames,
+                                                                        units,
+                                                                        fuel - 1
+                                                                    ),
+                                                                UnwindOutcome::Dispose ->
+                                                                    statements(
+                                                                        source,
+                                                                        pending,
+                                                                        pc,
+                                                                        |primitive|::Value::Undefined,
+                                                                        ExecMode::StepDispose,
                                                                         env,
                                                                         env_units,
                                                                         handlers,

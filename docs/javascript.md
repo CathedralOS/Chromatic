@@ -708,18 +708,27 @@ exits while saving and restoring live string completion values in `env_units`,
 and abrupt completions in `finally` override pending completions. Destructuring
 catch parameters remain `Unsupported`.
 
-Explicit Resource Management `using` and `await using` declarations are parsed
-and validated for early errors in block and `for`/`for..of`/`for await..of`
-positions (contextual lookahead preserving `using` as an identifier,
-`using[i] = v`, and `for (using of xs)`; rejecting top-level Script placement,
-direct `switch` `case`/`default` clauses, single-statement and labeled bodies,
-non-async `await using`, destructuring patterns, missing initializers,
-`for..in`, lexical redeclarations, and escaped keywords). At runtime,
-`Symbol.dispose`, `Symbol.asyncDispose`, and `SuppressedError(error,
-suppressed, message)` (inheriting from `Error` / `Error.prototype` with
-non-enumerable `message`, `error`, and `suppressed` properties) are available
-and executing `using` / `await using` declarations fails closed as
-`Unsupported` until LIFO disposal unwinding is wired.
+Explicit Resource Management `using` and `await using` declarations are parsed,
+validated for early errors, and executed in block, function, generator, async
+function, async generator, and `for`/`for..of`/`for await..of` positions
+(contextual lookahead preserving `using` as an identifier, `using[i] = v`, and
+`for (using of xs)`; rejecting top-level Script placement, direct `switch`
+`case`/`default` clauses, single-statement and labeled bodies, non-async
+`await using`, destructuring patterns, missing initializers, `for..in`, lexical
+redeclarations, and escaped keywords). At runtime, `Symbol.dispose`,
+`Symbol.asyncDispose`, and `SuppressedError(error, suppressed, message)`
+(inheriting from `Error` / `Error.prototype` with non-enumerable `message`,
+`error`, and `suppressed` properties) are available, and `using` / `await using`
+declarations perform ES2025 `AddDisposableResource` (`null`/`undefined` no-op
+for `using`, microtask `await undefined` for `await using`, `Symbol.asyncDispose`
+to `Symbol.dispose` fallback, getter lookup, `TypeError` on non-object or
+non-callable dispose method) and LIFO disposal across normal scope exit,
+`break`/`continue`, `return`, `throw`, `try`/`finally`, `for`/`for..of`/
+`for await..of` iterations, and generator/async suspension (bounded to 64 active
+disposal entries and 16 nested disposal tasks), chaining multiple errors into
+`SuppressedError(newError, previousError, "An error was suppressed during disposal.")`.
+`DisposableStack` / `AsyncDisposableStack` built-ins and TDZ/reassignment
+runtime throws remain follow-up work.
 
 Hoisted `function` declarations, anonymous and named `function` expressions
 (including IIFEs and immutable per-expression NFE self-bindings per
