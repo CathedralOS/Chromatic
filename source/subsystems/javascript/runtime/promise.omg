@@ -1,0 +1,454 @@
+use subsystems/javascript/runtime/primitive.omg;
+use subsystems/javascript/runtime/heap.omg;
+
+// Pure, bounded ECMAScript Promise state, reaction records, combinator state,
+// and FIFO microtask job queue (ECMA-262 §27.2).
+
+public const MAX_PROMISES: u64 = 64;
+public const MAX_GUARDS: u64 = 128;
+public const MAX_REACTIONS: u64 = 128;
+public const MAX_JOBS: u64 = 128;
+public const MAX_COMBINATORS: u64 = 16;
+public const MAX_FINALLYS: u64 = 32;
+
+public const STATE_PENDING: u8 = 0;
+public const STATE_FULFILLED: u8 = 1;
+public const STATE_REJECTED: u8 = 2;
+
+public const JOB_REACTION: u8 = 1;
+public const JOB_THENABLE: u8 = 2;
+
+public const COMB_ALL: u8 = 1;
+public const COMB_ALL_SETTLED: u8 = 2;
+public const COMB_ANY: u8 = 3;
+
+public const NATIVE_NONE: u8 = 0;
+public const NATIVE_PROMISE_RESOLVE: u8 = 1;
+public const NATIVE_PROMISE_REJECT: u8 = 2;
+public const NATIVE_PROMISE_ALL_FULFILL: u8 = 3;
+public const NATIVE_PROMISE_ALL_SETTLED_FULFILL: u8 = 4;
+public const NATIVE_PROMISE_ALL_SETTLED_REJECT: u8 = 5;
+public const NATIVE_PROMISE_ANY_REJECT: u8 = 6;
+public const NATIVE_PROMISE_FINALLY_THEN: u8 = 7;
+public const NATIVE_PROMISE_FINALLY_CATCH: u8 = 8;
+public const NATIVE_PROMISE_FINALLY_VALUE_THUNK: u8 = 9;
+public const NATIVE_PROMISE_FINALLY_THROW_THUNK: u8 = 10;
+
+public data PromiseRecord [copy] {
+    obj_id: u64;
+    state: u8;
+    result: |primitive|::Value;
+    handled: bool8;
+    has_reactions: bool8;
+    first_reaction: u64;
+    last_reaction: u64;
+}
+
+public data ReactionRecord [copy] {
+    has_next: bool8;
+    next: u64;
+    has_cap: bool8;
+    cap_promise_id: u64;
+    on_fulfilled: |primitive|::Value;
+    on_rejected: |primitive|::Value;
+}
+
+public data MicrotaskJob [copy] {
+    kind: u8;
+    is_reject: bool8;
+    id: u64;
+    guard_id: u64;
+    value: |primitive|::Value;
+    fn_val: |primitive|::Value;
+}
+
+public data CombinatorRecord [copy] {
+    kind: u8;
+    cap_promise_id: u64;
+    arr_id: u64;
+    remaining: u64;
+    settled: bool8;
+}
+
+public data FinallyRecord [copy] {
+    on_finally: |primitive|::Value;
+    saved_value: |primitive|::Value;
+    is_throw: bool8;
+}
+
+public data PromisePool {
+    promises: [PromiseRecord; 64];
+    promise_count: u64;
+    guards: [bool8; 128];
+    guard_count: u64;
+    reactions: [ReactionRecord; 128];
+    reaction_count: u64;
+    jobs: [MicrotaskJob; 128];
+    job_head: u64;
+    job_count: u64;
+    combinators: [CombinatorRecord; 16];
+    combinator_count: u64;
+    finallys: [FinallyRecord; 32];
+    finally_count: u64;
+}
+
+public data PromiseAlloc [copy] {
+    case Ready(pid: u64, obj_id: u64);
+    case Limit;
+}
+
+public data IdResult [copy] {
+    case Ready(id: u64);
+    case Limit;
+}
+
+public data DequeueResult [copy] {
+    case Empty;
+    case Ready(job: MicrotaskJob);
+}
+
+public machine alloc_promise(
+    pool: @mutable PromisePool,
+    heap: @mutable |heap|::Heap,
+    proto: |heap|::Proto
+) -> PromiseAlloc
+    reaches none
+{
+    let pid: u64 = pool.promise_count;
+    let res: PromiseAlloc = match pid >= MAX_PROMISES {
+        true -> PromiseAlloc::Limit,
+        false ->
+            match |heap|::alloc_promise_object(heap, proto, pid) {
+                |heap|::AllocResult::Limit -> PromiseAlloc::Limit,
+                |heap|::AllocResult::Ready { id as oid } -> {
+                    pool.promises[pid] = PromiseRecord {
+                        obj_id: oid,
+                        state: STATE_PENDING,
+                        result: |primitive|::Value::Undefined,
+                        handled: false,
+                        has_reactions: false,
+                        first_reaction: 0,
+                        last_reaction: 0
+                    };
+                    pool.promise_count = pid + 1;
+                    PromiseAlloc::Ready { pid: pid, obj_id: oid }
+                }
+            }
+    };
+    res
+}
+
+public machine alloc_guard(
+    pool: @mutable PromisePool
+) -> IdResult
+    reaches none
+{
+    let gid: u64 = pool.guard_count;
+    let res: IdResult = match gid >= MAX_GUARDS {
+        true -> IdResult::Limit,
+        false -> {
+            pool.guards[gid] = false;
+            pool.guard_count = gid + 1;
+            IdResult::Ready { id: gid }
+        }
+    };
+    res
+}
+
+// Atomically claim a one-shot resolving guard. Returns true only on the first call.
+public machine claim_guard(
+    pool: @mutable PromisePool,
+    guard_id: u64
+) -> bool8
+    reaches none
+{
+    let claimed: bool8 = match guard_id >= MAX_GUARDS {
+        true -> false,
+        false ->
+            match guard_id >= pool.guard_count {
+                true -> false,
+                false ->
+                    match pool.guards[guard_id] {
+                        true -> false,
+                        false -> {
+                            pool.guards[guard_id] = true;
+                            true
+                        }
+                    }
+            }
+    };
+    claimed
+}
+
+public machine alloc_combinator(
+    pool: @mutable PromisePool,
+    kind: u8,
+    cap_promise_id: u64,
+    arr_id: u64,
+    remaining: u64
+) -> IdResult
+    reaches none
+{
+    let cid: u64 = pool.combinator_count;
+    let res: IdResult = match cid >= MAX_COMBINATORS {
+        true -> IdResult::Limit,
+        false -> {
+            pool.combinators[cid] = CombinatorRecord {
+                kind: kind,
+                cap_promise_id: cap_promise_id,
+                arr_id: arr_id,
+                remaining: remaining,
+                settled: false
+            };
+            pool.combinator_count = cid + 1;
+            IdResult::Ready { id: cid }
+        }
+    };
+    res
+}
+
+public machine alloc_finally(
+    pool: @mutable PromisePool,
+    on_finally: |primitive|::Value,
+    saved_value: |primitive|::Value,
+    is_throw: bool8
+) -> IdResult
+    reaches none
+{
+    let fid: u64 = pool.finally_count;
+    let res: IdResult = match fid >= MAX_FINALLYS {
+        true -> IdResult::Limit,
+        false -> {
+            pool.finallys[fid] = FinallyRecord {
+                on_finally: on_finally,
+                saved_value: saved_value,
+                is_throw: is_throw
+            };
+            pool.finally_count = fid + 1;
+            IdResult::Ready { id: fid }
+        }
+    };
+    res
+}
+
+public machine enqueue_job(
+    pool: @mutable PromisePool,
+    job: MicrotaskJob
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match pool.job_count >= MAX_JOBS {
+        true -> false,
+        false -> {
+            let head: u64 = pool.job_head % MAX_JOBS;
+            let tail: u64 = (head + pool.job_count) % MAX_JOBS;
+            pool.jobs[tail] = job;
+            pool.job_count = pool.job_count + 1;
+            true
+        }
+    };
+    ok
+}
+
+public machine dequeue_job(
+    pool: @mutable PromisePool
+) -> DequeueResult
+    reaches none
+{
+    let res: DequeueResult = match pool.job_count == 0 {
+        true -> DequeueResult::Empty,
+        false -> {
+            let head: u64 = pool.job_head % MAX_JOBS;
+            let job: MicrotaskJob = pool.jobs[head];
+            pool.job_head = (head + 1) % MAX_JOBS;
+            pool.job_count = pool.job_count - 1;
+            DequeueResult::Ready { job: job }
+        }
+    };
+    res
+}
+
+machine trigger_reactions_loop(
+    pool: @mutable PromisePool,
+    has_cur: bool8,
+    cur: u64,
+    is_reject: bool8,
+    value: |primitive|::Value,
+    remaining: u64
+) -> bool8
+    terminates by remaining
+    reaches none
+{
+    let stop: bool8 = !has_cur || remaining == 0 || cur >= MAX_REACTIONS || cur >= pool.reaction_count;
+    let next_has: bool8 = match stop {
+        true -> false,
+        false -> pool.reactions[cur].has_next
+    };
+    let next_idx: u64 = match stop {
+        true -> 0,
+        false -> pool.reactions[cur].next
+    };
+    let pushed: bool8 = match stop {
+        true -> true,
+        false ->
+            enqueue_job(
+                pool,
+                MicrotaskJob {
+                    kind: JOB_REACTION,
+                    is_reject: is_reject,
+                    id: cur,
+                    guard_id: 0,
+                    value: value,
+                    fn_val: |primitive|::Value::Undefined
+                }
+            )
+    };
+    transition {
+        !pushed -> false,
+        stop -> true,
+        _ -> trigger_reactions_loop(pool, next_has, next_idx, is_reject, value, remaining - 1)
+    }
+}
+
+public machine fulfill_promise(
+    pool: @mutable PromisePool,
+    pid: u64,
+    value: |primitive|::Value
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match pid >= MAX_PROMISES {
+        true -> false,
+        false ->
+            match pid >= pool.promise_count {
+                true -> false,
+                false ->
+                    match pool.promises[pid].state != STATE_PENDING {
+                        true -> true,
+                        false -> {
+                            let has_r: bool8 = pool.promises[pid].has_reactions;
+                            let first_r: u64 = pool.promises[pid].first_reaction;
+                            pool.promises[pid].state = STATE_FULFILLED;
+                            pool.promises[pid].result = value;
+                            pool.promises[pid].has_reactions = false;
+                            pool.promises[pid].first_reaction = 0;
+                            pool.promises[pid].last_reaction = 0;
+                            trigger_reactions_loop(pool, has_r, first_r, false, value, MAX_REACTIONS)
+                        }
+                    }
+            }
+    };
+    ok
+}
+
+public machine reject_promise(
+    pool: @mutable PromisePool,
+    pid: u64,
+    reason: |primitive|::Value
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match pid >= MAX_PROMISES {
+        true -> false,
+        false ->
+            match pid >= pool.promise_count {
+                true -> false,
+                false ->
+                    match pool.promises[pid].state != STATE_PENDING {
+                        true -> true,
+                        false -> {
+                            let has_r: bool8 = pool.promises[pid].has_reactions;
+                            let first_r: u64 = pool.promises[pid].first_reaction;
+                            pool.promises[pid].state = STATE_REJECTED;
+                            pool.promises[pid].result = reason;
+                            pool.promises[pid].has_reactions = false;
+                            pool.promises[pid].first_reaction = 0;
+                            pool.promises[pid].last_reaction = 0;
+                            trigger_reactions_loop(pool, has_r, first_r, true, reason, MAX_REACTIONS)
+                        }
+                    }
+            }
+    };
+    ok
+}
+
+public machine perform_then(
+    pool: @mutable PromisePool,
+    pid: u64,
+    on_fulfilled: |primitive|::Value,
+    on_rejected: |primitive|::Value,
+    has_cap: bool8,
+    cap_promise_id: u64
+) -> bool8
+    reaches none
+{
+    let rid: u64 = pool.reaction_count;
+    let ok: bool8 = match pid >= MAX_PROMISES || rid >= MAX_REACTIONS {
+        true -> false,
+        false ->
+            match pid >= pool.promise_count {
+                true -> false,
+                false -> {
+                    pool.reactions[rid] = ReactionRecord {
+                        has_next: false,
+                        next: 0,
+                        has_cap: has_cap,
+                        cap_promise_id: cap_promise_id,
+                        on_fulfilled: on_fulfilled,
+                        on_rejected: on_rejected
+                    };
+                    pool.reaction_count = rid + 1;
+                    pool.promises[pid].handled = true;
+                    let state: u8 = pool.promises[pid].state;
+                    match state {
+                        0 -> {
+                            match pool.promises[pid].has_reactions {
+                                false -> {
+                                    pool.promises[pid].has_reactions = true;
+                                    pool.promises[pid].first_reaction = rid;
+                                    pool.promises[pid].last_reaction = rid;
+                                },
+                                true -> {
+                                    let prev_last: u64 = pool.promises[pid].last_reaction;
+                                    match prev_last < MAX_REACTIONS {
+                                        true -> {
+                                            pool.reactions[prev_last].has_next = true;
+                                            pool.reactions[prev_last].next = rid;
+                                        },
+                                        false -> {}
+                                    };
+                                    pool.promises[pid].last_reaction = rid;
+                                }
+                            };
+                            true
+                        },
+                        1 ->
+                            enqueue_job(
+                                pool,
+                                MicrotaskJob {
+                                    kind: JOB_REACTION,
+                                    is_reject: false,
+                                    id: rid,
+                                    guard_id: 0,
+                                    value: pool.promises[pid].result,
+                                    fn_val: |primitive|::Value::Undefined
+                                }
+                            ),
+                        _ ->
+                            enqueue_job(
+                                pool,
+                                MicrotaskJob {
+                                    kind: JOB_REACTION,
+                                    is_reject: true,
+                                    id: rid,
+                                    guard_id: 0,
+                                    value: pool.promises[pid].result,
+                                    fn_val: |primitive|::Value::Undefined
+                                }
+                            )
+                    }
+                }
+            }
+    };
+    ok
+}

@@ -1378,6 +1378,26 @@ support nested ES6 array and object destructuring binding patterns:
     throw `TypeError` on `new genFn()`, re-entrant resumption, invalid receiver,
     and non-iterable `yield*`, and fail closed with `Limit` beyond the bounded
     generator pool (`MAX_GENERATORS = 8`).
+  - **ES6+ `Promise`, `AggregateError`, and FIFO microtask queue**
+    ([`promise.omg`](../source/subsystems/javascript/runtime/promise.omg)):
+    `new Promise(executor)` (with synchronous executor invocation, one-shot
+    resolving/rejecting guard, executor throw-to-rejection capture, and
+    self-resolution `TypeError`), `Promise.prototype.then`, `.catch`,
+    `.finally` (preserving original value/rejection while awaiting returned
+    thenables and letting throws/rejections override), `Promise.resolve`,
+    `Promise.reject`, `Promise.all`, `Promise.race`, `Promise.allSettled`,
+    `Promise.any` (rejecting with `AggregateError`), ES2024
+    `Promise.withResolvers`, `AggregateError(errors, message)`,
+    `Promise.prototype[Symbol.toStringTag]` (`"Promise"`),
+    `Promise[Symbol.species]`, `class Sub extends Promise`, custom thenable
+    assimilation, and a bounded FIFO microtask queue drained on top-level
+    completion (matching V8/ECMA-262 2-tick `resolve(promise)` and `.finally`
+    ordering, unwrapping top-level settled primitive Promises to `Normal` or
+    `Thrown`, and failing closed with `Unsupported` for unsettled top-level
+    Promises, accessor `.then` getters, or custom `[Symbol.iterator]` inputs to
+    combinators, and `Limit` beyond `MAX_PROMISES = 64`, `MAX_GUARDS = 128`,
+    `MAX_REACTIONS = 128`, `MAX_JOBS = 128`, `MAX_COMBINATORS = 16`,
+    `MAX_FINALLYS = 32`).
 
 ## Verification
 
