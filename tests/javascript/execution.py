@@ -3282,6 +3282,68 @@ def controls():
     ]:
         yield source, ["invalid", offset]
     yield "async function* g() { yield 1; } const it = g(); for (let i = 0; i < 20; i++) { it.next(); } 1", ["limit", 0]
+    # Labeled statements and labeled break / continue (ECMA-262 §14.13, §14.8, §14.9)
+    for source, value in [
+        ("let x = 0; a: { x = 1; break a; x = 2; } x;", 1.0),
+        ("let x = 0; a: { b: { x += 1; break a; x += 10; } x += 100; } x;", 1.0),
+        ("let x = 0; a: { b: { x += 1; break b; x += 10; } x += 100; } x;", 101.0),
+        ("let x = 5; a: break a; x;", 5.0),
+        ("let x = 5; a: ; x;", 5.0),
+        ("let sum = 0; outer: for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) if (j === 2) continue outer; else sum += 1; sum;", 8.0),
+        ("let sum = 0; outer: for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) if (i === 2 && j === 1) break outer; else sum += 1; sum;", 9.0),
+        ("let x = 0; a: if (true) { x = 1; break a; x = 2; } else { x = 3; } x;", 1.0),
+        ("let x = 0; a: if (false) { x = 1; } else { x = 3; break a; x = 4; } x;", 3.0),
+        ("let x = 0; if (true) a: { x = 10; break a; x = 20; } else x = 30; x;", 10.0),
+        ("let x = 0; sw: switch (2) { case 1: x = 1; break sw; case 2: x = 2; break sw; default: x = 9; } x;", 2.0),
+        ("let x = 0; \\u0061: { x = 7; break a; x = 9; } x;", 7.0),
+        ("let x = 0; a: { x = 8; break \\u0061; x = 9; } x;", 8.0),
+        ("let r = 0; a: { const f = () => { a: { break a; return 1; } return 2; }; r = f(); break a; r = 99; } r;", 2.0),
+        ("let x = 0; a: { x = 3; break a } x;", 3.0),
+        ("let x = 0; a: { x = 4; break a\nx = 9; } x;", 4.0),
+        ("let r = 0; a: { try { break a; } finally { r = 10; } r = 99; } r;", 10.0),
+        ("function f() { a: { try { break a; } finally { return 7; } } return 9; } f();", 7.0),
+    ]:
+        yield source, pack(">d", value).hex()
+    for source, text in [
+        ("let s = ''; outer: for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) { if (j === 1) continue outer; s += i + ':' + j + ','; } } s;", "0:0,1:0,2:0,"),
+        ("let s = ''; outer: for (let i = 0; i < 3; i++) { for (let j = 0; j < 3; j++) { if (i === 1 && j === 1) break outer; s += i + ':' + j + ','; } } s;", "0:0,0:1,0:2,1:0,"),
+        ("let s = ''; a: b: for (let i = 0; i < 4; i++) { for (let j = 0; j < 3; j++) { if (i === 1 && j === 1) continue a; if (i === 2 && j === 1) break b; s += i + '' + j + ','; } } s;", "00,01,02,10,20,"),
+        ("let i = 0, s = ''; outer: while (i < 3) { i++; let j = 0; while (j < 3) { j++; if (j === 2) continue outer; s += i + '' + j + ','; } } s;", "11,21,31,"),
+        ("let i = 0, s = ''; outer: while (i < 5) { i++; let j = 0; while (j < 3) { j++; if (i === 2 && j === 2) break outer; s += i + '' + j + ','; } } s;", "11,12,13,21,"),
+        ("let i = 0, s = ''; outer: do { i++; let j = 0; do { j++; if (j === 2) continue outer; s += i + '' + j + ','; } while (j < 3); } while (i < 3); s;", "11,21,31,"),
+        ("let i = 0, s = ''; outer: do { i++; let j = 0; do { j++; if (i === 2 && j === 2) break outer; s += i + '' + j + ','; } while (j < 3); } while (i < 4); s;", "11,12,13,21,"),
+        ("let log = ''; outer: for (let i = 0; i < 4; i++) { switch (i) { case 0: log += '0'; break; case 1: log += '1'; continue outer; case 2: log += '2'; break outer; } log += '!'; } log;", "0!12"),
+        ("let log = ''; a: { try { log += 't'; break a; log += 'X'; } finally { log += 'f'; } log += 'Y'; } log;", "tf"),
+        ("let log = ''; outer: for (let i = 0; i < 3; i++) { try { for (let j = 0; j < 2; j++) { try { log += i + '' + j; if (j === 0) continue outer; } finally { log += 'i'; } } } finally { log += 'o'; } log += 'Z'; } log;", "00io10io20io"),
+        ("let log = ''; outer: for (let i = 0; i < 3; i++) { try { for (let j = 0; j < 2; j++) { try { log += i + '' + j; if (i === 1) break outer; } finally { log += 'i'; } } } finally { log += 'o'; } } log;", "00i01io10io"),
+        ("let out = ''; outer: for (let a of [0, 1, 2]) { for (let b of [0, 1, 2]) { if (b === 1) continue outer; out += a + '' + b + ','; } } out;", "00,10,20,"),
+        ("let out = ''; outer: for (let a of [0, 1, 2]) { for (let b of [0, 1, 2]) { if (a === 1 && b === 1) break outer; out += a + '' + b + ','; } } out;", "00,01,02,10,"),
+        ("let s = ''; outer: for (let k in {a: 1, b: 2}) { for (let m in {x: 1, y: 2}) { if (m === 'y') continue outer; s += k + m + ','; } } s;", "ax,bx,"),
+        ("let x = 'outer'; a: { let x = 'inner'; break a; } x;", "outer"),
+        ("let log = ''; outer: for (let i = 0; i < 2; i++) { try { break outer; } finally { log += 'f' + i; } } log;", "f0"),
+        ("let out = ''; async function f() { async function* g(tag) { try { yield tag + 1; yield tag + 2; } finally { out += 'c' + tag; } } outer: for await (let a of g('A')) { for await (let b of g('B')) { if (b === 'B1') continue outer; out += a + b; } } } f().then(() => out);", "cBcBcA"),
+        ("let out = ''; async function f() { async function* g(tag) { try { yield tag + 1; yield tag + 2; } finally { out += 'c' + tag; } } outer: for await (let a of g('A')) { for await (let b of g('B')) { if (a === 'A2' && b === 'B1') break outer; out += a + b; } } } f().then(() => out);", "A1B1A1B2cBcBcA"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    for source, offset in [
+        ("a: a: ;", 3),
+        ("a: { a: ; }", 5),
+        ("a: \\u0061: ;", 3),
+        ("a: { continue a; }", 14),
+        ("a: continue a;", 12),
+        ("a: x = 1; break a;", 16),
+        ("'use strict'; a: function f() {}", 17),
+        ("if (false) a: function f() {}", 14),
+        ("a: function* g() {}", 3),
+        ("a: async function f() {}", 3),
+        ("a: const x = 1;", 3),
+        ("a: let x = 1;", 7),
+        ("a: let\n[x] = 1;", 7),
+        ("a: class C {}", 3),
+        ("a: while (false) { class C { static { break a; } } }", 44),
+        ("a: while (false) { class C { static { continue a; } } }", 47),
+    ]:
+        yield source, ["invalid", offset]
 
 
 def summarize(cases, results, total):

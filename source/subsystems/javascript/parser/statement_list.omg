@@ -107,6 +107,17 @@ data LoopEntry [copy] {
     continue_base: u64;
 }
 
+data BreakEntry [copy] {
+    slot: u64;
+    labeled: bool8;
+    target_block: u64;
+}
+
+data ContinueEntry [copy] {
+    slot: u64;
+    loop_index: u64;
+}
+
 data TryKind [copy] {
     case Try;
     case Catch;
@@ -353,9 +364,9 @@ public data Writer {
     func_count: u64;
     classes: [ClassEntry; 16];
     class_count: u64;
-    breaks: [u64; 256];
+    breaks: [BreakEntry; 256];
     break_count: u64;
-    continues: [u64; 256];
+    continues: [ContinueEntry; 256];
     continue_count: u64;
 }
 
@@ -467,28 +478,137 @@ machine patch_jumps(
     }
 }
 
+machine patch_breaks_scan(
+    writer: @mutable Writer,
+    spans: @mutable [Span],
+    read_idx: u64,
+    write_idx: u64,
+    count: u64,
+    target: u64
+)
+    requires write_idx <= read_idx, read_idx <= count, count <= writer.breaks.length
+    terminates by count - read_idx
+    reaches none
+{
+    let more: bool8 = read_idx < count;
+    let keep: bool8 = more && writer.breaks[read_idx].labeled;
+    match more {
+        true ->
+            match keep {
+                true -> {
+                    writer.breaks[write_idx] = writer.breaks[read_idx];
+                },
+                false -> {
+                    patch_target(spans, writer.breaks[read_idx].slot, target);
+                }
+            },
+        false -> {
+            writer.break_count = write_idx;
+        }
+    };
+    let next_write: u64 = match keep {
+        true -> write_idx + 1,
+        false -> write_idx
+    };
+    transition more {
+        true -> patch_breaks_scan(writer, spans, read_idx + 1, next_write, count, target),
+        false -> {}
+    }
+}
+
 machine patch_breaks(
     writer: @mutable Writer,
     spans: @mutable [Span],
     base: u64,
-    target: u64,
-    remaining: u64
+    target: u64
 )
-    terminates by remaining
     reaches none
 {
-    let used: u64 = writer.break_count;
-    let should_pop: bool8 = remaining > 0 && used > base && used <= writer.breaks.length;
-    match should_pop {
+    let count: u64 = writer.break_count;
+    match base <= count && count <= writer.breaks.length {
         true -> {
-            let slot: u64 = writer.breaks[used - 1];
-            writer.break_count = used - 1;
-            patch_target(spans, slot, target);
+            patch_breaks_scan(writer, spans, base, base, count, target);
         },
         false -> {}
     };
-    transition should_pop {
-        true -> patch_breaks(writer, spans, base, target, remaining - 1),
+}
+
+machine patch_label_breaks_scan(
+    writer: @mutable Writer,
+    spans: @mutable [Span],
+    read_idx: u64,
+    write_idx: u64,
+    count: u64,
+    label_block: u64,
+    target: u64
+)
+    requires write_idx <= read_idx, read_idx <= count, count <= writer.breaks.length
+    terminates by count - read_idx
+    reaches none
+{
+    let more: bool8 = read_idx < count;
+    let matched: bool8 = more && writer.breaks[read_idx].labeled && writer.breaks[read_idx].target_block == label_block;
+    let keep: bool8 = more && !matched;
+    match more {
+        true ->
+            match matched {
+                true -> {
+                    patch_target(spans, writer.breaks[read_idx].slot, target);
+                },
+                false -> {
+                    writer.breaks[write_idx] = writer.breaks[read_idx];
+                }
+            },
+        false -> {
+            writer.break_count = write_idx;
+        }
+    };
+    let next_write: u64 = match keep {
+        true -> write_idx + 1,
+        false -> write_idx
+    };
+    transition more {
+        true -> patch_label_breaks_scan(writer, spans, read_idx + 1, next_write, count, label_block, target),
+        false -> {}
+    }
+}
+
+machine patch_continues_scan(
+    writer: @mutable Writer,
+    spans: @mutable [Span],
+    read_idx: u64,
+    write_idx: u64,
+    count: u64,
+    loop_index: u64,
+    target: u64
+)
+    requires write_idx <= read_idx, read_idx <= count, count <= writer.continues.length
+    terminates by count - read_idx
+    reaches none
+{
+    let more: bool8 = read_idx < count;
+    let matched: bool8 = more && writer.continues[read_idx].loop_index == loop_index;
+    let keep: bool8 = more && !matched;
+    match more {
+        true ->
+            match matched {
+                true -> {
+                    patch_target(spans, writer.continues[read_idx].slot, target);
+                },
+                false -> {
+                    writer.continues[write_idx] = writer.continues[read_idx];
+                }
+            },
+        false -> {
+            writer.continue_count = write_idx;
+        }
+    };
+    let next_write: u64 = match keep {
+        true -> write_idx + 1,
+        false -> write_idx
+    };
+    transition more {
+        true -> patch_continues_scan(writer, spans, read_idx + 1, next_write, count, loop_index, target),
         false -> {}
     }
 }
@@ -497,26 +617,18 @@ machine patch_continues(
     writer: @mutable Writer,
     spans: @mutable [Span],
     base: u64,
-    target: u64,
-    remaining: u64
+    loop_index: u64,
+    target: u64
 )
-    terminates by remaining
     reaches none
 {
-    let used: u64 = writer.continue_count;
-    let should_pop: bool8 = remaining > 0 && used > base && used <= writer.continues.length;
-    match should_pop {
+    let count: u64 = writer.continue_count;
+    match base <= count && count <= writer.continues.length {
         true -> {
-            let slot: u64 = writer.continues[used - 1];
-            writer.continue_count = used - 1;
-            patch_target(spans, slot, target);
+            patch_continues_scan(writer, spans, base, base, count, loop_index, target);
         },
         false -> {}
     };
-    transition should_pop {
-        true -> patch_continues(writer, spans, base, target, remaining - 1),
-        false -> {}
-    }
 }
 
 machine push_consequent(
@@ -579,14 +691,14 @@ machine push_loop(
 
 machine push_break(
     writer: @mutable Writer,
-    slot: u64
+    entry: BreakEntry
 )
     reaches none
 {
     let used: u64 = writer.break_count;
     match used < writer.breaks.length {
         true -> {
-            writer.breaks[used] = slot;
+            writer.breaks[used] = entry;
             writer.break_count = used + 1;
         },
         false -> {
@@ -597,19 +709,130 @@ machine push_break(
 
 machine push_continue(
     writer: @mutable Writer,
-    slot: u64
+    entry: ContinueEntry
 )
     reaches none
 {
     let used: u64 = writer.continue_count;
     match used < writer.continues.length {
         true -> {
-            writer.continues[used] = slot;
+            writer.continues[used] = entry;
             writer.continue_count = used + 1;
         },
         false -> {
             writer.result = Result::Limit;
         }
+    };
+}
+
+machine emit_unlabeled_break(
+    writer: @mutable Writer,
+    spans: @mutable [Span]
+)
+    reaches none
+{
+    let slot: u64 = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: 0 });
+    match writer.result in Result::Ready {
+        true -> {
+            push_break(writer, BreakEntry { slot: slot, labeled: false, target_block: 0 });
+        },
+        false -> {}
+    };
+}
+
+machine emit_unlabeled_continue(
+    writer: @mutable Writer,
+    spans: @mutable [Span]
+)
+    reaches none
+{
+    let used_loops: u64 = writer.loop_count;
+    match used_loops > 0 && used_loops <= writer.loops.length {
+        true -> {
+            let top_idx: u64 = used_loops - 1;
+            let top: LoopEntry = writer.loops[top_idx];
+            match top.kind {
+                LoopKind::While -> {
+                    _ = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: top.head });
+                },
+                _ -> {
+                    let slot: u64 = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: 0 });
+                    match writer.result in Result::Ready {
+                        true -> {
+                            push_continue(writer, ContinueEntry { slot: slot, loop_index: top_idx });
+                        },
+                        false -> {}
+                    };
+                }
+            };
+        },
+        false -> {}
+    };
+}
+
+public machine emit_labeled_jump(
+    writer: @mutable Writer,
+    spans: @mutable [Span],
+    is_continue: bool8,
+    target_block: u64,
+    loop_index: u64
+)
+    reaches none
+{
+    match writer.result in Result::Ready {
+        true ->
+            match is_continue {
+                false -> {
+                    let slot: u64 = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: 0 });
+                    match writer.result in Result::Ready {
+                        true -> {
+                            push_break(writer, BreakEntry { slot: slot, labeled: true, target_block: target_block });
+                        },
+                        false -> {}
+                    };
+                },
+                true ->
+                    match loop_index < writer.loop_count && loop_index < writer.loops.length {
+                        true -> {
+                            let target_loop: LoopEntry = writer.loops[loop_index];
+                            match target_loop.kind {
+                                LoopKind::While -> {
+                                    _ = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: target_loop.head });
+                                },
+                                _ -> {
+                                    let slot: u64 = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: 0 });
+                                    match writer.result in Result::Ready {
+                                        true -> {
+                                            push_continue(writer, ContinueEntry { slot: slot, loop_index: loop_index });
+                                        },
+                                        false -> {}
+                                    };
+                                }
+                            };
+                        },
+                        false -> {
+                            writer.result = Result::Limit;
+                        }
+                    }
+            },
+        false -> {}
+    };
+}
+
+public machine close_label_stmt(
+    writer: @mutable Writer,
+    spans: @mutable [Span],
+    label_block: u64
+)
+    reaches none
+{
+    let count: u64 = writer.break_count;
+    match (writer.result in Result::Ready) && count <= writer.breaks.length {
+        true -> {
+            let after_label: u64 = current_count(writer);
+            patch_label_breaks_scan(writer, spans, 0, 0, count, label_block, after_label);
+        },
+        false -> {}
     };
 }
 
@@ -1132,6 +1355,9 @@ public machine advance(
     let bound_let_no_init: bool8 = (is_bound_let(previous) && begins) || (is_bound_let(phase) && !(next in |grammar|::Phase::Initializer) && !for_iter_rhs_starts);
     let bare_return: bool8 = ((phase in |grammar|::Phase::Return) && (ends || after_try_starts || do_while_starts)) || ((previous in |grammar|::Phase::Return)
         && begins);
+    let bare_break: bool8 = ((phase in |grammar|::Phase::Break) && !(next in |grammar|::Phase::JumpEnd)) || ((previous in |grammar|::Phase::Break) && begins);
+    let bare_continue: bool8 = ((phase in |grammar|::Phase::Continue) && !(next in |grammar|::Phase::JumpEnd)) || ((previous in |grammar|::Phase::Continue)
+        && begins);
     let pat_default_in_obj: bool8 = match enclosure {
         |grammar|::Enclosure::PatDefault { in_object,.. } -> in_object,
         _ -> false
@@ -1286,8 +1512,7 @@ public machine advance(
                     _ = emit(writer, spans, Span { kind: Kind::LoopBack, start: writer.start, stop: previous_end, target: writer.do_head });
                     writer.active = false;
                     let after_do: u64 = current_count(writer);
-                    let open_breaks: u64 = writer.break_count;
-                    patch_breaks(writer, spans, writer.do_break_base, after_do, open_breaks);
+                    patch_breaks(writer, spans, writer.do_break_base, after_do);
                 },
                 _ -> {}
             };
@@ -1298,10 +1523,22 @@ public machine advance(
                 },
                 false -> {}
             };
-            // 1c. Emit bare return (returns undefined).
+            // 1c. Emit bare return, bare break, or bare continue.
             match (writer.result in Result::Ready) && bare_return {
                 true -> {
                     _ = emit(writer, spans, Span { kind: Kind::Return, start: 0, stop: 0, target: 0 });
+                },
+                false -> {}
+            };
+            match (writer.result in Result::Ready) && bare_break {
+                true -> {
+                    emit_unlabeled_break(writer, spans);
+                },
+                false -> {}
+            };
+            match (writer.result in Result::Ready) && bare_continue {
+                true -> {
+                    emit_unlabeled_continue(writer, spans);
                 },
                 false -> {}
             };
@@ -2329,38 +2566,6 @@ public machine advance(
                             _ = emit(writer, spans, Span { kind: Kind::Clear, start: 0, stop: 0, target: 0 });
                             writer.pending_loop_head = current_count(writer);
                         },
-                        begins && ((next in |grammar|::Phase::Break) || (next in |grammar|::Phase::Continue)) -> {
-                            let used_loops: u64 = writer.loop_count;
-                            match {
-                                next in |grammar|::Phase::Break -> {
-                                    let slot: u64 = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: 0 });
-                                    match writer.result in Result::Ready {
-                                        true -> {
-                                            push_break(writer, slot);
-                                        },
-                                        false -> {}
-                                    };
-                                },
-                                (next in |grammar|::Phase::Continue) && used_loops > 0 && used_loops <= writer.loops.length -> {
-                                    let top: LoopEntry = writer.loops[used_loops - 1];
-                                    match top.kind {
-                                        LoopKind::While -> {
-                                            _ = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: top.head });
-                                        },
-                                        _ -> {
-                                            let slot: u64 = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: 0 });
-                                            match writer.result in Result::Ready {
-                                                true -> {
-                                                    push_continue(writer, slot);
-                                                },
-                                                false -> {}
-                                            };
-                                        }
-                                    };
-                                },
-                                _ -> {}
-                            };
-                        },
                         (phase in |grammar|::Phase::If) && raw == "(" -> {
                             writer.awaiting_condition = true;
                             writer.condition_kind = Kind::Branch;
@@ -2725,8 +2930,7 @@ public machine advance(
                                     writer.loop_count = used_loops - 1;
                                     _ = close_scope(writer, spans);
                                     let cond_pc: u64 = current_count(writer);
-                                    let open_cont: u64 = writer.continue_count;
-                                    patch_continues(writer, spans, top.continue_base, cond_pc, open_cont);
+                                    patch_continues(writer, spans, top.continue_base, used_loops - 1, cond_pc);
                                     writer.do_head = top.head;
                                     writer.do_break_base = top.break_base;
                                 },
@@ -2918,16 +3122,14 @@ public machine advance(
                                     _ = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: top.head });
                                     let after_loop: u64 = current_count(writer);
                                     patch_target(spans, top.branch_slot, after_loop);
-                                    let open_breaks: u64 = writer.break_count;
-                                    patch_breaks(writer, spans, top.break_base, after_loop, open_breaks);
+                                    patch_breaks(writer, spans, top.break_base, after_loop);
                                 },
                                 used_loops > 0 && used_loops <= writer.loops.length && writer.loops[used_loops - 1].depth == blocks && (writer.loops[used_loops - 1].kind in LoopKind::For) -> {
                                     let top: LoopEntry = writer.loops[used_loops - 1];
                                     writer.loop_count = used_loops - 1;
                                     _ = close_scope(writer, spans);
                                     let update_pc: u64 = current_count(writer);
-                                    let open_cont: u64 = writer.continue_count;
-                                    patch_continues(writer, spans, top.continue_base, update_pc, open_cont);
+                                    patch_continues(writer, spans, top.continue_base, used_loops - 1, update_pc);
                                     match top.has_update {
                                         true -> {
                                             _ = emit(writer, spans, Span { kind: Kind::Init, start: top.update_start, stop: top.update_stop, target: 0 });
@@ -2942,8 +3144,7 @@ public machine advance(
                                         },
                                         false -> {}
                                     };
-                                    let open_breaks: u64 = writer.break_count;
-                                    patch_breaks(writer, spans, top.break_base, after_loop, open_breaks);
+                                    patch_breaks(writer, spans, top.break_base, after_loop);
                                     _ = close_scope(writer, spans);
                                 },
                                 used_tries > 0 && used_tries <= writer.tries.length && writer.tries[used_tries - 1].depth == blocks && (writer.tries[used_tries - 1].kind in TryKind::Catch) -> {
@@ -2983,8 +3184,7 @@ public machine advance(
                                         },
                                         false -> {}
                                     };
-                                    let open_breaks: u64 = writer.break_count;
-                                    patch_breaks(writer, spans, top.break_base, after_switch, open_breaks);
+                                    patch_breaks(writer, spans, top.break_base, after_switch);
                                 },
                                 _ -> {
                                     _ = close_scope(writer, spans);
@@ -3068,7 +3268,7 @@ public machine advance(
                             writer.kind = Kind::Return;
                             writer.start = start;
                         },
-                        !begins || ends || after_try_starts || do_while_starts || (next in |grammar|::Phase::Throw) || (next in |grammar|::Phase::Return) || (next in |grammar|::Phase::FunctionName) || (next in |grammar|::Phase::AsyncDeclName) || match next { |grammar|::Phase::AsyncFuncHead { is_expr } -> !is_expr, _ -> false } || (next in |grammar|::Phase::ClassName) || (next in |grammar|::Phase::If) || (next in |grammar|::Phase::While) || (next in |grammar|::Phase::Do) || (next in |grammar|::Phase::For) || (next in |grammar|::Phase::Try) || (next in |grammar|::Phase::Catch) || (next in |grammar|::Phase::Finally) || (next in |grammar|::Phase::Switch) || (next in |grammar|::Phase::CaseExpr) || (next in |grammar|::Phase::DefaultColon) || (next in |grammar|::Phase::Break) || (next in |grammar|::Phase::Continue) || (next in |grammar|::Phase::Alternative) || (next in |grammar|::Phase::Binding) -> {},
+                        !begins || ends || after_try_starts || do_while_starts || (next in |grammar|::Phase::Throw) || (next in |grammar|::Phase::Return) || (next in |grammar|::Phase::FunctionName) || (next in |grammar|::Phase::AsyncDeclName) || match next { |grammar|::Phase::AsyncFuncHead { is_expr } -> !is_expr, _ -> false } || (next in |grammar|::Phase::ClassName) || (next in |grammar|::Phase::If) || (next in |grammar|::Phase::While) || (next in |grammar|::Phase::Do) || (next in |grammar|::Phase::For) || (next in |grammar|::Phase::Try) || (next in |grammar|::Phase::Catch) || (next in |grammar|::Phase::Finally) || (next in |grammar|::Phase::Switch) || (next in |grammar|::Phase::CaseExpr) || (next in |grammar|::Phase::DefaultColon) || (next in |grammar|::Phase::Break) || (next in |grammar|::Phase::Continue) || (next in |grammar|::Phase::JumpEnd) || (next in |grammar|::Phase::LabelColon) || (next in |grammar|::Phase::LabelBody) || (next in |grammar|::Phase::Alternative) || (next in |grammar|::Phase::Binding) -> {},
                         _ -> {
                             writer.active = true;
                             writer.kind = Kind::Expression;
@@ -3347,10 +3547,20 @@ public machine finish_asi_stmt(
                 },
                 false -> {}
             };
-            match (writer.result in Result::Ready) && (previous in |grammar|::Phase::Return) {
-                true -> {
-                    _ = emit(writer, spans, Span { kind: Kind::Return, start: 0, stop: 0, target: 0 });
-                },
+            match writer.result in Result::Ready {
+                true ->
+                    match {
+                        previous in |grammar|::Phase::Return -> {
+                            _ = emit(writer, spans, Span { kind: Kind::Return, start: 0, stop: 0, target: 0 });
+                        },
+                        previous in |grammar|::Phase::Break -> {
+                            emit_unlabeled_break(writer, spans);
+                        },
+                        previous in |grammar|::Phase::Continue -> {
+                            emit_unlabeled_continue(writer, spans);
+                        },
+                        _ -> {}
+                    },
                 false -> {}
             };
         },
@@ -3495,8 +3705,7 @@ public machine close_single_stmt(
                     writer.loop_count = used_loops - 1;
                     _ = close_scope(writer, spans);
                     let cond_pc: u64 = current_count(writer);
-                    let open_cont: u64 = writer.continue_count;
-                    patch_continues(writer, spans, top.continue_base, cond_pc, open_cont);
+                    patch_continues(writer, spans, top.continue_base, used_loops - 1, cond_pc);
                     writer.do_head = top.head;
                     writer.do_break_base = top.break_base;
                 },
@@ -3515,16 +3724,14 @@ public machine close_single_stmt(
                     _ = emit(writer, spans, Span { kind: Kind::Jump, start: 0, stop: 0, target: top.head });
                     let after_loop: u64 = current_count(writer);
                     patch_target(spans, top.branch_slot, after_loop);
-                    let open_breaks: u64 = writer.break_count;
-                    patch_breaks(writer, spans, top.break_base, after_loop, open_breaks);
+                    patch_breaks(writer, spans, top.break_base, after_loop);
                 },
                 used_loops > 0 && used_loops <= writer.loops.length && writer.loops[used_loops - 1].depth == blocks && (writer.loops[used_loops - 1].kind in LoopKind::For) -> {
                     let top: LoopEntry = writer.loops[used_loops - 1];
                     writer.loop_count = used_loops - 1;
                     _ = close_scope(writer, spans);
                     let update_pc: u64 = current_count(writer);
-                    let open_cont: u64 = writer.continue_count;
-                    patch_continues(writer, spans, top.continue_base, update_pc, open_cont);
+                    patch_continues(writer, spans, top.continue_base, used_loops - 1, update_pc);
                     match top.has_update {
                         true -> {
                             _ = emit(writer, spans, Span { kind: Kind::Init, start: top.update_start, stop: top.update_stop, target: 0 });
@@ -3539,8 +3746,7 @@ public machine close_single_stmt(
                         },
                         false -> {}
                     };
-                    let open_breaks: u64 = writer.break_count;
-                    patch_breaks(writer, spans, top.break_base, after_loop, open_breaks);
+                    patch_breaks(writer, spans, top.break_base, after_loop);
                     _ = close_scope(writer, spans);
                 },
                 _ -> {
