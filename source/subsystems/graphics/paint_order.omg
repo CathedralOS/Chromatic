@@ -17,6 +17,7 @@ public data Kind [copy] {
     case LayerEnd;
     case RgbaLayerBegin;
     case RgbaLayerEnd;
+    case BackdropFilter;
 }
 
 public data Step [copy] {
@@ -100,7 +101,16 @@ machine creates_sc(
     let s: |declarations|::Style = styles[id].style;
     let has_z: bool8 = s.z_index in |declarations|::ZIndex::Integer;
     nodes[id].parent == 0 || (s.position in |declarations|::Position::Fixed) || ((is_positioned(s) || boxes[id].flex_item) && has_z) || s.opacity_sc
-        || s.transform.active || s.clip_path.active || s.filter.active || !(s.mix_blend_mode in |declarations|::BlendMode::Normal) || (s.isolation in |declarations|::Isolation::Isolate)
+        || s.transform.active || s.clip_path.active || s.filter.active || s.backdrop_filter.active || !(s.mix_blend_mode in |declarations|::BlendMode::Normal)
+        || (s.isolation in |declarations|::Isolation::Isolate)
+}
+
+machine creates_backdrop_root(
+    style: |declarations|::Style
+) -> bool8
+    reaches none
+{
+    style.opacity_sc || style.filter.active || style.backdrop_filter.active || style.clip_path.active || !(style.mix_blend_mode in |declarations|::BlendMode::Normal)
 }
 
 machine push_step(
@@ -262,6 +272,32 @@ machine sc_has_blend_participant(
         creates_sc(nodes, styles, boxes, cur) ->
             sc_has_blend_participant(nodes, styles, boxes, subtree_skip(nodes, boxes, cur, stop_root, nodes.length), stop_root, remaining - 1),
         _ -> sc_has_blend_participant(nodes, styles, boxes, subtree_enter(nodes, boxes, cur, stop_root), stop_root, remaining - 1)
+    };
+    found
+}
+
+// Return true if any visible descendant inside Backdrop Root `stop_root`
+// (without crossing a nested Backdrop Root) has an active backdrop-filter.
+machine has_backdrop_filter_participant(
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @[|blocks|::Box],
+    cur: u64,
+    stop_root: u64,
+    remaining: u64
+) -> bool8
+    requires nodes.length == styles.length, nodes.length == boxes.length
+    terminates by remaining
+    reaches none
+{
+    let found: bool8 = match {
+        cur == 0 || cur >= nodes.length || remaining == 0 -> false,
+        !boxes[cur].visible || styles[cur].style.opacity == 0 || boxes[cur].collapsed_transform ->
+            has_backdrop_filter_participant(nodes, styles, boxes, subtree_skip(nodes, boxes, cur, stop_root, nodes.length), stop_root, remaining - 1),
+        styles[cur].style.backdrop_filter.active -> true,
+        creates_backdrop_root(styles[cur].style) ->
+            has_backdrop_filter_participant(nodes, styles, boxes, subtree_skip(nodes, boxes, cur, stop_root, nodes.length), stop_root, remaining - 1),
+        _ -> has_backdrop_filter_participant(nodes, styles, boxes, subtree_enter(nodes, boxes, cur, stop_root), stop_root, remaining - 1)
     };
     found
 }
@@ -713,8 +749,16 @@ machine drive(
                                 f.id,
                                 nodes.length
                             );
+                            let has_bf_child: bool8 = creates_backdrop_root(styles[f.id].style) && has_backdrop_filter_participant(
+                                nodes,
+                                styles,
+                                boxes,
+                                paint_first(nodes, boxes, f.id),
+                                f.id,
+                                nodes.length
+                            );
                             let own_rgba: bool8 = styles[f.id].style.filter.active || !(styles[f.id].style.mix_blend_mode in |declarations|::BlendMode::Normal)
-                                || has_blend_child;
+                                || has_blend_child || has_bf_child;
                             let needs_layer: bool8 = !f.is_root && (own_rgba || opacity < 255 || styles[f.id].style.clip_path.active);
                             let use_rgba: bool8 = needs_layer && (own_rgba || f.in_rgba);
                             match needs_layer && layer_depth >= MAX_LAYER_DEPTH {
@@ -728,8 +772,17 @@ machine drive(
                                         true -> next_depth,
                                         false -> max_layer_depth
                                     };
-                                    let p0: Plan = match needs_layer {
-                                        true -> {
+                                    let emit_bf: bool8 = !f.is_root && !(styles[f.id].style.visibility in |declarations|::Visibility::Hidden)
+                                        && styles[f.id].style.backdrop_filter.active;
+                                    let bf_before_layer: bool8 = emit_bf && use_rgba && !styles[f.id].style.filter.active && (!(styles[f.id].style.mix_blend_mode in |declarations|::BlendMode::Normal)
+                                        || has_bf_child);
+                                    let p_pre_bf: Plan = match bf_before_layer {
+                                        true -> push_step(steps, count, next_max, f.id, Kind::BackdropFilter),
+                                        false -> Plan { ok: true, count: count, max_layer_depth: next_max }
+                                    };
+                                    let p0: Plan = match {
+                                        !p_pre_bf.ok -> p_pre_bf,
+                                        needs_layer -> {
                                             frames[f_idx].has_layer = true;
                                             frames[f_idx].is_rgba_layer = use_rgba;
                                             frames[f_idx].in_rgba = f.in_rgba || use_rgba;
@@ -737,19 +790,24 @@ machine drive(
                                                 true -> Kind::RgbaLayerBegin,
                                                 false -> Kind::LayerBegin
                                             };
-                                            push_step(steps, count, next_max, f.id, begin_kind)
+                                            push_step(steps, p_pre_bf.count, next_max, f.id, begin_kind)
                                         },
-                                        false -> Plan { ok: true, count: count, max_layer_depth: next_max }
+                                        _ -> p_pre_bf
+                                    };
+                                    let p_bf: Plan = match {
+                                        !p0.ok -> p0,
+                                        !emit_bf || bf_before_layer -> p0,
+                                        _ -> push_step(steps, p0.count, next_max, f.id, Kind::BackdropFilter)
                                     };
                                     let p1: Plan = match {
-                                        !p0.ok -> p0,
-                                        f.is_root || (styles[f.id].style.visibility in |declarations|::Visibility::Hidden) -> p0,
+                                        !p_bf.ok -> p_bf,
+                                        f.is_root || (styles[f.id].style.visibility in |declarations|::Visibility::Hidden) -> p_bf,
                                         _ -> {
                                             let kind: Kind = match f.id == skip_bg_id {
                                                 true -> Kind::BorderOnly,
                                                 false -> Kind::Box
                                             };
-                                            push_step(steps, p0.count, next_max, f.id, kind)
+                                            push_step(steps, p_bf.count, next_max, f.id, kind)
                                         }
                                     };
                                     match !p1.ok {
@@ -1381,7 +1439,7 @@ machine scan_has_filter(
         true -> false,
         false -> {
             let step: Step = steps[index];
-            match (step.kind in Kind::RgbaLayerBegin) && step.id < styles.length && styles[step.id].style.filter.active {
+            match (step.kind in Kind::BackdropFilter) || ((step.kind in Kind::RgbaLayerBegin) && step.id < styles.length && styles[step.id].style.filter.active) {
                 true -> true,
                 false -> scan_has_filter(styles, steps, index + 1)
             }
