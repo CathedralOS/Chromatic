@@ -481,10 +481,136 @@ class EmbeddedRules(unittest.TestCase):
         first_box = next(b for b in boxes(source) if b[0] == "div")
         self.assertEqual(first_box[4], 384)
 
+    def test_css_nesting(self):
+        source = DOCTYPE + """
+            <style>
+              .card {
+                color: red;
+                height: 10px;
+                &.active { color: green; height: 20px; }
+                .title { color: blue; }
+                > .direct { color: teal; }
+                + .adj { color: purple; }
+                ~ .sib { background-color: lime; }
+                color: navy;
+              }
+              #hero, .list-parent {
+                .item { color: green; }
+                &.hit { color: olive; }
+              }
+              .x.y.z .item { color: red; }
+              .x.y.z.hit { color: red; }
+              .parent {
+                div& { color: green; }
+                &:not(.skip) { background-color: aqua; }
+                :is(&.a, &.b) { color: fuchsia; }
+                @media screen {
+                  .m { color: maroon; }
+                }
+                @supports (display: flex) {
+                  .s { color: teal; }
+                }
+                @supports (display: bogus) {
+                  .s { color: red; width: 25ch; }
+                }
+                @media print {
+                  .m { color: red; }
+                }
+              }
+              .order {
+                color: red;
+                & { color: green; }
+                color: blue;
+              }
+              .layer-host {
+                color: green;
+                @layer inner { color: red; }
+              }
+              .vars {
+                --tok: red;
+                & { --tok: blue; }
+                --tok: green;
+                color: var(--tok);
+              }
+              main > .deep {
+                .outer & { color: green; }
+              }
+              #hi {
+                :where(&) { color: red; }
+              }
+              div#hi { color: green; }
+              .dbl { && { color: green; } }
+              .other { color: red; }
+              .l0 { .l1 { .l2 { .l3 { .l4 { .l5 { .l6 { .l7 { .l8 { color: green; } } } } } } } } }
+              & div.root-child { color: green; }
+            </style>
+            <div class=card>
+              <section class=title></section>
+              <aside class=direct></aside>
+            </div>
+            <div class='card active'></div>
+            <div class=adj></div>
+            <div class=sib></div>
+            <div class='x y z list-parent hit'><section class=item></section></div>
+            <div class=parent><section class=m></section><aside class=s></aside></div>
+            <div class='parent skip'></div>
+            <article class='parent a'></article>
+            <div class=order></div>
+            <div class=layer-host></div>
+            <div class=vars></div>
+            <section class=outer><main><div class=deep></div></main></section>
+            <div id=hi></div>
+            <div class='dbl other'></div>
+            <div class=l0><div class=l1><div class=l2><div class=l3><div class=l4><div class=l5><div class=l6><div class=l7><div class=l8></div></div></div></div></div></div></div></div></div>
+            <div class=root-child></div>"""
+        expected = [
+            row("div", "#000080ff"),                   # .card (trailing nested decl navy wins over red)
+            row("section", "#0000ffff"),               # .card .title
+            row("aside", "#008080ff"),                 # .card > .direct
+            row("div", "#008000ff"),                   # .card.active (spec 0,2,0 beats trailing navy)
+            row("div", "#800080ff"),                   # .card + .adj
+            row("div", "#000000ff", "#00ff00ff"),      # .card ~ .sib
+            row("div", "#808000ff"),                   # #hero, .list-parent { &.hit } spec (1,1,0) > (0,4,0)
+            row("section", "#008000ff"),               # #hero, .list-parent { .item } spec (1,1,0) > (0,4,0)
+            row("div", "#008000ff", "#00ffffff"),      # .parent div& + &:not(.skip)
+            row("section", "#800000ff"),               # @media screen { .m }
+            row("aside", "#008080ff"),                 # @supports (display: flex) { .s }
+            row("div", "#008000ff"),                   # .parent.skip (no aqua bg)
+            row("article", "#ff00ffff", "#00ffffff"),  # article.parent.a (:is(&.a, &.b) + &:not(.skip))
+            row("div", "#0000ffff"),                   # .order (trailing blue beats & green)
+            row("div", "#008000ff"),                   # .layer-host (unlayered beats nested @layer)
+            row("div", "#008000ff"),                   # .vars (trailing --tok: green wins)
+            row("section"),                            # section.outer
+            row("main"),                               # main
+            row("div", "#008000ff"),                   # main > .deep { .outer & }
+            row("div", "#008000ff"),                   # #hi { :where(&) } spec (0,0,0) < div#hi
+            row("div", "#008000ff"),                   # .dbl { && } spec (0,2,0) > .other (0,1,0)
+            row("div"),                                # .l0
+            row("div"),                                # .l1
+            row("div"),                                # .l2
+            row("div"),                                # .l3
+            row("div"),                                # .l4
+            row("div"),                                # .l5
+            row("div"),                                # .l6
+            row("div"),                                # .l7
+            row("div", "#008000ff"),                   # .l8 (depth 8)
+            row("div", "#008000ff"),                   # top-level & div.root-child
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(styles(source, psi=psi)[4:], expected)
+        card_boxes = [b for b in boxes(source) if b[0] == "div"]
+        self.assertEqual(card_boxes[0][4], 640)
+        self.assertEqual(card_boxes[1][4], 1280)
+
     def test_unsupported_sheets_emit_nothing(self):
         invalid = [
             "div{", "div", "}div{color:red}", "div{width:25ch}", "div{color:prose}",
-            "div{.red{color:red}}", "@import 'x';", "@keyframes k{}",
+            "div{.red{color:red}", "div{&div{color:red}}", "div{color:red .b{color:blue}}",
+            "div{>{color:red}}", "div{> > .a{color:red}}", "div{@layer a;}",
+            "div{" * 10 + "color:red" + "}" * 10,
+            "div{color:red; &{width:25ch}}",
+            "@import 'x';", "@keyframes k{}",
             "@layer;",
             "@layer ;",
             "@layer a, b { div { color: red } }",

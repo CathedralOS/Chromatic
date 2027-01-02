@@ -1341,15 +1341,27 @@ across embedded and attached stylesheets, post-order sub-layer ranking (sub-laye
 precede their parent layer), `!important` layer reversal (earlier layers win
 over later layers and unlayered `!important`, while inline `!important` wins
 over all layers), and layered custom properties (`--*`). Inactive `@media` and
-`@supports` blocks do not register layers. Each property is selected by
+`@supports` blocks do not register layers. Stylesheets also support CSS
+Nesting Module Level 1 ([sheet.omg](../source/subsystems/css/sheet.omg) and
+[selectors.omg](../source/subsystems/css/selectors.omg), bounded to style
+nesting depth 8 and 65,536 matcher steps per element-rule check): explicit `&`
+nesting selectors (compound `&.active`, `div&`, `&&`, `:is(&.a, &.b)`,
+`:where(&)`, `:not(&)`, complex `.outer &`, `& + &`, and top-level `&` matching
+`:root` with specificity `(0,0,0)`), implicit `& ` descendant prepending for
+nested selectors without `&`, leading-combinator relative selectors (`> .a`,
+`+ .b`, `~ .c`), `:is(<parent-selector-list>)` maximum-specificity semantics
+for `&`, interleaved `CSSNestedDeclarations` source-order cascade (including
+custom properties `--*`/`var()`), and nested `@media`, `@supports`, and
+`@layer` block rules inside style rules. Each property is selected by
 importance, inline priority, cascade layer rank, selector specificity and document
 order. Later sheets can style earlier elements. A quoted selector operand such as
 `[title="}"]` can contain braces and comment markers. Escaped braces inside a
 class or ID also leave the rule intact. String values in declarations remain
 unsupported. Unsupported selectors, other at-rules (`@import`,
 `@keyframes`, etc.), Level 4 `@supports` function forms (`selector(...)`,
-`font-tech(...)`, etc.), `revert-layer`, unknown media types or features, nesting,
-malformed `@layer` rules or layer capacity overflows, unsupported
+`font-tech(...)`, etc.), `revert-layer`, unknown media types or features,
+malformed `@layer` rules or layer statements inside style rules, style nesting
+beyond depth 8, layer capacity overflows, unsupported
 declarations in a sheet (including inside active `@supports` and non-matching
 `@media` blocks) and mixing rules with foreign elements give exit 65 before
 `style`, `boxes` or `png` writes any output.

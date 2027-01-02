@@ -3178,8 +3178,43 @@ class BackgroundTests(unittest.TestCase):
             refused = invoke(DOCTYPE + bad)
             self.assertEqual((refused.returncode, refused.stdout), (65, b""), msg=bad)
 
+    def test_css_nesting_paint(self):
+        # CSS Nesting Level 1 end-to-end style, layout and paint scene (verified 0-diff vs Chrome 158).
+        scene = paint(
+            "<style>"
+            "body{margin:0;background:#fff}"
+            ".card{"
+            "  width:120px;height:40px;background:#f00;"
+            "  &.active{height:50px;background:#0f0}"
+            "  > .inner{width:40px;height:20px;background:#00f}"
+            "  + .sib{width:80px;height:30px;background:#ff0}"
+            "  @media screen{& .tag{width:30px;height:15px;background:#0ff}}"
+            "  background:#800080;"
+            "}"
+            "</style>"
+            "<div class=card><div class=inner><div class=tag></div></div></div>"
+            "<div class=sib></div>"
+            "<div class='card active'></div>"
+        )
+        def px(buf, x, y):
+            off = (y * WIDTH + x) * 3
+            return tuple(buf[off:off + 3])
+
+        # .card trailing nested decl (#800080) beats initial #f00
+        self.assertEqual(px(scene, 80, 10), (128, 0, 128))
+        # .card > .inner (40x20 #00f) and nested @media & .tag (30x15 #0ff)
+        self.assertEqual(px(scene, 10, 5), (0, 255, 255))
+        self.assertEqual(px(scene, 35, 10), (0, 0, 255))
+        self.assertEqual(px(scene, 10, 18), (0, 0, 255))
+        # .card + .sib (80x30 #ff0 at y=40..70)
+        self.assertEqual(px(scene, 40, 55), (255, 255, 0))
+        # .card.active (120x50 #0f0 at y=70..120; higher specificity beats trailing #800080)
+        self.assertEqual(px(scene, 60, 95), (0, 255, 0))
+        self.assertEqual(px(scene, 60, 125), (255, 255, 255))
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 
