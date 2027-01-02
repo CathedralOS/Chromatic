@@ -137,20 +137,25 @@ Layout Level 1 ([grid_tracks.omg](../source/subsystems/css/grid_tracks.omg),
 [blocks.omg](../source/subsystems/layout/blocks.omg)) supports `display: grid`,
 `grid-template-columns`, `grid-template-rows` (`none`, `auto`, lengths including
 `em`/`rem`/`vw`/`vh`/`vmin`/`vmax`, `%`, `<flex>` `fr` tracks, `minmax(min, max)`
-with `<flex>` forbidden as `<min>`, and integer `repeat(N, <track-list>)`, up to
-16 explicit tracks per axis), `grid-auto-rows`, `grid-auto-columns`,
+with `<flex>` forbidden as `<min>`, integer `repeat(N, <track-list>)`, and
+`repeat(auto-fill|auto-fit, <fixed-size>+)` with CSS Grid 1 §7.2.3.2 repetition
+counting and `auto-fit` empty-track/gutter collapsing, up to 16 explicit tracks
+in style and 32 expanded tracks per axis), `grid-template-areas` (`none` or
+quoted row strings with `.` null cells, rectangular area validation, and up to
+16 distinct named areas), `grid-auto-rows`, `grid-auto-columns`,
 `grid-auto-flow` (`row`, `column`, `row dense`, `column dense`), explicit item
 placement and spanning (`grid-column-start`, `grid-column-end`, `grid-row-start`,
 `grid-row-end`, `grid-column`, `grid-row`, `grid-area` 1–4-part shorthands with
-positive/negative non-zero lines and `span N`), `justify-items`, `justify-self`,
+positive/negative non-zero lines, `span N`, and `<custom-ident>` named areas /
+`<area>-start` / `<area>-end` implicit lines), `justify-items`, `justify-self`,
 `place-items`, `place-self`, `place-content`, `justify-content` (with `normal`
 and `stretch` stretching `auto` column tracks while `start`/`flex-start` keeps
 intrinsic track sizes), `align-content`, `align-items`, `align-self`, `gap` /
 `row-gap` / `column-gap`, `order`, `margin: auto` cell alignment, percentage item
-sizing against the grid area, CSS Custom Properties (`var()`), and nested
-Grid/Flex/Block containers (bounded to 32 tracks per axis and 128 items per
-grid). `display: inline-grid`, named grid lines/areas (`[name]`,
-`grid-template-areas`), `repeat(auto-fill|auto-fit, ...)`, `subgrid`,
+sizing against the grid area, CSS Custom Properties (`var()`), `@supports`, and
+nested Grid/Flex/Block containers (bounded to 32 tracks per axis and 128 items
+per grid). `display: inline-grid`, explicit bracketed named lines (`[name]`),
+unresolved named areas, `subgrid`,
 `min-content`/`max-content`/`fit-content()`, direct non-whitespace text children
 inside a grid container, shrink-to-fit `width: auto` on non-empty grid items with
 non-stretch inline alignment, and positioned grid-line placement on `position:
@@ -1264,7 +1269,7 @@ side longhands), `padding` (and side longhands), `box-sizing`, `border`
 properties (`flex-direction`, `flex-wrap`, `flex-flow`, `justify-content`,
 `align-content`, `align-items`, `align-self`, `order`, `gap`, `row-gap`,
 `column-gap`, `flex-grow`, `flex-shrink`, `flex-basis`, `flex`), CSS Grid Level 1
-properties (`grid-template-columns`, `grid-template-rows`, `grid-auto-rows`,
+properties (`grid-template-columns`, `grid-template-rows`, `grid-template-areas`, `grid-auto-rows`,
 `grid-auto-columns`, `grid-auto-flow`, `grid-column-start`, `grid-column-end`,
 `grid-row-start`, `grid-row-end`, `grid-column`, `grid-row`, `grid-area`,
 `justify-items`, `justify-self`, `place-items`, `place-self`, `place-content`),
