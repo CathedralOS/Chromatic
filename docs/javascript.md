@@ -350,12 +350,14 @@ prologue. It has no access to a page, realm or external services.
   including reserved words. Calls can nest and take a trailing comma
   after the last argument. Defer spread arguments and private names.
 - A [dynamic import](https://tc39.es/ecma262/#prod-ImportCall)
+  (including the `import.defer(...)` and `import.source(...)` phase forms)
   takes one specifier and an optional second expression for options.
   A trailing comma is valid after either argument. Reject spread,
   extra arguments and direct assignment to the result. A subsequent
   property access can be assigned to. The grammar rejects
-  `new import(x).C` because an import call cannot serve as a constructor
-  name. Defer static imports, dotted import forms and object literals.
+  `new import(x).C`, `new import.defer(x)`, `new import.source(x)`,
+  `import.meta` in Script goal, escaped or unknown import phase names,
+  bare `import`, and static `import` declarations in Script goal.
   Parsing never requests or evaluates a module.
 - A [`new` expression](https://tc39.es/ecma262/#sec-new-operator)
   accepts simple and dotted constructor names, with or without arguments.
