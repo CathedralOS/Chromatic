@@ -96,7 +96,7 @@ machine creates_sc(
     let s: |declarations|::Style = styles[id].style;
     let has_z: bool8 = s.z_index in |declarations|::ZIndex::Integer;
     nodes[id].parent == 0 || (s.position in |declarations|::Position::Fixed) || ((is_positioned(s) || boxes[id].flex_item) && has_z) || s.opacity_sc
-        || s.transform.active || s.clip_path.active
+        || s.transform.active || s.clip_path.active || s.filter.active
 }
 
 machine push_step(
@@ -674,7 +674,7 @@ machine drive(
                     match !f.is_root && (opacity == 0 || boxes[f.id].collapsed_transform) {
                         true -> drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp - 1, pool, pool_top, layer_depth, max_layer_depth, fuel - 1),
                         false -> {
-                            let needs_layer: bool8 = !f.is_root && (opacity < 255 || styles[f.id].style.clip_path.active);
+                            let needs_layer: bool8 = !f.is_root && (opacity < 255 || styles[f.id].style.clip_path.active || styles[f.id].style.filter.active);
                             match needs_layer && layer_depth >= MAX_LAYER_DEPTH {
                                 true -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
                                 false -> {
@@ -1183,7 +1183,7 @@ public machine build(
                 !boxes[root_id].visible -> Plan { ok: false, count: 0, max_layer_depth: 0 },
                 styles[root_id].style.opacity == 0 || boxes[root_id].collapsed_transform -> Plan { ok: true, count: 0, max_layer_depth: 0 },
                 _ -> {
-                    let root_has_layer: bool8 = styles[root_id].style.opacity < 255 || styles[root_id].style.clip_path.active;
+                    let root_has_layer: bool8 = styles[root_id].style.opacity < 255 || styles[root_id].style.clip_path.active || styles[root_id].style.filter.active;
                     let init_depth: u64 = match root_has_layer {
                         true -> 1,
                         false -> 0
@@ -1251,4 +1251,89 @@ public machine build(
         }
     };
     result
+}
+
+// Find the index of the matching `LayerEnd` step for a `LayerBegin` at `start - 1`.
+// Returns `steps.length` if no matching `LayerEnd` is found.
+public machine find_layer_end(
+    steps: @[Step],
+    index: u64,
+    nesting: u64
+) -> u64
+    requires index <= steps.length
+    ensures index <= result, result <= steps.length
+    terminates by steps.length - index
+    reaches none
+{
+    let found: u64 = match index == steps.length {
+        true -> steps.length,
+        false ->
+            match steps[index].kind {
+                Kind::LayerBegin ->
+                    match nesting < MAX_LAYER_DEPTH {
+                        true -> find_layer_end(steps, index + 1, nesting + 1),
+                        false -> steps.length
+                    },
+                Kind::LayerEnd ->
+                    match nesting == 0 {
+                        true -> index,
+                        false -> find_layer_end(steps, index + 1, nesting - 1)
+                    },
+                _ -> find_layer_end(steps, index + 1, nesting)
+            }
+    };
+    found
+}
+
+machine scan_filter_depth(
+    styles: @[|computed|::Row],
+    steps: @[Step],
+    index: u64,
+    current: u64,
+    peak: u64
+) -> u64
+    requires index <= steps.length, peak <= MAX_LAYER_DEPTH
+    ensures result <= MAX_LAYER_DEPTH
+    terminates by steps.length - index
+    reaches none
+{
+    let best: u64 = match index == steps.length {
+        true -> peak,
+        false -> {
+            let step: Step = steps[index];
+            let has_filter: bool8 = step.id < styles.length && styles[step.id].style.filter.active;
+            match step.kind {
+                Kind::LayerBegin -> {
+                    let next_cur: u64 = match has_filter && current < MAX_LAYER_DEPTH {
+                        true -> current + 1,
+                        false -> current
+                    };
+                    let next_peak: u64 = match next_cur > peak && next_cur <= MAX_LAYER_DEPTH {
+                        true -> next_cur,
+                        false -> peak
+                    };
+                    scan_filter_depth(styles, steps, index + 1, next_cur, next_peak)
+                },
+                Kind::LayerEnd -> {
+                    let next_cur: u64 = match has_filter && current > 0 {
+                        true -> current - 1,
+                        false -> current
+                    };
+                    scan_filter_depth(styles, steps, index + 1, next_cur, peak)
+                },
+                _ -> scan_filter_depth(styles, steps, index + 1, current, peak)
+            }
+        }
+    };
+    best
+}
+
+public machine max_filter_depth(
+    styles: @[|computed|::Row],
+    steps: @[Step]
+) -> u64
+    ensures result <= MAX_LAYER_DEPTH
+    reaches none
+{
+    scan_filter_depth(styles, steps, 0, 0, 0)
 }

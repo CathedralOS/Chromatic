@@ -1,0 +1,1736 @@
+use {omega}/language/core/float/float_operations.omg;
+use subsystems/css/declarations.omg;
+use subsystems/css/filter.omg;
+use subsystems/css/size.omg;
+use subsystems/graphics/clip_paint.omg;
+use subsystems/layout/blocks.omg;
+
+// Pure-Omega CSS Filter Effects Level 1 pixel filter engine.
+// Operates on premultiplied RGBA8 surfaces recovered from dual-backdrop
+// raster passes (black + white), executing color-matrix ops, separable
+// Gaussian blur, and drop-shadow in declaration order before compositing
+// back over the saved backdrop with clip-path and opacity.
+
+const PI: f64 = 3.14159265358979323846f64;
+const HALF_PI: f64 = 1.57079632679489661923f64;
+const LN2: f64 = 0.69314718055994530942f64;
+const INV_LN2: f64 = 1.44269504088896340736f64;
+const MAX_BLUR_RADIUS: u64 = 64;
+
+public data Bounds [copy]
+    requires min_x <= 4096, max_x <= 4096, min_y <= 4096, max_y <= 4096
+{
+    active: bool8;
+    min_x: u64;
+    min_y: u64;
+    max_x: u64;
+    max_y: u64;
+}
+
+data ColorMatrix [copy] {
+    m00: f64;
+    m01: f64;
+    m02: f64;
+    o0: f64;
+    m10: f64;
+    m11: f64;
+    m12: f64;
+    o1: f64;
+    m20: f64;
+    m21: f64;
+    m22: f64;
+    o2: f64;
+    alpha_scale: f64;
+}
+
+data TrigPair [copy] {
+    cos_v: f64;
+    sin_v: f64;
+}
+
+data BlurKernel [copy] {
+    radius: u64;
+    weights: [f64; 65];
+}
+
+data OpOutcome [copy] {
+    in_b: bool8;
+    bounds: Bounds;
+}
+
+machine clamp_01(
+    value: f64
+) -> f64
+    reaches none
+{
+    transition {
+        value <= 0.0f64 -> 0.0f64,
+        value >= 1.0f64 -> 1.0f64,
+        _ -> value
+    }
+}
+
+machine bit_floor(
+    value: f64,
+    bit: u32,
+    acc: u32,
+    upper: u32
+) -> u32
+    requires bit <= 12, acc <= upper, upper <= 4096
+    ensures result <= upper
+    terminates by bit
+    reaches none
+{
+    let step: u32 = 1u32 << bit;
+    let cand: u32 = acc + step;
+    let next_acc: u32 = match cand <= upper && |float_operations|::F64::from_u32(cand) <= value {
+        true -> cand,
+        false -> acc
+    };
+    transition bit == 0 {
+        true -> next_acc,
+        false -> bit_floor(value, bit - 1, next_acc, upper)
+    }
+}
+
+machine floor_nonneg_u32(
+    value: f64,
+    upper: u32
+) -> u32
+    requires upper <= 4096
+    ensures result <= upper
+    reaches none
+{
+    transition value <= 0.0f64 {
+        true -> 0,
+        false -> bit_floor(value, 12, 0, upper)
+    }
+}
+
+machine round_u8(
+    value: f64
+) -> u8
+    reaches none
+{
+    let clamped: f64 = match {
+        value <= 0.0f64 -> 0.0f64,
+        value >= 255.0f64 -> 255.0f64,
+        _ -> value
+    };
+    let rounded: u32 = floor_nonneg_u32(clamped + 0.5f64, 255);
+    rounded as u8
+}
+
+machine round_signed_i64(
+    value: f64
+) -> i64
+    ensures result >= -4096, result <= 4096
+    reaches none
+{
+    let result: i64 = match value < 0.0f64 {
+        true -> {
+            let mag: u32 = floor_nonneg_u32(-value + 0.5f64, 4096);
+            -(mag as i64)
+        },
+        false -> {
+            let mag: u32 = floor_nonneg_u32(value + 0.5f64, 4096);
+            mag as i64
+        }
+    };
+    result
+}
+
+machine pow2_neg(
+    steps: u32,
+    acc: f64
+) -> f64
+    terminates by steps
+    reaches none
+{
+    transition steps == 0 {
+        true -> acc,
+        false -> pow2_neg(steps - 1, acc * 0.5f64)
+    }
+}
+
+machine exp_neg(
+    value: f64
+) -> f64
+    reaches none
+{
+    let result: f64 = match {
+        value <= 0.0f64 -> 1.0f64,
+        value >= 40.0f64 -> 0.0f64,
+        _ -> {
+            let k_f: f64 = value * INV_LN2 + 0.5f64;
+            let k: u32 = floor_nonneg_u32(k_f, 64);
+            let rem: f64 = value - |float_operations|::F64::from_u32(k) * LN2;
+            let neg_r: f64 = -rem;
+            let poly: f64 = 1.0f64 + neg_r * (1.0f64 + neg_r * (0.5f64 + neg_r * (1.0f64 / 6.0f64 + neg_r * (1.0f64 / 24.0f64 + neg_r * (1.0f64 / 120.0f64 + neg_r * (1.0f64 / 720.0f64 + neg_r * (1.0f64 / 5040.0f64)))))));
+            pow2_neg(k, poly)
+        }
+    };
+    result
+}
+
+// Compute cos(r), sin(r) for r in [0, pi/2] via degree-12/13 Taylor polynomials.
+machine trig_quadrant(
+    rad: f64
+) -> TrigPair
+    reaches none
+{
+    let r2: f64 = rad * rad;
+    let cos_v: f64 = 1.0f64 - r2 * (0.5f64 - r2 * (1.0f64 / 24.0f64 - r2 * (1.0f64 / 720.0f64 - r2 * (1.0f64 / 40320.0f64 - r2 * (1.0f64 / 3628800.0f64)))));
+    let sin_v: f64 = rad * (1.0f64 - r2 * (1.0f64 / 6.0f64 - r2 * (1.0f64 / 120.0f64 - r2 * (1.0f64 / 5040.0f64 - r2 * (1.0f64 / 362880.0f64 - r2 * (1.0f64 / 39916800.0f64))))));
+    TrigPair { cos_v: cos_v, sin_v: sin_v }
+}
+
+machine trig_microdeg(
+    microdeg: u32
+) -> TrigPair
+    reaches none
+{
+    let wrapped: u32 = microdeg % 360000000u32;
+    let quadrant: u32 = wrapped / 90000000u32;
+    let rem_u: u32 = wrapped % 90000000u32;
+    let rad: f64 = (|float_operations|::F64::from_u32(rem_u) / 90000000.0f64) * HALF_PI;
+    let base: TrigPair = trig_quadrant(rad);
+    let pair: TrigPair = match quadrant {
+        0u32 -> base,
+        1u32 -> TrigPair { cos_v: -base.sin_v, sin_v: base.cos_v },
+        2u32 -> TrigPair { cos_v: -base.cos_v, sin_v: -base.sin_v },
+        _ -> TrigPair { cos_v: base.sin_v, sin_v: -base.cos_v }
+    };
+    pair
+}
+
+machine resolve_signed_px(
+    length: |size|::Length,
+    width: u64,
+    height: u64
+) -> f64
+    reaches none
+{
+    let vmin: u64 = match width < height {
+        true -> width,
+        false -> height
+    };
+    let vmax: u64 = match width > height {
+        true -> width,
+        false -> height
+    };
+    let px: f64 = match length {
+        |size|::Length::Fixed { units } -> |float_operations|::F64::from_u32(units) / 64.0f64,
+        |size|::Length::Vw { millionths } -> (|float_operations|::F64::from_u32(millionths) / 100000000.0f64) * |float_operations|::F64::from_u64(width),
+        |size|::Length::Vh { millionths } -> (|float_operations|::F64::from_u32(millionths) / 100000000.0f64) * |float_operations|::F64::from_u64(height),
+        |size|::Length::Vmin { millionths } -> (|float_operations|::F64::from_u32(millionths) / 100000000.0f64) * |float_operations|::F64::from_u64(vmin),
+        |size|::Length::Vmax { millionths } -> (|float_operations|::F64::from_u32(millionths) / 100000000.0f64) * |float_operations|::F64::from_u64(vmax),
+        |size|::Length::Calc { px as c_px, pct as _, vw as c_vw, vh as c_vh, vmin as c_vmin, vmax as c_vmax, em as _, rem as _ } -> {
+            let base: f64 = |float_operations|::F64::from_i32(c_px) / 64.0f64;
+            let s_vw: f64 = (|float_operations|::F64::from_i32(c_vw) / 100000000.0f64) * |float_operations|::F64::from_u64(width);
+            let s_vh: f64 = (|float_operations|::F64::from_i32(c_vh) / 100000000.0f64) * |float_operations|::F64::from_u64(height);
+            let s_vmin: f64 = (|float_operations|::F64::from_i32(c_vmin) / 100000000.0f64) * |float_operations|::F64::from_u64(vmin);
+            let s_vmax: f64 = (|float_operations|::F64::from_i32(c_vmax) / 100000000.0f64) * |float_operations|::F64::from_u64(vmax);
+            base + s_vw + s_vh + s_vmin + s_vmax
+        },
+        _ -> 0.0f64
+    };
+    px
+}
+
+machine max_u32(
+    left: u32,
+    right: u32
+) -> u32
+    reaches none
+{
+    transition left >= right {
+        true -> left,
+        false -> right
+    }
+}
+
+machine min_u64(
+    left: u64,
+    right: u64
+) -> u64
+    ensures result <= left, result <= right
+    reaches none
+{
+    transition left <= right {
+        true -> left,
+        false -> right
+    }
+}
+
+machine max_coord(
+    left: u64,
+    right: u64
+) -> u64
+    requires left <= 4096, right <= 4096
+    ensures result >= left, result >= right, result <= 4096
+    reaches none
+{
+    transition left >= right {
+        true -> left,
+        false -> right
+    }
+}
+
+machine clamp_i64_u64(
+    value: i64,
+    upper: u64
+) -> u64
+    ensures result <= upper
+    reaches none
+{
+    let result: u64 = match value <= 0 {
+        true -> 0,
+        false -> {
+            let pos: u64 = value as u64;
+            min_u64(pos, upper)
+        }
+    };
+    result
+}
+
+machine empty_bounds(
+) -> Bounds
+    reaches none
+{
+    Bounds { active: false, min_x: 0, min_y: 0, max_x: 0, max_y: 0 }
+}
+
+machine expand_bounds_point(
+    bounds: Bounds,
+    px: u64,
+    py: u64
+) -> Bounds
+    requires px < 4096, py < 4096
+    reaches none
+{
+    let next_x: u64 = px + 1;
+    let next_y: u64 = py + 1;
+    let updated: Bounds = match !bounds.active {
+        true -> Bounds {
+                active: true,
+                min_x: px,
+                min_y: py,
+                max_x: next_x,
+                max_y: next_y
+            },
+        false ->
+            Bounds {
+                active: true,
+                min_x: min_u64(bounds.min_x, px),
+                min_y: min_u64(bounds.min_y, py),
+                max_x: max_coord(bounds.max_x, next_x),
+                max_y: max_coord(bounds.max_y, next_y)
+            }
+    };
+    updated
+}
+
+machine union_bounds(
+    first: Bounds,
+    second: Bounds
+) -> Bounds
+    reaches none
+{
+    let merged: Bounds = match {
+        !first.active -> second,
+        !second.active -> first,
+        _ ->
+            Bounds {
+                active: true,
+                min_x: min_u64(first.min_x, second.min_x),
+                min_y: min_u64(first.min_y, second.min_y),
+                max_x: max_coord(first.max_x, second.max_x),
+                max_y: max_coord(first.max_y, second.max_y)
+            }
+    };
+    merged
+}
+
+machine recover_row(
+    black_rgb: @[u8],
+    white_rgb: @[u8],
+    rgba: @mutable [u8],
+    width: u64,
+    row_y: u64,
+    col_x: u64,
+    bounds: Bounds
+) -> Bounds
+    requires col_x <= width, width <= 4096, row_y < 4096, black_rgb.length == white_rgb.length
+    terminates by width - col_x
+    reaches none
+{
+    let result: Bounds = match col_x == width {
+        true -> bounds,
+        false -> {
+            let pix_idx: u64 = row_y * width + col_x;
+            let rgb_off: u64 = pix_idx * 3;
+            let rgba_off: u64 = pix_idx * 4;
+            let next_bounds: Bounds = match rgb_off <= black_rgb.length && black_rgb.length - rgb_off >= 3 && rgba_off <= rgba.length && rgba.length - rgba_off >= 4 {
+                false -> bounds,
+                true -> {
+                    let br: u8 = black_rgb[rgb_off];
+                    let bg: u8 = black_rgb[rgb_off + 1];
+                    let bb: u8 = black_rgb[rgb_off + 2];
+                    let wr: u8 = white_rgb[rgb_off];
+                    let wg: u8 = white_rgb[rgb_off + 1];
+                    let wb: u8 = white_rgb[rgb_off + 2];
+                    match br == 0 && bg == 0 && bb == 0 && wr == 255 && wg == 255 && wb == 255 {
+                        true -> {
+                            rgba[rgba_off] = 0;
+                            rgba[rgba_off + 1] = 0;
+                            rgba[rgba_off + 2] = 0;
+                            rgba[rgba_off + 3] = 0;
+                            bounds
+                        },
+                        false -> {
+                            let dr: u32 = match wr >= br {
+                                true -> (wr - br) as u32,
+                                false -> 0u32
+                            };
+                            let dg: u32 = match wg >= bg {
+                                true -> (wg - bg) as u32,
+                                false -> 0u32
+                            };
+                            let db: u32 = match wb >= bb {
+                                true -> (wb - bb) as u32,
+                                false -> 0u32
+                            };
+                            let inv_alpha: u32 = (dr + dg + db + 1u32) / 3u32;
+                            let raw_alpha: u32 = match inv_alpha >= 255u32 {
+                                true -> 0u32,
+                                false -> 255u32 - inv_alpha
+                            };
+                            let max_rgb: u32 = max_u32(br as u32, max_u32(bg as u32, bb as u32));
+                            let alpha: u32 = max_u32(raw_alpha, max_rgb);
+                            let alpha_u8: u8 = match alpha > 255u32 {
+                                true -> 255,
+                                false -> alpha as u8
+                            };
+                            rgba[rgba_off] = br;
+                            rgba[rgba_off + 1] = bg;
+                            rgba[rgba_off + 2] = bb;
+                            rgba[rgba_off + 3] = alpha_u8;
+                            match alpha_u8 == 0 {
+                                true -> bounds,
+                                false -> expand_bounds_point(bounds, col_x, row_y)
+                            }
+                        }
+                    }
+                }
+            };
+            recover_row(black_rgb, white_rgb, rgba, width, row_y, col_x + 1, next_bounds)
+        }
+    };
+    result
+}
+
+machine recover_rows(
+    black_rgb: @[u8],
+    white_rgb: @[u8],
+    rgba: @mutable [u8],
+    width: u64,
+    height: u64,
+    row_y: u64,
+    bounds: Bounds
+) -> Bounds
+    requires row_y <= height, width <= 4096, height <= 4096, black_rgb.length == white_rgb.length
+    terminates by height - row_y
+    reaches none
+{
+    let result: Bounds = match row_y == height {
+        true -> bounds,
+        false -> {
+            let next_bounds: Bounds = recover_row(black_rgb, white_rgb, rgba, width, row_y, 0, bounds);
+            recover_rows(black_rgb, white_rgb, rgba, width, height, row_y + 1, next_bounds)
+        }
+    };
+    result
+}
+
+machine build_color_matrix(
+    op: |filter|::Op
+) -> ColorMatrix
+    reaches none
+{
+    let amt: f64 = |float_operations|::F64::from_u32(op.amount) / 1000000.0f64;
+    let matrix: ColorMatrix = match op.kind {
+        |filter|::OpKind::Brightness ->
+            ColorMatrix {
+                m00: amt,
+                m01: 0.0f64,
+                m02: 0.0f64,
+                o0: 0.0f64,
+                m10: 0.0f64,
+                m11: amt,
+                m12: 0.0f64,
+                o1: 0.0f64,
+                m20: 0.0f64,
+                m21: 0.0f64,
+                m22: amt,
+                o2: 0.0f64,
+                alpha_scale: 1.0f64
+            },
+        |filter|::OpKind::Contrast -> {
+            let off: f64 = 0.5f64 * (1.0f64 - amt);
+            ColorMatrix {
+                m00: amt,
+                m01: 0.0f64,
+                m02: 0.0f64,
+                o0: off,
+                m10: 0.0f64,
+                m11: amt,
+                m12: 0.0f64,
+                o1: off,
+                m20: 0.0f64,
+                m21: 0.0f64,
+                m22: amt,
+                o2: off,
+                alpha_scale: 1.0f64
+            }
+        },
+        |filter|::OpKind::Invert -> {
+            let slope: f64 = 1.0f64 - 2.0f64 * amt;
+            ColorMatrix {
+                m00: slope,
+                m01: 0.0f64,
+                m02: 0.0f64,
+                o0: amt,
+                m10: 0.0f64,
+                m11: slope,
+                m12: 0.0f64,
+                o1: amt,
+                m20: 0.0f64,
+                m21: 0.0f64,
+                m22: slope,
+                o2: amt,
+                alpha_scale: 1.0f64
+            }
+        },
+        |filter|::OpKind::Grayscale -> {
+            let inv: f64 = 1.0f64 - amt;
+            ColorMatrix {
+                m00: 0.2126f64 + 0.7874f64 * inv,
+                m01: 0.7152f64 - 0.7152f64 * inv,
+                m02: 0.0722f64 - 0.0722f64 * inv,
+                o0: 0.0f64,
+                m10: 0.2126f64 - 0.2126f64 * inv,
+                m11: 0.7152f64 + 0.2848f64 * inv,
+                m12: 0.0722f64 - 0.0722f64 * inv,
+                o1: 0.0f64,
+                m20: 0.2126f64 - 0.2126f64 * inv,
+                m21: 0.7152f64 - 0.7152f64 * inv,
+                m22: 0.0722f64 + 0.9278f64 * inv,
+                o2: 0.0f64,
+                alpha_scale: 1.0f64
+            }
+        },
+        |filter|::OpKind::Sepia -> {
+            let inv: f64 = 1.0f64 - amt;
+            ColorMatrix {
+                m00: 0.393f64 + 0.607f64 * inv,
+                m01: 0.769f64 - 0.769f64 * inv,
+                m02: 0.189f64 - 0.189f64 * inv,
+                o0: 0.0f64,
+                m10: 0.349f64 - 0.349f64 * inv,
+                m11: 0.686f64 + 0.314f64 * inv,
+                m12: 0.168f64 - 0.168f64 * inv,
+                o1: 0.0f64,
+                m20: 0.272f64 - 0.272f64 * inv,
+                m21: 0.534f64 - 0.534f64 * inv,
+                m22: 0.131f64 + 0.869f64 * inv,
+                o2: 0.0f64,
+                alpha_scale: 1.0f64
+            }
+        },
+        |filter|::OpKind::Saturate ->
+            ColorMatrix {
+                m00: 0.213f64 + 0.787f64 * amt,
+                m01: 0.715f64 - 0.715f64 * amt,
+                m02: 0.072f64 - 0.072f64 * amt,
+                o0: 0.0f64,
+                m10: 0.213f64 - 0.213f64 * amt,
+                m11: 0.715f64 + 0.285f64 * amt,
+                m12: 0.072f64 - 0.072f64 * amt,
+                o1: 0.0f64,
+                m20: 0.213f64 - 0.213f64 * amt,
+                m21: 0.715f64 - 0.715f64 * amt,
+                m22: 0.072f64 + 0.928f64 * amt,
+                o2: 0.0f64,
+                alpha_scale: 1.0f64
+            },
+        |filter|::OpKind::HueRotate -> {
+            let trig: TrigPair = trig_microdeg(op.amount);
+            let c: f64 = trig.cos_v;
+            let s: f64 = trig.sin_v;
+            ColorMatrix {
+                m00: 0.213f64 + 0.787f64 * c - 0.213f64 * s,
+                m01: 0.715f64 - 0.715f64 * c - 0.715f64 * s,
+                m02: 0.072f64 - 0.072f64 * c + 0.928f64 * s,
+                o0: 0.0f64,
+                m10: 0.213f64 - 0.213f64 * c + 0.143f64 * s,
+                m11: 0.715f64 + 0.285f64 * c + 0.140f64 * s,
+                m12: 0.072f64 - 0.072f64 * c - 0.283f64 * s,
+                o1: 0.0f64,
+                m20: 0.213f64 - 0.213f64 * c - 0.787f64 * s,
+                m21: 0.715f64 - 0.715f64 * c + 0.715f64 * s,
+                m22: 0.072f64 + 0.928f64 * c + 0.072f64 * s,
+                o2: 0.0f64,
+                alpha_scale: 1.0f64
+            }
+        },
+        _ ->
+            ColorMatrix {
+                m00: 1.0f64,
+                m01: 0.0f64,
+                m02: 0.0f64,
+                o0: 0.0f64,
+                m10: 0.0f64,
+                m11: 1.0f64,
+                m12: 0.0f64,
+                o1: 0.0f64,
+                m20: 0.0f64,
+                m21: 0.0f64,
+                m22: 1.0f64,
+                o2: 0.0f64,
+                alpha_scale: amt
+            }
+    };
+    matrix
+}
+
+machine apply_color_row(
+    rgba: @mutable [u8],
+    width: u64,
+    row_y: u64,
+    col_x: u64,
+    stop_x: u64,
+    matrix: ColorMatrix
+)
+    requires col_x <= stop_x, stop_x <= width, width <= 4096, row_y < 4096
+    terminates by stop_x - col_x
+    reaches none
+{
+    match col_x < stop_x {
+        false -> {},
+        true -> {
+            let off: u64 = (row_y * width + col_x) * 4;
+            match off <= rgba.length && rgba.length - off >= 4 {
+                true -> {
+                    let alpha_u8: u8 = rgba[off + 3];
+                    match alpha_u8 == 0 {
+                        true -> {},
+                        false -> {
+                            let alpha_f: f64 = |float_operations|::F64::from_u32(alpha_u8 as u32) / 255.0f64;
+                            let inv_a: f64 = 1.0f64 / alpha_f;
+                            let sr: f64 = clamp_01((|float_operations|::F64::from_u32(rgba[off] as u32) / 255.0f64) * inv_a);
+                            let sg: f64 = clamp_01((|float_operations|::F64::from_u32(rgba[off + 1] as u32) / 255.0f64) * inv_a);
+                            let sb: f64 = clamp_01((|float_operations|::F64::from_u32(rgba[off + 2] as u32) / 255.0f64) * inv_a);
+                            let nr: f64 = clamp_01(matrix.m00 * sr + matrix.m01 * sg + matrix.m02 * sb + matrix.o0);
+                            let ng: f64 = clamp_01(matrix.m10 * sr + matrix.m11 * sg + matrix.m12 * sb + matrix.o1);
+                            let nb: f64 = clamp_01(matrix.m20 * sr + matrix.m21 * sg + matrix.m22 * sb + matrix.o2);
+                            let na: f64 = clamp_01(alpha_f * matrix.alpha_scale);
+                            let out_a: u8 = round_u8(na * 255.0f64);
+                            let out_r_raw: u8 = round_u8(nr * na * 255.0f64);
+                            let out_g_raw: u8 = round_u8(ng * na * 255.0f64);
+                            let out_b_raw: u8 = round_u8(nb * na * 255.0f64);
+                            let out_r: u8 = match out_r_raw > out_a {
+                                true -> out_a,
+                                false -> out_r_raw
+                            };
+                            let out_g: u8 = match out_g_raw > out_a {
+                                true -> out_a,
+                                false -> out_g_raw
+                            };
+                            let out_b: u8 = match out_b_raw > out_a {
+                                true -> out_a,
+                                false -> out_b_raw
+                            };
+                            rgba[off] = out_r;
+                            rgba[off + 1] = out_g;
+                            rgba[off + 2] = out_b;
+                            rgba[off + 3] = out_a;
+                        }
+                    };
+                },
+                false -> {}
+            };
+        }
+    };
+    transition col_x < stop_x {
+        false -> {},
+        true -> apply_color_row(rgba, width, row_y, col_x + 1, stop_x, matrix)
+    }
+}
+
+machine apply_color_rows(
+    rgba: @mutable [u8],
+    width: u64,
+    row_y: u64,
+    stop_y: u64,
+    min_x: u64,
+    max_x: u64,
+    matrix: ColorMatrix
+)
+    requires row_y <= stop_y, stop_y <= 4096, min_x <= max_x, max_x <= width, width <= 4096
+    terminates by stop_y - row_y
+    reaches none
+{
+    match row_y < stop_y {
+        false -> {},
+        true -> {
+            apply_color_row(rgba, width, row_y, min_x, max_x, matrix);
+        }
+    };
+    transition row_y < stop_y {
+        false -> {},
+        true -> apply_color_rows(rgba, width, row_y + 1, stop_y, min_x, max_x, matrix)
+    }
+}
+
+machine fill_kernel_weights(
+    weights: @mutable [f64; 65],
+    sigma: f64,
+    radius: u64,
+    tap: u64,
+    sum: f64
+) -> f64
+    requires radius <= MAX_BLUR_RADIUS, tap <= radius + 1
+    terminates by radius + 1 - tap
+    reaches none
+{
+    let total: f64 = match tap > radius {
+        true -> sum,
+        false -> {
+            let kf: f64 = |float_operations|::F64::from_u64(tap);
+            let exponent: f64 = (kf * kf) / (2.0f64 * sigma * sigma);
+            let w: f64 = exp_neg(exponent);
+            weights[tap] = w;
+            let add: f64 = match tap == 0 {
+                true -> w,
+                false -> 2.0f64 * w
+            };
+            fill_kernel_weights(weights, sigma, radius, tap + 1, sum + add)
+        }
+    };
+    total
+}
+
+machine normalize_kernel_weights(
+    weights: @mutable [f64; 65],
+    radius: u64,
+    tap: u64,
+    inv_total: f64
+)
+    requires radius <= MAX_BLUR_RADIUS, tap <= radius + 1
+    terminates by radius + 1 - tap
+    reaches none
+{
+    match tap <= radius {
+        false -> {},
+        true -> {
+            weights[tap] = weights[tap] * inv_total;
+        }
+    };
+    transition tap <= radius {
+        false -> {},
+        true -> normalize_kernel_weights(weights, radius, tap + 1, inv_total)
+    }
+}
+
+machine build_blur_kernel(
+    sigma: f64
+) -> BlurKernel
+    ensures result.radius <= MAX_BLUR_RADIUS
+    reaches none
+{
+    mutable weights: [f64; 65];
+    weights[0] = 1.0f64;
+    let kernel: BlurKernel = match sigma <= 0.01f64 {
+        true -> BlurKernel { radius: 0, weights: weights },
+        false -> {
+            let raw_r: u32 = floor_nonneg_u32(sigma * 3.0f64 + 0.999999f64, 64);
+            let radius: u64 = match raw_r == 0 {
+                true -> 1,
+                false -> raw_r as u64
+            };
+            let total: f64 = fill_kernel_weights(@mutable weights, sigma, radius, 0, 0.0f64);
+            match total > 0.0f64 {
+                true -> {
+                    normalize_kernel_weights(@mutable weights, radius, 0, 1.0f64 / total);
+                },
+                false -> {}
+            };
+            BlurKernel { radius: radius, weights: weights }
+        }
+    };
+    kernel
+}
+
+data RgbaAcc [copy] {
+    r: f64;
+    g: f64;
+    b: f64;
+    a: f64;
+}
+
+machine add_sample(
+    src: @[u8],
+    width: u64,
+    sx: i64,
+    sy: i64,
+    min_x: u64,
+    max_x: u64,
+    min_y: u64,
+    max_y: u64,
+    weight: f64,
+    acc: RgbaAcc
+) -> RgbaAcc
+    requires width <= 4096, min_x <= 4096, max_x <= 4096, min_y <= 4096, max_y <= 4096
+    reaches none
+{
+    let result: RgbaAcc = match sx < (min_x as i64) || sx >= (max_x as i64) || sy < (min_y as i64) || sy >= (max_y as i64) {
+        true -> acc,
+        false -> {
+            let ux: u64 = sx as u64;
+            let uy: u64 = sy as u64;
+            let off: u64 = (uy * width + ux) * 4;
+            match off <= src.length && src.length - off >= 4 {
+                false -> acc,
+                true ->
+                    RgbaAcc {
+                        r: acc.r + |float_operations|::F64::from_u32(src[off] as u32) * weight,
+                        g: acc.g + |float_operations|::F64::from_u32(src[off + 1] as u32) * weight,
+                        b: acc.b + |float_operations|::F64::from_u32(src[off + 2] as u32) * weight,
+                        a: acc.a + |float_operations|::F64::from_u32(src[off + 3] as u32) * weight
+                    }
+            }
+        }
+    };
+    result
+}
+
+machine blur_h_taps(
+    src: @[u8],
+    width: u64,
+    row_y: u64,
+    col_x: u64,
+    src_bounds: Bounds,
+    kernel: @BlurKernel,
+    tap: u64,
+    acc: RgbaAcc
+) -> RgbaAcc
+    requires width <= 4096, col_x < 4096, row_y < 4096, kernel.radius <= MAX_BLUR_RADIUS, tap <= kernel.radius + 1
+    terminates by kernel.radius + 1 - tap
+    reaches none
+{
+    let result: RgbaAcc = match tap > kernel.radius {
+        true -> acc,
+        false -> {
+            let weight: f64 = kernel.weights[tap];
+            let cx: i64 = col_x as i64;
+            let cy: i64 = row_y as i64;
+            let delta: i64 = tap as i64;
+            let acc1: RgbaAcc = add_sample(src, width, cx - delta, cy, src_bounds.min_x, src_bounds.max_x, src_bounds.min_y, src_bounds.max_y, weight, acc);
+            let acc2: RgbaAcc = match tap == 0 {
+                true -> acc1,
+                false -> add_sample(src, width, cx + delta, cy, src_bounds.min_x, src_bounds.max_x, src_bounds.min_y, src_bounds.max_y, weight, acc1)
+            };
+            blur_h_taps(src, width, row_y, col_x, src_bounds, kernel, tap + 1, acc2)
+        }
+    };
+    result
+}
+
+machine blur_h_row(
+    src: @[u8],
+    dst: @mutable [u8],
+    width: u64,
+    row_y: u64,
+    col_x: u64,
+    stop_x: u64,
+    src_bounds: Bounds,
+    kernel: @BlurKernel
+)
+    requires col_x <= stop_x, stop_x <= width, width <= 4096, row_y < 4096, kernel.radius <= MAX_BLUR_RADIUS
+    terminates by stop_x - col_x
+    reaches none
+{
+    match col_x < stop_x {
+        false -> {},
+        true -> {
+            let off: u64 = (row_y * width + col_x) * 4;
+            match off <= dst.length && dst.length - off >= 4 {
+                true -> {
+                    let sum: RgbaAcc = blur_h_taps(src, width, row_y, col_x, src_bounds, kernel, 0, RgbaAcc { r: 0.0f64, g: 0.0f64, b: 0.0f64, a: 0.0f64 });
+                    let out_a: u8 = round_u8(sum.a);
+                    let r_raw: u8 = round_u8(sum.r);
+                    let g_raw: u8 = round_u8(sum.g);
+                    let b_raw: u8 = round_u8(sum.b);
+                    dst[off] = match r_raw > out_a {
+                        true -> out_a,
+                        false -> r_raw
+                    };
+                    dst[off + 1] = match g_raw > out_a {
+                        true -> out_a,
+                        false -> g_raw
+                    };
+                    dst[off + 2] = match b_raw > out_a {
+                        true -> out_a,
+                        false -> b_raw
+                    };
+                    dst[off + 3] = out_a;
+                },
+                false -> {}
+            };
+        }
+    };
+    transition col_x < stop_x {
+        false -> {},
+        true -> blur_h_row(src, dst, width, row_y, col_x + 1, stop_x, src_bounds, kernel)
+    }
+}
+
+machine blur_h_rows(
+    src: @[u8],
+    dst: @mutable [u8],
+    width: u64,
+    row_y: u64,
+    stop_y: u64,
+    out_min_x: u64,
+    out_max_x: u64,
+    src_bounds: Bounds,
+    kernel: @BlurKernel
+)
+    requires row_y <= stop_y, stop_y <= 4096, out_min_x <= out_max_x, out_max_x <= width, width <= 4096, kernel.radius <= MAX_BLUR_RADIUS
+    terminates by stop_y - row_y
+    reaches none
+{
+    match row_y < stop_y {
+        false -> {},
+        true -> {
+            blur_h_row(src, dst, width, row_y, out_min_x, out_max_x, src_bounds, kernel);
+        }
+    };
+    transition row_y < stop_y {
+        false -> {},
+        true -> blur_h_rows(src, dst, width, row_y + 1, stop_y, out_min_x, out_max_x, src_bounds, kernel)
+    }
+}
+
+machine blur_v_taps(
+    src: @[u8],
+    width: u64,
+    row_y: u64,
+    col_x: u64,
+    mid_bounds: Bounds,
+    kernel: @BlurKernel,
+    tap: u64,
+    acc: RgbaAcc
+) -> RgbaAcc
+    requires width <= 4096, col_x < 4096, row_y < 4096, kernel.radius <= MAX_BLUR_RADIUS, tap <= kernel.radius + 1
+    terminates by kernel.radius + 1 - tap
+    reaches none
+{
+    let result: RgbaAcc = match tap > kernel.radius {
+        true -> acc,
+        false -> {
+            let weight: f64 = kernel.weights[tap];
+            let cx: i64 = col_x as i64;
+            let cy: i64 = row_y as i64;
+            let delta: i64 = tap as i64;
+            let acc1: RgbaAcc = add_sample(src, width, cx, cy - delta, mid_bounds.min_x, mid_bounds.max_x, mid_bounds.min_y, mid_bounds.max_y, weight, acc);
+            let acc2: RgbaAcc = match tap == 0 {
+                true -> acc1,
+                false -> add_sample(src, width, cx, cy + delta, mid_bounds.min_x, mid_bounds.max_x, mid_bounds.min_y, mid_bounds.max_y, weight, acc1)
+            };
+            blur_v_taps(src, width, row_y, col_x, mid_bounds, kernel, tap + 1, acc2)
+        }
+    };
+    result
+}
+
+machine blur_v_row(
+    src: @[u8],
+    dst: @mutable [u8],
+    width: u64,
+    row_y: u64,
+    col_x: u64,
+    stop_x: u64,
+    mid_bounds: Bounds,
+    kernel: @BlurKernel
+)
+    requires col_x <= stop_x, stop_x <= width, width <= 4096, row_y < 4096, kernel.radius <= MAX_BLUR_RADIUS
+    terminates by stop_x - col_x
+    reaches none
+{
+    match col_x < stop_x {
+        false -> {},
+        true -> {
+            let off: u64 = (row_y * width + col_x) * 4;
+            match off <= dst.length && dst.length - off >= 4 {
+                true -> {
+                    let sum: RgbaAcc = blur_v_taps(src, width, row_y, col_x, mid_bounds, kernel, 0, RgbaAcc { r: 0.0f64, g: 0.0f64, b: 0.0f64, a: 0.0f64 });
+                    let out_a: u8 = round_u8(sum.a);
+                    let r_raw: u8 = round_u8(sum.r);
+                    let g_raw: u8 = round_u8(sum.g);
+                    let b_raw: u8 = round_u8(sum.b);
+                    dst[off] = match r_raw > out_a {
+                        true -> out_a,
+                        false -> r_raw
+                    };
+                    dst[off + 1] = match g_raw > out_a {
+                        true -> out_a,
+                        false -> g_raw
+                    };
+                    dst[off + 2] = match b_raw > out_a {
+                        true -> out_a,
+                        false -> b_raw
+                    };
+                    dst[off + 3] = out_a;
+                },
+                false -> {}
+            };
+        }
+    };
+    transition col_x < stop_x {
+        false -> {},
+        true -> blur_v_row(src, dst, width, row_y, col_x + 1, stop_x, mid_bounds, kernel)
+    }
+}
+
+machine blur_v_rows(
+    src: @[u8],
+    dst: @mutable [u8],
+    width: u64,
+    row_y: u64,
+    stop_y: u64,
+    out_min_x: u64,
+    out_max_x: u64,
+    mid_bounds: Bounds,
+    kernel: @BlurKernel
+)
+    requires row_y <= stop_y, stop_y <= 4096, out_min_x <= out_max_x, out_max_x <= width, width <= 4096, kernel.radius <= MAX_BLUR_RADIUS
+    terminates by stop_y - row_y
+    reaches none
+{
+    match row_y < stop_y {
+        false -> {},
+        true -> {
+            blur_v_row(src, dst, width, row_y, out_min_x, out_max_x, mid_bounds, kernel);
+        }
+    };
+    transition row_y < stop_y {
+        false -> {},
+        true -> blur_v_rows(src, dst, width, row_y + 1, stop_y, out_min_x, out_max_x, mid_bounds, kernel)
+    }
+}
+
+// Drop-shadow horizontal alpha blur (reads alpha from `src` shifted by `dx`,
+// writes blurred alpha into `tmp` byte 3 for rows `src_bounds.min_y..src_bounds.max_y`).
+machine sample_alpha(
+    src: @[u8],
+    width: u64,
+    sx: i64,
+    sy: i64,
+    bounds: Bounds
+) -> f64
+    requires width <= 4096
+    reaches none
+{
+    let alpha: f64 = match sx < (bounds.min_x as i64) || sx >= (bounds.max_x as i64) || sy < (bounds.min_y as i64) || sy >= (bounds.max_y as i64) {
+        true -> 0.0f64,
+        false -> {
+            let off: u64 = ((sy as u64) * width + (sx as u64)) * 4 + 3;
+            match off < src.length {
+                true -> |float_operations|::F64::from_u32(src[off] as u32),
+                false -> 0.0f64
+            }
+        }
+    };
+    alpha
+}
+
+machine shadow_h_taps(
+    src: @[u8],
+    width: u64,
+    row_y: u64,
+    col_x: u64,
+    dx: i64,
+    src_bounds: Bounds,
+    kernel: @BlurKernel,
+    tap: u64,
+    acc: f64
+) -> f64
+    requires width <= 4096, col_x < 4096, row_y < 4096, dx >= -4096, dx <= 4096, kernel.radius <= MAX_BLUR_RADIUS, tap <= kernel.radius + 1
+    terminates by kernel.radius + 1 - tap
+    reaches none
+{
+    let total: f64 = match tap > kernel.radius {
+        true -> acc,
+        false -> {
+            let weight: f64 = kernel.weights[tap];
+            let base_x: i64 = (col_x as i64) - dx;
+            let sy: i64 = row_y as i64;
+            let delta: i64 = tap as i64;
+            let acc1: f64 = acc + sample_alpha(src, width, base_x - delta, sy, src_bounds) * weight;
+            let acc2: f64 = match tap == 0 {
+                true -> acc1,
+                false -> acc1 + sample_alpha(src, width, base_x + delta, sy, src_bounds) * weight
+            };
+            shadow_h_taps(src, width, row_y, col_x, dx, src_bounds, kernel, tap + 1, acc2)
+        }
+    };
+    total
+}
+
+machine shadow_h_row(
+    src: @[u8],
+    tmp: @mutable [u8],
+    width: u64,
+    row_y: u64,
+    col_x: u64,
+    stop_x: u64,
+    dx: i64,
+    src_bounds: Bounds,
+    kernel: @BlurKernel
+)
+    requires col_x <= stop_x, stop_x <= width, width <= 4096, row_y < 4096, dx >= -4096, dx <= 4096, kernel.radius <= MAX_BLUR_RADIUS
+    terminates by stop_x - col_x
+    reaches none
+{
+    match col_x < stop_x {
+        false -> {},
+        true -> {
+            let off: u64 = (row_y * width + col_x) * 4 + 3;
+            match off < tmp.length {
+                true -> {
+                    let blurred: f64 = shadow_h_taps(src, width, row_y, col_x, dx, src_bounds, kernel, 0, 0.0f64);
+                    tmp[off] = round_u8(blurred);
+                },
+                false -> {}
+            };
+        }
+    };
+    transition col_x < stop_x {
+        false -> {},
+        true -> shadow_h_row(src, tmp, width, row_y, col_x + 1, stop_x, dx, src_bounds, kernel)
+    }
+}
+
+machine shadow_h_rows(
+    src: @[u8],
+    tmp: @mutable [u8],
+    width: u64,
+    row_y: u64,
+    stop_y: u64,
+    sh_min_x: u64,
+    sh_max_x: u64,
+    dx: i64,
+    src_bounds: Bounds,
+    kernel: @BlurKernel
+)
+    requires row_y <= stop_y, stop_y <= 4096, sh_min_x <= sh_max_x, sh_max_x <= width, width <= 4096, dx >= -4096, dx <= 4096, kernel.radius <= MAX_BLUR_RADIUS
+    terminates by stop_y - row_y
+    reaches none
+{
+    match row_y < stop_y {
+        false -> {},
+        true -> {
+            shadow_h_row(src, tmp, width, row_y, sh_min_x, sh_max_x, dx, src_bounds, kernel);
+        }
+    };
+    transition row_y < stop_y {
+        false -> {},
+        true -> shadow_h_rows(src, tmp, width, row_y + 1, stop_y, sh_min_x, sh_max_x, dx, src_bounds, kernel)
+    }
+}
+
+machine shadow_v_taps(
+    tmp: @[u8],
+    width: u64,
+    row_y: u64,
+    col_x: u64,
+    dy: i64,
+    tmp_bounds: Bounds,
+    kernel: @BlurKernel,
+    tap: u64,
+    acc: f64
+) -> f64
+    requires width <= 4096, col_x < 4096, row_y < 4096, dy >= -4096, dy <= 4096, kernel.radius <= MAX_BLUR_RADIUS, tap <= kernel.radius + 1
+    terminates by kernel.radius + 1 - tap
+    reaches none
+{
+    let total: f64 = match tap > kernel.radius {
+        true -> acc,
+        false -> {
+            let weight: f64 = kernel.weights[tap];
+            let sx: i64 = col_x as i64;
+            let base_y: i64 = (row_y as i64) - dy;
+            let delta: i64 = tap as i64;
+            let acc1: f64 = acc + sample_alpha(tmp, width, sx, base_y - delta, tmp_bounds) * weight;
+            let acc2: f64 = match tap == 0 {
+                true -> acc1,
+                false -> acc1 + sample_alpha(tmp, width, sx, base_y + delta, tmp_bounds) * weight
+            };
+            shadow_v_taps(tmp, width, row_y, col_x, dy, tmp_bounds, kernel, tap + 1, acc2)
+        }
+    };
+    total
+}
+
+// Composite `src` over the tinted blurred drop-shadow into `dst` (which may alias `src`? No,
+// we write into `dst` = `tmp`? Wait: `tmp` holds the horizontal alpha pass, so we write into
+// `src` in-place? No! `shadow_v_taps` only reads `tmp` and reads `src` at the exact pixel `(x, y)`!
+// So writing the final composited pixel into `src` at `(x, y)` NEVER interferes with any other pixel!)
+machine shadow_composite_row(
+    src_dst: @mutable [u8],
+    tmp: @[u8],
+    width: u64,
+    row_y: u64,
+    col_x: u64,
+    stop_x: u64,
+    dy: i64,
+    src_bounds: Bounds,
+    tmp_bounds: Bounds,
+    shadow_bounds: Bounds,
+    kernel: @BlurKernel,
+    sh_r: u32,
+    sh_g: u32,
+    sh_b: u32,
+    sh_a: u32
+)
+    requires col_x <= stop_x, stop_x <= width, width <= 4096, row_y < 4096, dy >= -4096, dy <= 4096, kernel.radius <= MAX_BLUR_RADIUS, sh_r <= 255, sh_g <= 255, sh_b <= 255, sh_a <= 255
+    terminates by stop_x - col_x
+    reaches none
+{
+    match col_x < stop_x {
+        false -> {},
+        true -> {
+            let off: u64 = (row_y * width + col_x) * 4;
+            match off <= src_dst.length && src_dst.length - off >= 4 {
+                true -> {
+                    let in_src: bool8 = src_bounds.active && col_x >= src_bounds.min_x && col_x < src_bounds.max_x && row_y >= src_bounds.min_y
+                        && row_y < src_bounds.max_y;
+                    let src_r: u32 = match in_src {
+                        true -> src_dst[off] as u32,
+                        false -> 0u32
+                    };
+                    let src_g: u32 = match in_src {
+                        true -> src_dst[off + 1] as u32,
+                        false -> 0u32
+                    };
+                    let src_b: u32 = match in_src {
+                        true -> src_dst[off + 2] as u32,
+                        false -> 0u32
+                    };
+                    let src_a: u32 = match in_src {
+                        true -> src_dst[off + 3] as u32,
+                        false -> 0u32
+                    };
+                    let in_sh: bool8 = shadow_bounds.active && col_x >= shadow_bounds.min_x && col_x < shadow_bounds.max_x && row_y >= shadow_bounds.min_y
+                        && row_y < shadow_bounds.max_y && sh_a > 0u32;
+                    let mask_a: u32 = match in_sh {
+                        false -> 0u32,
+                        true -> round_u8(shadow_v_taps(tmp, width, row_y, col_x, dy, tmp_bounds, kernel, 0, 0.0f64)) as u32
+                    };
+                    let eff_sh_a: u32 = (mask_a * sh_a + 127u32) / 255u32;
+                    let sh_pr: u32 = (sh_r * eff_sh_a + 127u32) / 255u32;
+                    let sh_pg: u32 = (sh_g * eff_sh_a + 127u32) / 255u32;
+                    let sh_pb: u32 = (sh_b * eff_sh_a + 127u32) / 255u32;
+                    let inv_src_a: u32 = 255u32 - src_a;
+                    let out_a_raw: u32 = src_a + (eff_sh_a * inv_src_a + 127u32) / 255u32;
+                    let out_a: u32 = match out_a_raw > 255u32 {
+                        true -> 255u32,
+                        false -> out_a_raw
+                    };
+                    let out_r_raw: u32 = src_r + (sh_pr * inv_src_a + 127u32) / 255u32;
+                    let out_g_raw: u32 = src_g + (sh_pg * inv_src_a + 127u32) / 255u32;
+                    let out_b_raw: u32 = src_b + (sh_pb * inv_src_a + 127u32) / 255u32;
+                    let out_r: u32 = match out_r_raw > out_a {
+                        true -> out_a,
+                        false -> out_r_raw
+                    };
+                    let out_g: u32 = match out_g_raw > out_a {
+                        true -> out_a,
+                        false -> out_g_raw
+                    };
+                    let out_b: u32 = match out_b_raw > out_a {
+                        true -> out_a,
+                        false -> out_b_raw
+                    };
+                    src_dst[off] = out_r as u8;
+                    src_dst[off + 1] = out_g as u8;
+                    src_dst[off + 2] = out_b as u8;
+                    src_dst[off + 3] = out_a as u8;
+                },
+                false -> {}
+            };
+        }
+    };
+    transition col_x < stop_x {
+        false -> {},
+        true -> shadow_composite_row(src_dst, tmp, width, row_y, col_x + 1, stop_x, dy, src_bounds, tmp_bounds, shadow_bounds, kernel, sh_r, sh_g, sh_b, sh_a)
+    }
+}
+
+machine shadow_composite_rows(
+    src_dst: @mutable [u8],
+    tmp: @[u8],
+    width: u64,
+    row_y: u64,
+    stop_y: u64,
+    out_min_x: u64,
+    out_max_x: u64,
+    dy: i64,
+    src_bounds: Bounds,
+    tmp_bounds: Bounds,
+    shadow_bounds: Bounds,
+    kernel: @BlurKernel,
+    sh_r: u32,
+    sh_g: u32,
+    sh_b: u32,
+    sh_a: u32
+)
+    requires row_y <= stop_y, stop_y <= 4096, out_min_x <= out_max_x, out_max_x <= width, width <= 4096, dy >= -4096, dy <= 4096, kernel.radius <= MAX_BLUR_RADIUS, sh_r <= 255, sh_g <= 255, sh_b <= 255, sh_a <= 255
+    terminates by stop_y - row_y
+    reaches none
+{
+    match row_y < stop_y {
+        false -> {},
+        true -> {
+            shadow_composite_row(src_dst, tmp, width, row_y, out_min_x, out_max_x, dy, src_bounds, tmp_bounds, shadow_bounds, kernel, sh_r, sh_g, sh_b, sh_a);
+        }
+    };
+    transition row_y < stop_y {
+        false -> {},
+        true ->
+            shadow_composite_rows(
+                src_dst,
+                tmp,
+                width,
+                row_y + 1,
+                stop_y,
+                out_min_x,
+                out_max_x,
+                dy,
+                src_bounds,
+                tmp_bounds,
+                shadow_bounds,
+                kernel,
+                sh_r,
+                sh_g,
+                sh_b,
+                sh_a
+            )
+    }
+}
+
+machine run_blur_op(
+    rgba_a: @mutable [u8],
+    rgba_b: @mutable [u8],
+    width: u64,
+    height: u64,
+    op: |filter|::Op,
+    bounds: Bounds
+) -> Bounds
+    requires width <= 4096, height <= 4096
+    reaches none
+{
+    let sigma: f64 = resolve_signed_px(op.blur, width, height);
+    let updated: Bounds = match !bounds.active || sigma <= 0.01f64 {
+        true -> bounds,
+        false -> {
+            let kernel: BlurKernel = build_blur_kernel(sigma);
+            let rad: i64 = kernel.radius as i64;
+            let out_min_x: u64 = clamp_i64_u64((bounds.min_x as i64) - rad, width);
+            let out_max_x: u64 = clamp_i64_u64((bounds.max_x as i64) + rad, width);
+            let out_min_y: u64 = clamp_i64_u64((bounds.min_y as i64) - rad, height);
+            let out_max_y: u64 = clamp_i64_u64((bounds.max_y as i64) + rad, height);
+            let clamped_src_min_y: u64 = min_u64(bounds.min_y, height);
+            let clamped_src_max_y: u64 = min_u64(bounds.max_y, height);
+            match out_min_x < out_max_x && out_min_y < out_max_y && clamped_src_min_y < clamped_src_max_y {
+                false -> bounds,
+                true -> {
+                    blur_h_rows(@rgba_a[..], rgba_b, width, clamped_src_min_y, clamped_src_max_y, out_min_x, out_max_x, bounds, @kernel);
+                    let mid_bounds: Bounds = Bounds {
+                        active: true,
+                        min_x: out_min_x,
+                        min_y: clamped_src_min_y,
+                        max_x: out_max_x,
+                        max_y: clamped_src_max_y
+                    };
+                    blur_v_rows(@rgba_b[..], rgba_a, width, out_min_y, out_max_y, out_min_x, out_max_x, mid_bounds, @kernel);
+                    Bounds {
+                        active: true,
+                        min_x: out_min_x,
+                        min_y: out_min_y,
+                        max_x: out_max_x,
+                        max_y: out_max_y
+                    }
+                }
+            }
+        }
+    };
+    updated
+}
+
+machine run_drop_shadow_op(
+    rgba_a: @mutable [u8],
+    rgba_b: @mutable [u8],
+    width: u64,
+    height: u64,
+    op: |filter|::Op,
+    bounds: Bounds
+) -> Bounds
+    requires width <= 4096, height <= 4096
+    reaches none
+{
+    let updated: Bounds = match !bounds.active {
+        true -> bounds,
+        false -> {
+            let dx: i64 = round_signed_i64(resolve_signed_px(op.offset_x, width, height));
+            let dy: i64 = round_signed_i64(resolve_signed_px(op.offset_y, width, height));
+            let sigma: f64 = resolve_signed_px(op.blur, width, height);
+            let kernel: BlurKernel = build_blur_kernel(sigma);
+            let rad: i64 = kernel.radius as i64;
+            let sh_min_x: u64 = clamp_i64_u64((bounds.min_x as i64) + dx - rad, width);
+            let sh_max_x: u64 = clamp_i64_u64((bounds.max_x as i64) + dx + rad, width);
+            let sh_min_y: u64 = clamp_i64_u64((bounds.min_y as i64) + dy - rad, height);
+            let sh_max_y: u64 = clamp_i64_u64((bounds.max_y as i64) + dy + rad, height);
+            let has_shadow: bool8 = sh_min_x < sh_max_x && sh_min_y < sh_max_y;
+            let shadow_bounds: Bounds = match has_shadow {
+                true -> Bounds {
+                        active: true,
+                        min_x: sh_min_x,
+                        min_y: sh_min_y,
+                        max_x: sh_max_x,
+                        max_y: sh_max_y
+                    },
+                false -> empty_bounds()
+            };
+            let clamped_src_min_y: u64 = min_u64(bounds.min_y, height);
+            let clamped_src_max_y: u64 = min_u64(bounds.max_y, height);
+            match has_shadow && clamped_src_min_y < clamped_src_max_y {
+                false -> bounds,
+                true -> {
+                    shadow_h_rows(@rgba_a[..], rgba_b, width, clamped_src_min_y, clamped_src_max_y, sh_min_x, sh_max_x, dx, bounds, @kernel);
+                    let tmp_bounds: Bounds = Bounds {
+                        active: true,
+                        min_x: sh_min_x,
+                        min_y: clamped_src_min_y,
+                        max_x: sh_max_x,
+                        max_y: clamped_src_max_y
+                    };
+                    let out_bounds: Bounds = union_bounds(bounds, shadow_bounds);
+                    let out_min_x: u64 = min_u64(out_bounds.min_x, width);
+                    let out_max_x: u64 = min_u64(out_bounds.max_x, width);
+                    let out_min_y: u64 = min_u64(out_bounds.min_y, height);
+                    let out_max_y: u64 = min_u64(out_bounds.max_y, height);
+                    let sh_r: u32 = (op.color >> 24u32) & 255u32;
+                    let sh_g: u32 = (op.color >> 16u32) & 255u32;
+                    let sh_b: u32 = (op.color >> 8u32) & 255u32;
+                    let sh_a: u32 = op.color & 255u32;
+                    match out_min_x < out_max_x && out_min_y < out_max_y {
+                        true -> {
+                            shadow_composite_rows(
+                                rgba_a,
+                                @rgba_b[..],
+                                width,
+                                out_min_y,
+                                out_max_y,
+                                out_min_x,
+                                out_max_x,
+                                dy,
+                                bounds,
+                                tmp_bounds,
+                                shadow_bounds,
+                                @kernel,
+                                sh_r,
+                                sh_g,
+                                sh_b,
+                                sh_a
+                            );
+                            Bounds {
+                                active: true,
+                                min_x: out_min_x,
+                                min_y: out_min_y,
+                                max_x: out_max_x,
+                                max_y: out_max_y
+                            }
+                        },
+                        false -> bounds
+                    }
+                }
+            }
+        }
+    };
+    updated
+}
+
+machine run_ops(
+    rgba_a: @mutable [u8],
+    rgba_b: @mutable [u8],
+    width: u64,
+    height: u64,
+    filter_list: @|filter|::FilterList,
+    op_index: u64,
+    op_count: u64,
+    bounds: Bounds
+) -> Bounds
+    requires width <= 4096, height <= 4096, op_count <= 8, op_index <= op_count
+    terminates by op_count - op_index
+    reaches none
+{
+    let result: Bounds = match op_index == op_count || !bounds.active {
+        true -> bounds,
+        false -> {
+            let op: |filter|::Op = filter_list.ops[op_index];
+            let next_bounds: Bounds = match op.kind {
+                |filter|::OpKind::Blur -> run_blur_op(rgba_a, rgba_b, width, height, op, bounds),
+                |filter|::OpKind::DropShadow -> run_drop_shadow_op(rgba_a, rgba_b, width, height, op, bounds),
+                _ -> {
+                    let min_x: u64 = min_u64(bounds.min_x, width);
+                    let max_x: u64 = min_u64(bounds.max_x, width);
+                    let min_y: u64 = min_u64(bounds.min_y, height);
+                    let max_y: u64 = min_u64(bounds.max_y, height);
+                    match min_x < max_x && min_y < max_y {
+                        true -> {
+                            let matrix: ColorMatrix = build_color_matrix(op);
+                            apply_color_rows(rgba_a, width, min_y, max_y, min_x, max_x, matrix);
+                        },
+                        false -> {}
+                    };
+                    bounds
+                }
+            };
+            run_ops(rgba_a, rgba_b, width, height, filter_list, op_index + 1, op_count, next_bounds)
+        }
+    };
+    result
+}
+
+machine composite_row(
+    pixels: @mutable [u8],
+    backdrop: @[u8],
+    rgba: @[u8],
+    prep: @|clip_paint|::PreparedClip,
+    use_clip: bool8,
+    opacity: u32,
+    width: u64,
+    row_y: u64,
+    col_x: u64,
+    stop_x: u64
+)
+    requires col_x <= stop_x, stop_x <= width, width <= 4096, row_y < 4096, opacity <= 255, pixels.length == backdrop.length
+    terminates by stop_x - col_x
+    reaches none
+{
+    match col_x < stop_x {
+        false -> {},
+        true -> {
+            let pix_idx: u64 = row_y * width + col_x;
+            let rgb_off: u64 = pix_idx * 3;
+            let rgba_off: u64 = pix_idx * 4;
+            match rgb_off <= pixels.length && pixels.length - rgb_off >= 3 && rgba_off <= rgba.length && rgba.length - rgba_off >= 4 {
+                true -> {
+                    let pa: u32 = rgba[rgba_off + 3] as u32;
+                    match pa == 0u32 {
+                        true -> {},
+                        false -> {
+                            let cov: u32 = match use_clip {
+                                true -> |clip_paint|::pixel_coverage(prep, col_x, row_y) as u32,
+                                false -> 255u32
+                            };
+                            let layer_alpha: u32 = match {
+                                cov == 0u32 || opacity == 0u32 -> 0u32,
+                                cov == 255u32 -> opacity,
+                                opacity == 255u32 -> cov,
+                                _ -> (cov * opacity + 127u32) / 255u32
+                            };
+                            match layer_alpha == 0u32 {
+                                true -> {},
+                                false -> {
+                                    let pr: u32 = rgba[rgba_off] as u32;
+                                    let pg: u32 = rgba[rgba_off + 1] as u32;
+                                    let pb: u32 = rgba[rgba_off + 2] as u32;
+                                    let sr: u32 = match layer_alpha == 255u32 {
+                                        true -> pr,
+                                        false -> (pr * layer_alpha + 127u32) / 255u32
+                                    };
+                                    let sg: u32 = match layer_alpha == 255u32 {
+                                        true -> pg,
+                                        false -> (pg * layer_alpha + 127u32) / 255u32
+                                    };
+                                    let sb: u32 = match layer_alpha == 255u32 {
+                                        true -> pb,
+                                        false -> (pb * layer_alpha + 127u32) / 255u32
+                                    };
+                                    let sa: u32 = match layer_alpha == 255u32 {
+                                        true -> pa,
+                                        false -> (pa * layer_alpha + 127u32) / 255u32
+                                    };
+                                    let inv: u32 = 255u32 - sa;
+                                    let r_raw: u32 = sr + ((backdrop[rgb_off] as u32) * inv + 127u32) / 255u32;
+                                    let g_raw: u32 = sg + ((backdrop[rgb_off + 1] as u32) * inv + 127u32) / 255u32;
+                                    let b_raw: u32 = sb + ((backdrop[rgb_off + 2] as u32) * inv + 127u32) / 255u32;
+                                    pixels[rgb_off] = match r_raw > 255u32 {
+                                        true -> 255,
+                                        false -> r_raw as u8
+                                    };
+                                    pixels[rgb_off + 1] = match g_raw > 255u32 {
+                                        true -> 255,
+                                        false -> g_raw as u8
+                                    };
+                                    pixels[rgb_off + 2] = match b_raw > 255u32 {
+                                        true -> 255,
+                                        false -> b_raw as u8
+                                    };
+                                }
+                            };
+                        }
+                    };
+                },
+                false -> {}
+            };
+        }
+    };
+    transition col_x < stop_x {
+        false -> {},
+        true -> composite_row(pixels, backdrop, rgba, prep, use_clip, opacity, width, row_y, col_x + 1, stop_x)
+    }
+}
+
+machine composite_rows(
+    pixels: @mutable [u8],
+    backdrop: @[u8],
+    rgba: @[u8],
+    prep: @|clip_paint|::PreparedClip,
+    use_clip: bool8,
+    opacity: u32,
+    width: u64,
+    row_y: u64,
+    stop_y: u64,
+    min_x: u64,
+    max_x: u64
+)
+    requires row_y <= stop_y, stop_y <= 4096, min_x <= max_x, max_x <= width, width <= 4096, opacity <= 255, pixels.length == backdrop.length
+    terminates by stop_y - row_y
+    reaches none
+{
+    match row_y < stop_y {
+        false -> {},
+        true -> {
+            composite_row(pixels, backdrop, rgba, prep, use_clip, opacity, width, row_y, min_x, max_x);
+        }
+    };
+    transition row_y < stop_y {
+        false -> {},
+        true -> composite_rows(pixels, backdrop, rgba, prep, use_clip, opacity, width, row_y + 1, stop_y, min_x, max_x)
+    }
+}
+
+machine copy_bytes(
+    src: @[u8],
+    dst: @mutable [u8],
+    index: u64
+)
+    requires index <= src.length, src.length == dst.length
+    terminates by src.length - index
+    reaches none
+{
+    match index < src.length {
+        false -> {},
+        true -> {
+            dst[index] = src[index];
+        }
+    };
+    transition index < src.length {
+        false -> {},
+        true -> copy_bytes(src, dst, index + 1)
+    }
+}
+
+// Recover premultiplied RGBA from (black_rgb, white_rgb), apply `style.filter`,
+// and composite onto `backdrop` (writing final RGB into `pixels`) with
+// `style.clip_path` and `style.opacity`.
+public machine apply_filtered_layer(
+    pixels: @mutable [u8],
+    backdrop: @[u8],
+    black_rgb: @[u8],
+    rgba_a: @mutable [u8],
+    rgba_b: @mutable [u8],
+    width: u64,
+    height: u64,
+    style: |declarations|::Style,
+    box: |blocks|::Box
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match width > 4096 || height > 4096 {
+        true -> false,
+        false -> {
+            let rgb_len: u64 = width * height * 3;
+            let rgba_len: u64 = width * height * 4;
+            match {
+                pixels.length != rgb_len || backdrop.length != rgb_len || black_rgb.length != rgb_len -> false,
+                rgba_a.length != rgba_len || rgba_b.length != rgba_len -> false,
+                style.opacity == 0 -> {
+                    copy_bytes(backdrop, pixels, 0);
+                    true
+                },
+                _ -> {
+                    let init_bounds: Bounds = recover_rows(black_rgb, @pixels[..], rgba_a, width, height, 0, empty_bounds());
+                    let count: u64 = match style.filter.count > 8 {
+                        true -> 8,
+                        false -> style.filter.count as u64
+                    };
+                    let filter_list: |filter|::FilterList = style.filter;
+                    let final_bounds: Bounds = run_ops(rgba_a, rgba_b, width, height, @filter_list, 0, count, init_bounds);
+                    copy_bytes(backdrop, pixels, 0);
+                    match !final_bounds.active {
+                        true -> true,
+                        false -> {
+                            let use_clip: bool8 = style.clip_path.active;
+                            let prep: |clip_paint|::PreparedClip = |clip_paint|::prepare_clip_path(style, box, width, height);
+                            match use_clip && prep.always_empty {
+                                true -> true,
+                                false -> {
+                                    let min_x: u64 = min_u64(final_bounds.min_x, width);
+                                    let max_x: u64 = min_u64(final_bounds.max_x, width);
+                                    let min_y: u64 = min_u64(final_bounds.min_y, height);
+                                    let max_y: u64 = min_u64(final_bounds.max_y, height);
+                                    match min_x < max_x && min_y < max_y {
+                                        true -> {
+                                            composite_rows(
+                                                pixels,
+                                                backdrop,
+                                                @rgba_a[..],
+                                                @prep,
+                                                use_clip,
+                                                style.opacity as u32,
+                                                width,
+                                                min_y,
+                                                max_y,
+                                                min_x,
+                                                max_x
+                                            );
+                                        },
+                                        false -> {}
+                                    };
+                                    true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}

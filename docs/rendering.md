@@ -413,8 +413,26 @@ outlines, text, and descendants (composing with `opacity` and nested `clip-path`
 layers up to depth 8). SVG `url(...)` clip sources, `path()`, `shape()`,
 `xywh()`, `rect()`, SVG reference boxes (`fill-box`/`stroke-box`/`view-box`),
 polygons exceeding 16 vertices, and non-unit scaled transforms with `clip-path`
-fail closed with exit 65. The `style` command still prints only colors and declaration
-status.
+fail closed with exit 65. CSS Filter Effects Level 1 `filter` (`none`, `inherit`,
+`initial`, `unset`, `!important`, `var()`, `@supports`, and chains of up to 8
+functions from `blur()`, `brightness()`, `contrast()`, `drop-shadow()`,
+`grayscale()`, `hue-rotate()`, `invert()`, `opacity()`, `saturate()`, and
+`sepia()`) is supported across declarations ([filter.omg](../source/subsystems/css/filter.omg),
+[declarations.omg](../source/subsystems/css/declarations.omg)), layout containing
+blocks ([blocks.omg](../source/subsystems/layout/blocks.omg)), stacking-context
+paint order ([paint_order.omg](../source/subsystems/graphics/paint_order.omg)),
+and offscreen premultiplied-RGBA layer filtering ([filter_paint.omg](../source/subsystems/graphics/filter_paint.omg),
+[raster.omg](../source/subsystems/graphics/raster.omg)). Any active `filter`
+establishes a stacking context (and, on non-root elements, a containing block for
+`position: absolute` and `position: fixed` descendants), filters the isolated
+element subtree in sRGB (using separable Gaussian convolution up to radius 64 px
+for `blur()` and `drop-shadow()`), and composites with `clip-path` and `opacity`
+(nested up to layer depth 8). SVG `url(...)` filter references, unknown functions,
+negative amounts or blur radii, percentages in `blur()` or `drop-shadow()`,
+`inset` or 4th spread-radius lengths in `drop-shadow()`, unitless non-zero
+`hue-rotate()` angles, chains exceeding 8 filter functions, and non-unit scaled
+transforms with `filter` fail closed with exit 65. The `style` command still
+prints only colors and declaration status.
 
 ### Compound selectors
 
