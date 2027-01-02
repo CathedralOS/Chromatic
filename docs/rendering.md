@@ -449,6 +449,26 @@ establishes a stacking context and isolated backdrop group (all stacking context
 with blended participants isolate their backdrop up to layer depth 8), composing
 with `filter`, `clip-path`, and `opacity`. Unknown or Level 2 blend modes (such
 as `plus-lighter`) and invalid `isolation` keywords fail closed with exit 65.
+CSS Filter Effects Level 2 `backdrop-filter` (`none`, `inherit`, `initial`,
+`unset`, `!important`, `var()`, `@supports`, and chains of up to 8 filter
+functions from `blur()`, `brightness()`, `contrast()`, `drop-shadow()`,
+`grayscale()`, `hue-rotate()`, `invert()`, `opacity()`, `saturate()`, and
+`sepia()`) is supported across declarations ([filter.omg](../source/subsystems/css/filter.omg),
+[declarations.omg](../source/subsystems/css/declarations.omg)), layout
+containing blocks ([blocks.omg](../source/subsystems/layout/blocks.omg)),
+Backdrop Root paint planning ([paint_order.omg](../source/subsystems/graphics/paint_order.omg)),
+and border-box clipped edge-clamped ROI filtering ([clip_paint.omg](../source/subsystems/graphics/clip_paint.omg),
+[filter_paint.omg](../source/subsystems/graphics/filter_paint.omg),
+[raster.omg](../source/subsystems/graphics/raster.omg)) in both the Ahem and
+Latin rasterizers. Any active `backdrop-filter` establishes a stacking context,
+a containing block for `position: absolute` and `position: fixed` descendants on
+non-root elements, and a Backdrop Root (alongside `opacity < 1`, `filter`,
+`clip-path`, and non-`normal` `mix-blend-mode`, while `isolation: isolate` does
+not form a Backdrop Root per §3), filtering the backdrop behind the element's
+rounded border box before painting the element's own background, borders,
+content, and `mix-blend-mode` blend. SVG `url(...)` references, unknown filter
+functions, negative amounts or blur radii, chains exceeding 8 functions, and
+non-unit scaled transforms with `backdrop-filter` fail closed with exit 65.
 The `style` command still prints only colors and declaration status.
 
 ### Compound selectors

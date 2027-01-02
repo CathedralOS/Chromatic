@@ -356,11 +356,14 @@ class EmbeddedRules(unittest.TestCase):
               @supports (display: bogus) or (transform: translate(10px, 20px)) { .d { color: blue } }
               @supports (display: bogus) or (unknown-prop: 1px) { .d { color: red } }
               @supports (--x: 1) and (color: var(--accent)) { .e { color: purple } }
-              @supports (not (backdrop-filter: blur(4px))) and ((width: calc(10px + 20%)) or (unknown-prop: 1)) {
+              @supports (not (anchor-name: --a)) and ((width: calc(10px + 20%)) or (unknown-prop: 1)) {
                 .f { color: lime }
               }
+              @supports (anchor-name: --a) {
+                .f { anchor-name: --a; color: red }
+              }
               @supports (backdrop-filter: blur(4px)) {
-                .f { backdrop-filter: blur(4px); color: red }
+                .f { backdrop-filter: blur(4px) }
               }
               @SUPPORTS (DISPLAY: FLEX !important) {
                 @media (min-width: 600px) { :root { --accent: #112233; } }
@@ -532,7 +535,7 @@ class EmbeddedRules(unittest.TestCase):
             "div{color:red}[x='unterminated]{color:blue}", "[x='line\nbreak']{color:red}",
             r"[x='\']{color:red}", ".x\\\ny{color:teal}", r"div{color:\72 ed}", "div{color:'red'}", "'div'{color:blue}",
             "div{--a:}", "div{--:red}", "div{color:var()}", "div{color:var(foo)}",
-            "div{color:var(--a}", "div{color:var(--a, red) !bad}", "div{backdrop-filter:var(--t)}",
+            "div{color:var(--a}", "div{color:var(--a, red) !bad}", "div{anchor-name:var(--t)}",
             "div{color:red}" * 1025,
         ]
         documents = [DOCTYPE + "<style>" + css + "</style><div>" for css in invalid]

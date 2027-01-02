@@ -2788,6 +2788,129 @@ class BackgroundTests(unittest.TestCase):
             self.assertEqual(refused.returncode, 65, msg=bad)
             self.assertEqual(refused.stdout, b"", msg=bad)
 
+    def test_backdrop_filter_paint(self):
+        """CSS Filter Effects Level 2: backdrop-filter painting, Backdrop Roots, CBs, and fail-closed refusals."""
+        def paint_rgb(html):
+            result = run(
+                [ROOT / "build/chromatic", "png"],
+                cwd=ROOT,
+                env={"PATH": ""},
+                input=(DOCTYPE + html).encode(),
+                stdout=PIPE,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, msg=html)
+            return decode(result.stdout, WIDTH, HEIGHT)
+
+        def px(pixels, x, y):
+            off = (y * WIDTH + x) * 3
+            return tuple(pixels[off:off + 3])
+
+        # 1. Core backdrop-filter functions, blur edge clamping, border-radius, opacity, clip-path,
+        #    fixed CB, Backdrop Root isolation (opacity/clip-path/filter/mix-blend-mode/backdrop-filter
+        #    isolate, whereas isolation:isolate does NOT), and composition with filter & mix-blend-mode.
+        scene = paint_rgb(
+            "<style>"
+            "html,body{margin:0;padding:0;width:800px;height:600px;background:rgb(200,120,40)}"
+            ".split-l{position:absolute;left:220px;top:20px;width:40px;height:80px;background:#000}"
+            ".split-r{position:absolute;left:260px;top:20px;width:40px;height:80px;background:#fff}"
+            "</style>"
+            "<div class=split-l></div><div class=split-r></div>"
+            # 1. invert(1) + semi-transparent white bg
+            "<div style='position:absolute;left:20px;top:20px;width:80px;height:80px;backdrop-filter:invert(1);background:rgba(255,255,255,0.5)'></div>"
+            # 2. invert(1) transparent bg
+            "<div style='position:absolute;left:120px;top:20px;width:80px;height:80px;backdrop-filter:invert(1)'></div>"
+            # 3. blur(4px) across #000/#fff boundary at x=260
+            "<div style='position:absolute;left:230px;top:30px;width:60px;height:60px;backdrop-filter:blur(4px)'></div>"
+            # 4. border-radius:40px + invert(1)
+            "<div style='position:absolute;left:320px;top:20px;width:80px;height:80px;border-radius:40px;backdrop-filter:invert(1)'></div>"
+            # 5. invert(1) + opacity:0.5
+            "<div style='position:absolute;left:420px;top:20px;width:80px;height:80px;backdrop-filter:invert(1);opacity:0.5'></div>"
+            # 6. invert(1) + clip-path:inset(15px)
+            "<div style='position:absolute;left:520px;top:20px;width:80px;height:80px;backdrop-filter:invert(1);clip-path:inset(15px)'></div>"
+            # 7. position:fixed child inside backdrop-filter containing block
+            "<div style='position:absolute;left:20px;top:140px;width:100px;height:100px;backdrop-filter:brightness(1)'>"
+            "<div style='position:fixed;left:10px;top:10px;width:30px;height:30px;background:#0f0'></div></div>"
+            # 8. Backdrop Root isolation: opacity:0.8 parent blocks backdrop-filter from seeing body
+            "<div style='position:absolute;left:140px;top:140px;width:80px;height:80px;opacity:0.8'>"
+            "<div style='width:80px;height:80px;backdrop-filter:invert(1)'></div></div>"
+            # 9. isolation:isolate is NOT a Backdrop Root (sees both sibling and body)
+            "<div style='position:absolute;left:240px;top:140px;width:80px;height:80px;isolation:isolate'>"
+            "<div style='position:absolute;left:0;top:0;width:40px;height:80px;background:rgb(40,80,200)'></div>"
+            "<div style='position:absolute;left:0;top:0;width:80px;height:80px;backdrop-filter:invert(1)'></div></div>"
+            # 10. backdrop-filter + filter on same element
+            "<div style='position:absolute;left:340px;top:140px;width:80px;height:80px;backdrop-filter:invert(1);filter:brightness(0.5)'></div>"
+            # 11. backdrop-filter + mix-blend-mode:multiply (transparent bg vs solid bg vs opacity:0.5)
+            "<div style='position:absolute;left:440px;top:140px;width:80px;height:80px;backdrop-filter:invert(1);mix-blend-mode:multiply'></div>"
+            "<div style='position:absolute;left:540px;top:140px;width:80px;height:80px;backdrop-filter:invert(1);mix-blend-mode:multiply;background:rgb(200,100,50)'></div>"
+            "<div style='position:absolute;left:640px;top:140px;width:80px;height:80px;backdrop-filter:invert(1);mix-blend-mode:multiply;opacity:0.5'></div>"
+            # 12. Chained backdrop-filter + @supports + var() + parent backdrop-filter as Backdrop Root
+            "<style>:root{--bf:grayscale(1) brightness(0.5)}@supports (backdrop-filter: blur(4px)){.bf-sup{backdrop-filter:var(--bf)}}</style>"
+            "<div class=bf-sup style='position:absolute;left:20px;top:260px;width:80px;height:80px'></div>"
+            "<div style='position:absolute;left:120px;top:260px;width:80px;height:80px;backdrop-filter:invert(1)'>"
+            "<div style='width:40px;height:80px;backdrop-filter:grayscale(1)'></div></div>"
+            # 13. Backdrop Root triggers: clip-path, mix-blend-mode, filter parents
+            "<div style='position:absolute;left:220px;top:260px;width:80px;height:80px;clip-path:inset(0px)'>"
+            "<div style='width:80px;height:80px;backdrop-filter:invert(1)'></div></div>"
+            "<div style='position:absolute;left:320px;top:260px;width:80px;height:80px;mix-blend-mode:multiply'>"
+            "<div style='width:80px;height:80px;backdrop-filter:invert(1)'></div></div>"
+            "<div style='position:absolute;left:420px;top:260px;width:80px;height:80px;filter:brightness(1)'>"
+            "<div style='width:80px;height:80px;backdrop-filter:invert(1)'></div></div>"
+        )
+        self.assertEqual(px(scene, 700, 500), (200, 120, 40))
+        self.assertEqual(px(scene, 60, 60), (155, 195, 235))
+        self.assertEqual(px(scene, 160, 60), (55, 135, 215))
+        # Blur across x=260 edge: untouched outside box, smooth Gaussian inside
+        self.assertEqual(px(scene, 225, 60), (0, 0, 0))
+        self.assertEqual([px(scene, x, 60)[0] for x in (256, 258, 260, 262, 264)], [48, 90, 140, 187, 222])
+        self.assertEqual(px(scene, 295, 60), (255, 255, 255))
+        # Rounded border-box clipping
+        self.assertEqual(px(scene, 360, 60), (55, 135, 215))
+        self.assertEqual(px(scene, 322, 22), (200, 120, 40))
+        # Opacity & clip-path on backdrop-filter element
+        self.assertEqual(px(scene, 460, 60), (128, 128, 128))
+        self.assertEqual(px(scene, 560, 60), (55, 135, 215))
+        self.assertEqual(px(scene, 525, 25), (200, 120, 40))
+        # Fixed CB anchored to backdrop-filter ancestor
+        self.assertEqual(px(scene, 45, 165), (0, 255, 0))
+        self.assertEqual(px(scene, 15, 15), (200, 120, 40))
+        # Backdrop Root isolation vs isolation:isolate
+        self.assertEqual(px(scene, 180, 180), (200, 120, 40))
+        self.assertEqual(px(scene, 260, 180), (215, 175, 55))
+        self.assertEqual(px(scene, 300, 180), (55, 135, 215))
+        # Composition with filter & mix-blend-mode
+        self.assertEqual(px(scene, 380, 180), (28, 68, 108))
+        self.assertEqual(px(scene, 480, 180), (55, 135, 215))
+        self.assertEqual(px(scene, 580, 180), (43, 53, 42))
+        self.assertEqual(px(scene, 680, 180), (128, 128, 128))
+        # Chained + @supports + var() and nested Backdrop Root triggers
+        self.assertEqual(px(scene, 60, 300), (66, 66, 66))
+        self.assertEqual(px(scene, 140, 300), (55, 135, 215))
+        self.assertEqual(px(scene, 180, 300), (55, 135, 215))
+        self.assertEqual(px(scene, 260, 300), (200, 120, 40))
+        self.assertEqual(px(scene, 360, 300), (200, 120, 40))
+        self.assertEqual(px(scene, 460, 300), (200, 120, 40))
+
+        # 2. Fail-closed invalid / unsupported backdrop-filter declarations -> exit 65
+        for bad in [
+            "<div style='width:50px;height:50px;backdrop-filter:blur(-2px)'></div>",
+            "<div style='width:50px;height:50px;backdrop-filter:blur(50%)'></div>",
+            "<div style='width:50px;height:50px;backdrop-filter:brightness(-0.5)'></div>",
+            "<div style='width:50px;height:50px;backdrop-filter:url(#f)'></div>",
+            "<div style='width:50px;height:50px;backdrop-filter:unknown(1)'></div>",
+            "<div style='width:50px;height:50px;transform:scale(2);backdrop-filter:invert(1)'></div>",
+        ]:
+            refused = run(
+                [ROOT / "build/chromatic", "png"],
+                cwd=ROOT,
+                env={"PATH": ""},
+                input=(DOCTYPE + bad).encode(),
+                stdout=PIPE,
+                timeout=10,
+            )
+            self.assertEqual(refused.returncode, 65, msg=bad)
+            self.assertEqual(refused.stdout, b"", msg=bad)
+
 
 if __name__ == "__main__":
     unittest.main()
