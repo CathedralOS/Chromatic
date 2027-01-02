@@ -209,6 +209,7 @@ machine read(
                         true -> read(source, stop, true, false, false, expr_offset, pending, state, nodes),
                         false -> Result::Limit
                     },
+                raw == "*" -> read(source, stop, true, true, false, expr_offset, pending, state, nodes),
                 is_static_key -> {
                     let sep: |lex|::Token = |lex|::scan(source, stop, |trivia|::Goal::Script, |punct|::Goal::Div, false);
                     let sep_raw: @[u8] = @source[sep.start..sep.next];
@@ -417,6 +418,37 @@ machine read(
                         }
                     }
                 }
+            }
+        },
+        operand && state.in_generator && raw == "yield" && match token.kind { |lex|::Kind::Identifier { escaped } -> !escaped, _ -> false } -> {
+            let y_goal: |punct|::Goal = match in_template {
+                true -> |punct|::Goal::RegExpOrTemplateTail,
+                false -> |punct|::Goal::RegExp
+            };
+            let after: |lex|::Token = |lex|::scan(source, stop, |trivia|::Goal::Script, y_goal, false);
+            let after_raw: @[u8] = @source[after.start..after.next];
+            let after_is_tmpl_cont: bool8 = match after.kind {
+                |lex|::Kind::Template { form, cooking as _ } -> (form in |templates|::Form::Middle) || (form in |templates|::Form::Tail),
+                _ -> false
+            };
+            let is_bare: bool8 = after.line || (after.kind in |lex|::Kind::End) || after_is_tmpl_cont || after_raw == ";" || after_raw == "}"
+                || after_raw == ")" || after_raw == "]" || after_raw == "," || after_raw == ":";
+            match {
+                !after.line && after_raw == "*" && after.next > stop && after.next <= source.length ->
+                    match |tree|::push(state, |tree|::Operator::Yield { is_star: true }, start, after.next) {
+                        true -> read(source, after.next, true, false, false, expr_offset, pending, state, nodes),
+                        false -> Result::Limit
+                    },
+                is_bare ->
+                    match |tree|::yield_bare(state, nodes, start, stop) {
+                        true -> read(source, stop, false, false, false, expr_offset, pending, state, nodes),
+                        false -> Result::Limit
+                    },
+                _ ->
+                    match |tree|::push(state, |tree|::Operator::Yield { is_star: false }, start, stop) {
+                        true -> read(source, stop, true, false, false, expr_offset, pending, state, nodes),
+                        false -> Result::Limit
+                    }
             }
         },
         operand && raw == "super" -> {
@@ -714,6 +746,20 @@ machine read(
 
 // Lower an expression slice already validated as part of a complete Script,
 // resolving any embedded FunctionExpressions against the Script's statement spans.
+public machine expression_verified_gen(
+    source: @[u8],
+    expr_offset: u64,
+    pending: @[|list|::Span],
+    in_generator: bool8,
+    nodes: @mutable [|tree|::Node]
+) -> Result
+    reaches none
+{
+    mutable state: |tree|::Builder;
+    state.in_generator = in_generator;
+    read(source, 0, true, false, false, expr_offset, pending, @mutable state, nodes)
+}
+
 public machine expression_verified(
     source: @[u8],
     expr_offset: u64,
@@ -722,8 +768,7 @@ public machine expression_verified(
 ) -> Result
     reaches none
 {
-    mutable state: |tree|::Builder;
-    read(source, 0, true, false, false, expr_offset, pending, @mutable state, nodes)
+    expression_verified_gen(source, expr_offset, pending, false, nodes)
 }
 
 // Validate first so the complete Script owns diagnostics, including

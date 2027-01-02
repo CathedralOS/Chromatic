@@ -66,7 +66,9 @@ public data Phase [copy] {
     case Continue;
     case Return;
     case FunctionName;
+    case GenDeclName;
     case FuncExprName;
+    case GenExprName;
     case FunctionOpen;
     case FunctionParam;
     case FunctionParamSep;
@@ -92,6 +94,8 @@ public data Phase [copy] {
     case ArrowArrow;
     case ArrowExprBody;
     case ArrowEnd;
+    case Yield;
+    case YieldStar;
     case Binding(kind: DeclKind);
     case Bound(kind: DeclKind);
     case BoundPattern(kind: DeclKind);
@@ -130,6 +134,7 @@ public data Phase [copy] {
     case ArrayElement;
     case ArrayEnd(has_cover_init: bool8);
     case ObjectKey;
+    case ObjectGenerator;
     case ObjectIdentKey(valid_ref: bool8, is_proto: bool8, modifier: u8);
     case ObjectPropKey(is_proto: bool8, accessor: u8);
     case ObjectMethodOpen(accessor: u8);
@@ -157,6 +162,7 @@ public data Action [copy] {
 
 machine context(
     strict: bool8,
+    forbid_yield: bool8,
     forbid_await: bool8
 ) -> |words|::Context
     reaches none
@@ -164,7 +170,7 @@ machine context(
     |words|::Context {
         strict: strict,
         module_code: false,
-        yield_parameter: false,
+        yield_parameter: forbid_yield,
         await_parameter: forbid_await
     }
 }
@@ -208,6 +214,7 @@ machine binding(
     kind: |lex|::Kind,
     raw: @[u8],
     strict: bool8,
+    forbid_yield: bool8,
     forbid_await: bool8
 ) -> Action
     reaches none
@@ -217,7 +224,7 @@ machine binding(
             let word: |words|::Class = |words|::classify(raw, escaped);
             match {
                 !(decl in DeclKind::Var) && is_let_name(raw, escaped) -> Action::Invalid,
-                |words|::binding_identifier(word, context(strict, forbid_await)) -> Action::Advance { phase: Phase::Bound { kind: decl } },
+                |words|::binding_identifier(word, context(strict, forbid_yield, forbid_await)) -> Action::Advance { phase: Phase::Bound { kind: decl } },
                 _ -> Action::Invalid
             }
         },
@@ -298,7 +305,10 @@ machine primary<const Resolve: |properties|::Resolver, const Decode: |text|::Dec
     in_function: bool8,
     allow_super_prop: bool8,
     forbid_arguments: bool8,
+    allow_yield_expr: bool8,
+    forbid_yield: bool8,
     forbid_await: bool8,
+    ops_active: bool8,
     allow_private_in: bool8
 ) -> Action
     reaches none
@@ -307,8 +317,14 @@ machine primary<const Resolve: |properties|::Resolver, const Decode: |text|::Dec
     let action: Action = match kind {
         |lex|::Kind::Identifier { escaped } -> {
             let word: |words|::Class = |words|::classify(raw, escaped);
-            let reference: bool8 = |words|::identifier_reference(word, context(strict, forbid_await));
+            let reference: bool8 = |words|::identifier_reference(word, context(strict, forbid_yield, forbid_await));
             match {
+                allow_yield_expr && !escaped && raw == "yield" ->
+                    match ops_active {
+                        true -> Action::Invalid,
+                        false -> Action::Advance { phase: Phase::Yield }
+                    },
+                (strict || forbid_yield) && (word in |words|::Class::Yield) -> Action::Invalid,
                 raw == "import" -> Action::Advance { phase: Phase::Import },
                 raw == "new" -> Action::Advance { phase: Phase::Constructor },
                 raw == "super" ->
@@ -387,6 +403,8 @@ machine arrow_primary<const Resolve: |properties|::Resolver, const Decode: |text
     in_function: bool8,
     allow_super_prop: bool8,
     forbid_arguments: bool8,
+    allow_yield_expr: bool8,
+    forbid_yield: bool8,
     forbid_await: bool8,
     ops_active: bool8,
     allow_private_in: bool8
@@ -398,7 +416,7 @@ machine arrow_primary<const Resolve: |properties|::Resolver, const Decode: |text
             match ops_active {
                 true -> Action::Invalid,
                 false ->
-                    match binding(DeclKind::Var, token.kind, raw, strict, forbid_await) {
+                    match binding(DeclKind::Var, token.kind, raw, strict, forbid_yield, forbid_await) {
                         Action::Advance { phase as _ } -> Action::Advance { phase: Phase::ArrowArrow },
                         Action::Invalid -> Action::Invalid,
                         Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
@@ -417,7 +435,21 @@ machine arrow_primary<const Resolve: |properties|::Resolver, const Decode: |text
                 false -> Action::Unsupported
             },
         ArrowHead::None -> primary::<Resolve,
-        Decode>(token.kind, raw, token.start, statement, strict, in_function, allow_super_prop, forbid_arguments, forbid_await, allow_private_in)
+        Decode>(
+            token.kind,
+            raw,
+            token.start,
+            statement,
+            strict,
+            in_function,
+            allow_super_prop,
+            forbid_arguments,
+            allow_yield_expr,
+            forbid_yield,
+            forbid_await,
+            ops_active,
+            allow_private_in
+        )
     };
     action
 }
@@ -430,6 +462,7 @@ machine constructor<const Resolve: |properties|::Resolver, const Decode: |text|:
     raw: @[u8],
     strict: bool8,
     forbid_arguments: bool8,
+    forbid_yield: bool8,
     forbid_await: bool8,
     arrow_head: ArrowHead
 ) -> Action
@@ -442,7 +475,21 @@ machine constructor<const Resolve: |properties|::Resolver, const Decode: |text|:
         raw == "import" || raw == "super" -> Action::Invalid,
         raw == "new" || raw == "(" || raw == "[" || raw == "function" || raw == "class" -> Action::Unsupported,
         _ -> {
-            let next: Action = primary::<Resolve, Decode>(token.kind, raw, token.start, false, strict, false, false, forbid_arguments, forbid_await, false);
+            let next: Action = primary::<Resolve, Decode>(
+                token.kind,
+                raw,
+                token.start,
+                false,
+                strict,
+                false,
+                false,
+                forbid_arguments,
+                false,
+                forbid_yield,
+                forbid_await,
+                false,
+                false
+            );
             match next in Action::Advance {
                 true -> Action::Advance { phase: Phase::Callee },
                 false -> next
@@ -587,6 +634,7 @@ machine pat_binding_valid(
     kind: |lex|::Kind,
     raw: @[u8],
     strict: bool8,
+    forbid_yield: bool8,
     forbid_await: bool8
 ) -> bool8
     reaches none
@@ -595,7 +643,7 @@ machine pat_binding_valid(
         |lex|::Kind::Identifier { escaped } -> {
             let word: |words|::Class = |words|::classify(raw, escaped);
             let is_lex: bool8 = (pkind in PatKind::Let) || (pkind in PatKind::Const);
-            !(is_lex && is_let_name(raw, escaped)) && |words|::binding_identifier(word, context(strict, forbid_await))
+            !(is_lex && is_let_name(raw, escaped)) && |words|::binding_identifier(word, context(strict, forbid_yield, forbid_await))
         },
         _ -> false
     };
@@ -744,6 +792,7 @@ machine jump_label(
     kind: |lex|::Kind,
     raw: @[u8],
     strict: bool8,
+    forbid_yield: bool8,
     forbid_await: bool8
 ) -> Action
     reaches none
@@ -751,7 +800,7 @@ machine jump_label(
     let action: Action = match kind {
         |lex|::Kind::Identifier { escaped } -> {
             let word: |words|::Class = |words|::classify(raw, escaped);
-            match |words|::identifier_reference(word, context(strict, forbid_await)) {
+            match |words|::identifier_reference(word, context(strict, forbid_yield, forbid_await)) {
                 true -> Action::Unsupported,
                 false -> Action::Invalid
             }
@@ -776,6 +825,7 @@ machine step_pattern(
     token: |lex|::Token,
     raw: @[u8],
     strict: bool8,
+    forbid_yield: bool8,
     forbid_await: bool8,
     enclosure: Enclosure
 ) -> Action
@@ -797,7 +847,7 @@ machine step_pattern(
                 raw == "..." -> Action::Advance { phase: Phase::PatArrayRest { kind: kind } },
                 raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: kind } },
                 raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: kind } },
-                pat_binding_valid(kind, token.kind, raw, strict, forbid_await) -> Action::Advance { phase: Phase::PatArrayElemSep { kind: kind } },
+                pat_binding_valid(kind, token.kind, raw, strict, forbid_yield, forbid_await) -> Action::Advance { phase: Phase::PatArrayElemSep { kind: kind } },
                 _ -> Action::Invalid
             },
         Phase::PatArrayElemSep { kind } ->
@@ -811,7 +861,7 @@ machine step_pattern(
             match {
                 raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: kind } },
                 raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: kind } },
-                pat_binding_valid(kind, token.kind, raw, strict, forbid_await) -> Action::Advance { phase: Phase::PatArrayRestEnd },
+                pat_binding_valid(kind, token.kind, raw, strict, forbid_yield, forbid_await) -> Action::Advance { phase: Phase::PatArrayRestEnd },
                 _ -> Action::Invalid
             },
         Phase::PatArrayRestEnd ->
@@ -828,7 +878,7 @@ machine step_pattern(
                     Action::Advance {
                         phase: Phase::PatObjectIdentKey {
                             kind: kind,
-                            valid_bind: pat_binding_valid(kind, token.kind, raw, strict, forbid_await)
+                            valid_bind: pat_binding_valid(kind, token.kind, raw, strict, forbid_yield, forbid_await)
                         }
                     },
                 token.kind in |lex|::Kind::Quoted -> Action::Advance { phase: Phase::PatObjectPropColon { kind: kind } },
@@ -872,7 +922,8 @@ machine step_pattern(
             match {
                 raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: kind } },
                 raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: kind } },
-                pat_binding_valid(kind, token.kind, raw, strict, forbid_await) -> Action::Advance { phase: Phase::PatObjectPropSep { kind: kind } },
+                pat_binding_valid(kind, token.kind, raw, strict, forbid_yield, forbid_await) ->
+                    Action::Advance { phase: Phase::PatObjectPropSep { kind: kind } },
                 _ -> Action::Invalid
             },
         Phase::PatObjectPropSep { kind } ->
@@ -883,7 +934,7 @@ machine step_pattern(
                 _ -> Action::Invalid
             },
         Phase::PatObjectRest { kind } ->
-            match pat_binding_valid(kind, token.kind, raw, strict, forbid_await) {
+            match pat_binding_valid(kind, token.kind, raw, strict, forbid_yield, forbid_await) {
                 true -> Action::Advance { phase: Phase::PatObjectRestEnd },
                 false -> Action::Invalid
             },
@@ -920,6 +971,8 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
     allow_super_call: bool8,
     allow_super_prop: bool8,
     forbid_arguments: bool8,
+    allow_yield_expr: bool8,
+    forbid_yield: bool8,
     forbid_await: bool8,
     arrow_head: ArrowHead,
     arrow_is_block: bool8,
@@ -1016,9 +1069,10 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
     let complete: bool8 = callee || (phase in Phase::Reference) || (phase in Phase::Member) || (phase in Phase::PrivateReference) || (phase in Phase::OptionalChain)
         || (phase in Phase::OptionalPrivate) || (phase in Phase::LeadingLet) || (phase in Phase::Restricted) || (phase in Phase::Call) || (phase in Phase::End)
         || (phase in Phase::ArrayEnd) || (phase in Phase::ObjectEnd) || (phase in Phase::StringStatement);
-    let complete_assign: bool8 = complete || (phase in Phase::ArrowEnd);
+    let complete_assign: bool8 = complete || (phase in Phase::ArrowEnd) || (phase in Phase::Yield);
     let expect: bool8 = (phase in Phase::Statement) || (phase in Phase::Group) || (phase in Phase::TemplateExpr) || (phase in Phase::Initializer)
-        || (phase in Phase::Arguments) || (phase in Phase::ArrayElement) || (phase in Phase::Throw) || (phase in Phase::CaseExpr) || (phase in Phase::ArrowExprBody);
+        || (phase in Phase::Arguments) || (phase in Phase::ArrayElement) || (phase in Phase::Throw) || (phase in Phase::CaseExpr) || (phase in Phase::ArrowExprBody)
+        || (phase in Phase::YieldStar);
     let ops_active: bool8 = |operators|::active(operators, calls, keys, funcs);
     let allow_priv_in: bool8 = !for_init && !class_heritage && |operators|::allows_private_in(operators, calls, keys, funcs);
     let bound_const: bool8 = match phase {
@@ -1028,7 +1082,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
     };
     let leading_let_bind: bool8 = (phase in Phase::LeadingLet) && match token.kind {
         |lex|::Kind::Identifier { escaped } ->
-            is_let_name(raw, escaped) || |words|::binding_identifier(|words|::classify(raw, escaped), context(strict, forbid_await)),
+            is_let_name(raw, escaped) || |words|::binding_identifier(|words|::classify(raw, escaped), context(strict, forbid_yield, forbid_await)),
         _ -> false
     };
     let phase_has_cover_init: bool8 = match phase {
@@ -1047,7 +1101,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 true -> operand(|operators|::extend_binary(operators, calls, keys, funcs, |operators|::Family::Binary, 7)),
                 false -> Action::Invalid
             },
-        is_pattern_phase(phase) -> step_pattern(phase, token, raw, strict, forbid_await, enclosure),
+        is_pattern_phase(phase) -> step_pattern(phase, token, raw, strict, forbid_yield, forbid_await, enclosure),
         // Block statements are distinct from object literals. A restricted
         // throw production never inserts a semicolon after the keyword.
         (phase in Phase::Statement) && raw == "{" -> Action::Advance { phase: Phase::Statement },
@@ -1070,10 +1124,21 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
             },
         phase in Phase::FunctionName ->
             match {
-                raw == "*" -> Action::Unsupported,
+                raw == "*" -> Action::Advance { phase: Phase::GenDeclName },
                 raw == "(" -> Action::Invalid,
                 _ ->
-                    match binding(DeclKind::Var, token.kind, raw, strict, forbid_await) {
+                    match binding(DeclKind::Var, token.kind, raw, strict, forbid_yield, forbid_await) {
+                        Action::Advance { phase as _ } -> Action::Advance { phase: Phase::FunctionOpen },
+                        Action::Invalid -> Action::Invalid,
+                        Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
+                        Action::Unsupported -> Action::Invalid
+                    }
+            },
+        phase in Phase::GenDeclName ->
+            match {
+                raw == "(" -> Action::Invalid,
+                _ ->
+                    match binding(DeclKind::Var, token.kind, raw, strict, forbid_yield, forbid_await) {
                         Action::Advance { phase as _ } -> Action::Advance { phase: Phase::FunctionOpen },
                         Action::Invalid -> Action::Invalid,
                         Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
@@ -1082,10 +1147,21 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
             },
         phase in Phase::FuncExprName ->
             match {
-                raw == "*" -> Action::Unsupported,
+                raw == "*" -> Action::Advance { phase: Phase::GenExprName },
                 raw == "(" -> Action::Advance { phase: Phase::FunctionParam },
                 _ ->
-                    match binding(DeclKind::Var, token.kind, raw, strict, forbid_await) {
+                    match binding(DeclKind::Var, token.kind, raw, strict, forbid_yield, forbid_await) {
+                        Action::Advance { phase as _ } -> Action::Advance { phase: Phase::FunctionOpen },
+                        Action::Invalid -> Action::Invalid,
+                        Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
+                        Action::Unsupported -> Action::Invalid
+                    }
+            },
+        phase in Phase::GenExprName ->
+            match {
+                raw == "(" -> Action::Advance { phase: Phase::FunctionParam },
+                _ ->
+                    match binding(DeclKind::Var, token.kind, raw, strict, true, forbid_await) {
                         Action::Advance { phase as _ } -> Action::Advance { phase: Phase::FunctionOpen },
                         Action::Invalid -> Action::Invalid,
                         Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
@@ -1110,7 +1186,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: PatKind::Param } },
                 raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: PatKind::Param } },
                 _ ->
-                    match binding(DeclKind::Var, token.kind, raw, strict, forbid_await) {
+                    match binding(DeclKind::Var, token.kind, raw, strict, forbid_yield, forbid_await) {
                         Action::Advance { phase as _ } -> Action::Advance { phase: Phase::FunctionParamSep },
                         Action::Invalid -> Action::Invalid,
                         Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
@@ -1133,7 +1209,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: PatKind::Param } },
                 raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: PatKind::Param } },
                 _ ->
-                    match binding(DeclKind::Var, token.kind, raw, strict, forbid_await) {
+                    match binding(DeclKind::Var, token.kind, raw, strict, forbid_yield, forbid_await) {
                         Action::Advance { phase as _ } -> Action::Advance { phase: Phase::FunctionRestClose },
                         Action::Invalid -> Action::Invalid,
                         Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
@@ -1151,7 +1227,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 false -> Action::Invalid
             },
         phase in Phase::ClassName ->
-            match binding(DeclKind::Let, token.kind, raw, true, forbid_await) {
+            match binding(DeclKind::Let, token.kind, raw, true, forbid_yield, forbid_await) {
                 Action::Advance { phase as _ } -> Action::Advance { phase: Phase::ClassHeritage },
                 Action::Invalid -> Action::Invalid,
                 Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
@@ -1162,7 +1238,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 raw == "{" -> Action::Advance { phase: Phase::ClassBody },
                 unescaped_ident && raw == "extends" -> Action::Advance { phase: Phase::ClassExtends },
                 _ ->
-                    match binding(DeclKind::Let, token.kind, raw, true, forbid_await) {
+                    match binding(DeclKind::Let, token.kind, raw, true, forbid_yield, forbid_await) {
                         Action::Advance { phase as _ } -> Action::Advance { phase: Phase::ClassHeritage },
                         Action::Invalid -> Action::Invalid,
                         Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
@@ -1181,7 +1257,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                     Action::Invalid,
                 |operators|::prefix(raw) || |operators|::update(raw) -> Action::Invalid,
                 _ -> arrow_primary::<Resolve,
-                Decode>(arrow_head, token, raw, false, true, in_function, allow_super_prop, forbid_arguments, forbid_await, false, false)
+                Decode>(arrow_head, token, raw, false, true, in_function, allow_super_prop, forbid_arguments, false, forbid_yield, forbid_await, false, false)
             },
         phase in Phase::ClassBody ->
             match {
@@ -1299,7 +1375,11 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                                 true -> Action::Advance { phase: Phase::End },
                                 false -> Action::Advance { phase: Phase::Statement }
                             },
-                        raw == "*" -> Action::Unsupported,
+                        raw == "*" ->
+                            match kind == 3 {
+                                true -> Action::Unsupported,
+                                false -> Action::Invalid
+                            },
                         token.kind in |lex|::Kind::Private ->
                             match {
                                 |private_names|::is_private_constructor(raw) -> Action::Invalid,
@@ -1359,15 +1439,38 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                         token.kind in |lex|::Kind::Private ->
                             match |private_names|::is_private_constructor(raw) {
                                 true -> Action::Invalid,
-                                false -> Action::Unsupported
+                                false -> Action::Advance {
+                                        phase: Phase::ClassMethodOpen { is_static: is_static, is_ctor: false, accessor: 4 }
+                                    }
                             },
-                        raw == "[" || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) -> Action::Unsupported,
+                        raw == "[" -> Action::Advance { phase: Phase::Initializer },
+                        token.kind in |lex|::Kind::Quoted ->
+                            match {
+                                !is_static && is_ctor_quoted::<Decode>(raw) -> Action::Invalid,
+                                is_static && is_prototype_quoted::<Decode>(raw) -> Action::Invalid,
+                                _ -> Action::Advance {
+                                        phase: Phase::ClassMethodOpen { is_static: is_static, is_ctor: false, accessor: 4 }
+                                    }
+                            },
+                        token.kind in |lex|::Kind::Numeric ->
+                            match token.kind {
+                                |lex|::Kind::Numeric { form as _, bigint } ->
+                                    match bigint {
+                                        true -> Action::Unsupported,
+                                        false -> Action::Advance {
+                                                phase: Phase::ClassMethodOpen { is_static: is_static, is_ctor: false, accessor: 4 }
+                                            }
+                                    },
+                                _ -> Action::Invalid
+                            },
                         token.kind in |lex|::Kind::Identifier ->
                             match {
                                 !unescaped_ident -> Action::Unsupported,
                                 !is_static && raw == "constructor" -> Action::Invalid,
                                 is_static && raw == "prototype" -> Action::Invalid,
-                                _ -> Action::Unsupported
+                                _ -> Action::Advance {
+                                        phase: Phase::ClassMethodOpen { is_static: is_static, is_ctor: false, accessor: 4 }
+                                    }
                             },
                         _ -> Action::Invalid
                     },
@@ -1430,7 +1533,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: PatKind::Param } },
                 raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: PatKind::Param } },
                 _ ->
-                    match binding(DeclKind::Var, token.kind, raw, strict, forbid_await) {
+                    match binding(DeclKind::Var, token.kind, raw, strict, forbid_yield, forbid_await) {
                         Action::Advance { phase as _ } -> Action::Advance { phase: Phase::ArrowParamSep },
                         Action::Invalid -> Action::Invalid,
                         Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
@@ -1449,7 +1552,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: PatKind::Param } },
                 raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: PatKind::Param } },
                 _ ->
-                    match binding(DeclKind::Var, token.kind, raw, strict, forbid_await) {
+                    match binding(DeclKind::Var, token.kind, raw, strict, forbid_yield, forbid_await) {
                         Action::Advance { phase as _ } -> Action::Advance { phase: Phase::ArrowRestClose },
                         Action::Invalid -> Action::Invalid,
                         Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
@@ -1524,7 +1627,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: PatKind::Catch } },
                 raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: PatKind::Catch } },
                 _ ->
-                    match binding(DeclKind::Var, token.kind, raw, strict, forbid_await) {
+                    match binding(DeclKind::Var, token.kind, raw, strict, forbid_yield, forbid_await) {
                         Action::Advance { phase as _ } -> Action::Advance { phase: Phase::CatchParamEnd },
                         Action::Invalid -> Action::Invalid,
                         Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
@@ -1571,7 +1674,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                         terminator -> Action::Advance { phase: Phase::Statement },
                         _ -> Action::Invalid
                     },
-                _ -> jump_label(token.kind, raw, strict, forbid_await)
+                _ -> jump_label(token.kind, raw, strict, forbid_yield, forbid_await)
             },
         phase in Phase::Continue ->
             match {
@@ -1587,7 +1690,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                         terminator -> Action::Advance { phase: Phase::Statement },
                         _ -> Action::Invalid
                     },
-                _ -> jump_label(token.kind, raw, strict, forbid_await)
+                _ -> jump_label(token.kind, raw, strict, forbid_yield, forbid_await)
             },
         phase in Phase::Return ->
             match {
@@ -1606,7 +1709,21 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 |operators|::prefix(raw) -> operand(|operators|::start_prefix(operators, calls, keys, funcs, raw == "delete")),
                 |operators|::update(raw) -> operand(|operators|::start_update(operators, calls, keys, funcs)),
                 _ -> arrow_primary::<Resolve,
-                Decode>(arrow_head, token, raw, false, strict, in_function, allow_super_prop, forbid_arguments, forbid_await, ops_active, allow_priv_in)
+                Decode>(
+                    arrow_head,
+                    token,
+                    raw,
+                    false,
+                    strict,
+                    in_function,
+                    allow_super_prop,
+                    forbid_arguments,
+                    allow_yield_expr,
+                    forbid_yield,
+                    forbid_await,
+                    ops_active,
+                    allow_priv_in
+                )
             },
         (phase in Phase::Statement) && raw == "else" ->
             match enclosure in Enclosure::AfterIf {
@@ -1660,7 +1777,21 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 |operators|::prefix(raw) -> operand(|operators|::start_prefix(operators, calls, keys, funcs, raw == "delete")),
                 |operators|::update(raw) -> operand(|operators|::start_update(operators, calls, keys, funcs)),
                 _ -> arrow_primary::<Resolve,
-                Decode>(arrow_head, token, raw, false, strict, in_function, allow_super_prop, forbid_arguments, forbid_await, ops_active, false)
+                Decode>(
+                    arrow_head,
+                    token,
+                    raw,
+                    false,
+                    strict,
+                    in_function,
+                    allow_super_prop,
+                    forbid_arguments,
+                    allow_yield_expr,
+                    forbid_yield,
+                    forbid_await,
+                    ops_active,
+                    false
+                )
             },
         leading_let_bind ->
             match token.kind {
@@ -1714,7 +1845,21 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 |operators|::prefix(raw) -> operand(|operators|::start_prefix(operators, calls, keys, funcs, raw == "delete")),
                 |operators|::update(raw) -> operand(|operators|::start_update(operators, calls, keys, funcs)),
                 _ -> arrow_primary::<Resolve,
-                Decode>(arrow_head, token, raw, false, strict, in_function, allow_super_prop, forbid_arguments, forbid_await, ops_active, allow_priv_in)
+                Decode>(
+                    arrow_head,
+                    token,
+                    raw,
+                    false,
+                    strict,
+                    in_function,
+                    allow_super_prop,
+                    forbid_arguments,
+                    allow_yield_expr,
+                    forbid_yield,
+                    forbid_await,
+                    ops_active,
+                    allow_priv_in
+                )
             },
         (for_in_rhs || for_of_rhs) && raw == ";" -> Action::Invalid,
         for_of_rhs && raw == "," -> Action::Invalid,
@@ -1730,7 +1875,21 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 |operators|::prefix(raw) -> operand(|operators|::start_prefix(operators, calls, keys, funcs, raw == "delete")),
                 |operators|::update(raw) -> operand(|operators|::start_update(operators, calls, keys, funcs)),
                 _ -> arrow_primary::<Resolve,
-                Decode>(arrow_head, token, raw, false, strict, in_function, allow_super_prop, forbid_arguments, forbid_await, ops_active, allow_priv_in)
+                Decode>(
+                    arrow_head,
+                    token,
+                    raw,
+                    false,
+                    strict,
+                    in_function,
+                    allow_super_prop,
+                    forbid_arguments,
+                    allow_yield_expr,
+                    forbid_yield,
+                    forbid_await,
+                    ops_active,
+                    allow_priv_in
+                )
             },
         for_test && raw == ";" ->
             match complete_assign {
@@ -1745,7 +1904,21 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 |operators|::prefix(raw) -> operand(|operators|::start_prefix(operators, calls, keys, funcs, raw == "delete")),
                 |operators|::update(raw) -> operand(|operators|::start_update(operators, calls, keys, funcs)),
                 _ -> arrow_primary::<Resolve,
-                Decode>(arrow_head, token, raw, false, strict, in_function, allow_super_prop, forbid_arguments, forbid_await, ops_active, allow_priv_in)
+                Decode>(
+                    arrow_head,
+                    token,
+                    raw,
+                    false,
+                    strict,
+                    in_function,
+                    allow_super_prop,
+                    forbid_arguments,
+                    allow_yield_expr,
+                    forbid_yield,
+                    forbid_await,
+                    ops_active,
+                    allow_priv_in
+                )
             },
         for_update && raw == ")" ->
             match complete_assign {
@@ -1771,7 +1944,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                         |operators|::Result::Ready -> Action::Advance { phase: Phase::Initializer },
                         |operators|::Result::Invalid -> Action::Invalid,
                         |operators|::Result::Unmatched ->
-                            match phase in Phase::ArrowEnd {
+                            match (phase in Phase::ArrowEnd) || (phase in Phase::Yield) {
                                 true -> Action::Invalid,
                                 false -> Action::Unsupported
                             },
@@ -1784,16 +1957,30 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
             match {
                 terminator || raw == "," || raw == ")" || raw == "]" -> Action::Invalid,
                 _ -> arrow_primary::<Resolve,
-                Decode>(arrow_head, token, raw, false, strict, in_function, allow_super_prop, forbid_arguments, forbid_await, ops_active, allow_priv_in)
+                Decode>(
+                    arrow_head,
+                    token,
+                    raw,
+                    false,
+                    strict,
+                    in_function,
+                    allow_super_prop,
+                    forbid_arguments,
+                    allow_yield_expr,
+                    forbid_yield,
+                    forbid_await,
+                    ops_active,
+                    allow_priv_in
+                )
             },
         phase in Phase::Constructor -> constructor::<Resolve,
-        Decode>(token, raw, strict, forbid_arguments, forbid_await, arrow_head), phase in Phase::Binding ->
+        Decode>(token, raw, strict, forbid_arguments, forbid_yield, forbid_await, arrow_head), phase in Phase::Binding ->
             match phase {
                 Phase::Binding { kind } ->
                     match {
                         raw == "[" -> Action::Advance { phase: Phase::PatArrayElem { kind: decl_to_pat(kind) } },
                         raw == "{" -> Action::Advance { phase: Phase::PatObjectKey { kind: decl_to_pat(kind) } },
-                        _ -> binding(kind, token.kind, raw, strict, forbid_await)
+                        _ -> binding(kind, token.kind, raw, strict, forbid_yield, forbid_await)
                     },
                 _ -> Action::Invalid
             },
@@ -1825,15 +2012,13 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                         phase: Phase::ObjectEnd { has_cover_init: object_has_cover_init }
                     },
                 raw == "[" || raw == "..." -> Action::Advance { phase: Phase::Initializer },
-                raw == "*" -> Action::Unsupported,
+                raw == "*" -> Action::Advance { phase: Phase::ObjectGenerator },
                 token.kind in |lex|::Kind::Identifier ->
                     match token.kind {
                         |lex|::Kind::Identifier { escaped } -> {
                             let word: |words|::Class = |words|::classify(raw, escaped);
-                            let valid_ref: bool8 = |words|::identifier_reference(word, context(strict, forbid_await)) && !(forbid_arguments && is_arguments_name(
-                                raw,
-                                escaped
-                            ));
+                            let valid_ref: bool8 = |words|::identifier_reference(word, context(strict, forbid_yield, forbid_await)) && !(forbid_arguments
+                                && is_arguments_name(raw, escaped));
                             let modifier: u8 = match {
                                 !escaped && raw == "get" -> 1,
                                 !escaped && raw == "set" -> 2,
@@ -1859,6 +2044,22 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                             match bigint {
                                 true -> Action::Unsupported,
                                 false -> Action::Advance { phase: Phase::ObjectPropKey { is_proto: false, accessor: 0 } }
+                            },
+                        _ -> Action::Invalid
+                    },
+                _ -> Action::Invalid
+            },
+        phase in Phase::ObjectGenerator ->
+            match {
+                raw == "[" -> Action::Advance { phase: Phase::Initializer },
+                (token.kind in |lex|::Kind::Identifier) || (token.kind in |lex|::Kind::Quoted) ->
+                    Action::Advance { phase: Phase::ObjectMethodOpen { accessor: 4 } },
+                token.kind in |lex|::Kind::Numeric ->
+                    match token.kind {
+                        |lex|::Kind::Numeric { form as _, bigint } ->
+                            match bigint {
+                                true -> Action::Unsupported,
+                                false -> Action::Advance { phase: Phase::ObjectMethodOpen { accessor: 4 } }
                             },
                         _ -> Action::Invalid
                     },
@@ -2041,7 +2242,21 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
             match raw == "," {
                 true -> Action::Invalid,
                 false -> arrow_primary::<Resolve,
-                Decode>(arrow_head, token, raw, false, strict, in_function, allow_super_prop, forbid_arguments, forbid_await, ops_active, allow_priv_in)
+                Decode>(
+                    arrow_head,
+                    token,
+                    raw,
+                    false,
+                    strict,
+                    in_function,
+                    allow_super_prop,
+                    forbid_arguments,
+                    allow_yield_expr,
+                    forbid_yield,
+                    forbid_await,
+                    ops_active,
+                    allow_priv_in
+                )
             },
         phase in Phase::Arguments ->
             match {
@@ -2053,16 +2268,44 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 raw == "," -> Action::Invalid,
                 raw == "..." -> Action::Advance { phase: Phase::Initializer },
                 _ -> arrow_primary::<Resolve,
-                Decode>(arrow_head, token, raw, false, strict, in_function, allow_super_prop, forbid_arguments, forbid_await, ops_active, allow_priv_in)
+                Decode>(
+                    arrow_head,
+                    token,
+                    raw,
+                    false,
+                    strict,
+                    in_function,
+                    allow_super_prop,
+                    forbid_arguments,
+                    allow_yield_expr,
+                    forbid_yield,
+                    forbid_await,
+                    ops_active,
+                    allow_priv_in
+                )
             },
         phase in Phase::ArrayElement ->
             match {
                 raw == "," -> Action::Advance { phase: Phase::ArrayElement },
                 raw == "..." -> Action::Advance { phase: Phase::Initializer },
                 _ -> arrow_primary::<Resolve,
-                Decode>(arrow_head, token, raw, false, strict, in_function, allow_super_prop, forbid_arguments, forbid_await, ops_active, allow_priv_in)
+                Decode>(
+                    arrow_head,
+                    token,
+                    raw,
+                    false,
+                    strict,
+                    in_function,
+                    allow_super_prop,
+                    forbid_arguments,
+                    allow_yield_expr,
+                    forbid_yield,
+                    forbid_await,
+                    ops_active,
+                    allow_priv_in
+                )
             },
-        ((phase in Phase::Initializer) || (phase in Phase::ArrowExprBody)) && (terminator || raw == "," || raw == ")" || raw == "]" || ((object || (pat_default && pat_default_in_obj)) && raw == "}")) ->
+        ((phase in Phase::Initializer) || (phase in Phase::ArrowExprBody) || (phase in Phase::YieldStar)) && (terminator || raw == "," || raw == ")" || raw == "]" || ((object || (pat_default && pat_default_in_obj)) && raw == "}")) ->
             Action::Invalid,
         bound_const && raw != "=" -> Action::Invalid,
         class_heritage ->
@@ -2113,6 +2356,30 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 false -> Action::Advance { phase: Phase::Call }
             },
         phase in Phase::ArrowEnd -> Action::Invalid,
+        phase in Phase::Yield ->
+            match {
+                token.line -> Action::Invalid,
+                raw == "*" -> Action::Advance { phase: Phase::YieldStar },
+                |operators|::prefix(raw) -> operand(|operators|::start_prefix(operators, calls, keys, funcs, raw == "delete")),
+                |operators|::update(raw) -> operand(|operators|::start_update(operators, calls, keys, funcs)),
+                raw == "?" || assignment(raw) || !(operator in |operators|::Family::None) || raw == "." || raw == "?." || raw == "=>" -> Action::Invalid,
+                _ -> arrow_primary::<Resolve,
+                Decode>(
+                    arrow_head,
+                    token,
+                    raw,
+                    false,
+                    strict,
+                    in_function,
+                    allow_super_prop,
+                    forbid_arguments,
+                    allow_yield_expr,
+                    forbid_yield,
+                    forbid_await,
+                    false,
+                    allow_priv_in
+                )
+            },
         complete && (token.kind in |lex|::Kind::Punctuation) && |operators|::update(raw) ->
             match {
                 token.line || |operators|::is_updating(operators, calls, keys, funcs) -> Action::Invalid,
@@ -2148,8 +2415,9 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         complete && raw == "(" -> Action::Advance { phase: Phase::Arguments },
         raw == "=>" && (!(phase in Phase::Call) || token.line) -> Action::Invalid,
         (phase in Phase::Statement) && raw == "," -> Action::Invalid,
-        (phase in Phase::Statement) || (phase in Phase::Initializer) || (phase in Phase::CaseExpr) || (phase in Phase::ArrowExprBody) -> arrow_primary::<Resolve,
-        Decode>(arrow_head, token, raw, phase in Phase::Statement, strict, in_function, allow_super_prop, forbid_arguments, forbid_await, ops_active, allow_priv_in), _ ->
+        (phase in Phase::Statement) || (phase in Phase::Initializer) || (phase in Phase::CaseExpr) || (phase in Phase::ArrowExprBody) || (phase in Phase::YieldStar) ->
+            arrow_primary::<Resolve,
+        Decode>(arrow_head, token, raw, phase in Phase::Statement, strict, in_function, allow_super_prop, forbid_arguments, allow_yield_expr, forbid_yield, forbid_await, ops_active, allow_priv_in), _ ->
             Action::Unsupported
     };
     action
@@ -2185,6 +2453,8 @@ public machine separates(
         phase in Phase::DoEnd -> !(token.kind in |lex|::Kind::End) && raw != ";" && raw != "}",
         !token.line || is_bound_const -> false,
         phase in Phase::ArrowEnd -> !(token.kind in |lex|::Kind::End) && raw != ";" && raw != "}" && raw != "," && raw != ")" && raw != "]" && raw != ":",
+        phase in Phase::Yield ->
+            !(token.kind in |lex|::Kind::End) && raw != ";" && raw != "}" && raw != "," && raw != ")" && raw != "]" && raw != ":" && raw != "*",
         phase in Phase::LeadingLet ->
             raw == "!" || raw == "~" || raw == "++" || raw == "--" || (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric)
                 || (token.kind in |lex|::Kind::Private) || ((token.kind in |lex|::Kind::Identifier) && asi_after_leading_let(raw)),
@@ -2211,7 +2481,7 @@ public machine separates_field_init(
     let complete: bool8 = (phase in Phase::Callee) || (phase in Phase::Reference) || (phase in Phase::Member) || (phase in Phase::PrivateReference)
         || (phase in Phase::OptionalChain) || (phase in Phase::OptionalPrivate) || (phase in Phase::LeadingLet) || (phase in Phase::Restricted)
         || (phase in Phase::Call) || (phase in Phase::End) || (phase in Phase::ArrayEnd) || (phase in Phase::ObjectEnd) || (phase in Phase::StringStatement)
-        || (phase in Phase::ArrowEnd);
+        || (phase in Phase::ArrowEnd) || (phase in Phase::Yield);
     let sep: bool8 = match {
         !token.line || !complete -> false,
         (token.kind in |lex|::Kind::Quoted) || (token.kind in |lex|::Kind::Numeric) || (token.kind in |lex|::Kind::Private) -> true,

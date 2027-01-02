@@ -206,6 +206,7 @@ public data Frame [copy] {
         arg_base: u64,
         argc: u64
     );
+    case YieldWait(parent: u64, base: u64, is_star: bool8, offset: u64);
 }
 
 public data Result [copy] {
@@ -235,6 +236,7 @@ public data StepResult [copy] {
         offset: u64
     );
     case BuildClass(class_pc: u64, has_extends: bool8, superclass_val: |primitive|::Value, node_count: u64, depth: u64, cursor: u64, offset: u64);
+    case Yield(value: |primitive|::Value, is_star: bool8, node_count: u64, depth: u64, cursor: u64, offset: u64);
     case Invalid(offset: u64);
     case Unsupported(offset: u64);
     case Limit;
@@ -261,6 +263,7 @@ data Step [copy] {
     );
     case SuspendKeepFrame(callee: |primitive|::Value, has_receiver: bool8, receiver: |primitive|::Value, arg_base: u64, argc: u64, offset: u64);
     case SuspendClass(class_pc: u64, has_extends: bool8, superclass_val: |primitive|::Value, offset: u64);
+    case SuspendYield(value: |primitive|::Value, is_star: bool8, offset: u64);
     case ShortCircuit;
     case Stop(result: Result);
 }
@@ -1028,6 +1031,7 @@ machine read_object_prop_k(
                         |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::SetIterProto, obj_val) -> |builtins|::BUILTIN_SET_ITER_PROTO,
                         |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::ArrayIterProto, obj_val) -> |builtins|::BUILTIN_ARR_ITER_PROTO,
                         |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::StringIterProto, obj_val) -> |builtins|::BUILTIN_STR_ITER_PROTO,
+                        |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::GeneratorProto, obj_val) -> |builtins|::BUILTIN_GEN_PROTO,
                         |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::SymbolProto, obj_val) -> |builtins|::BUILTIN_SYMBOL_PROTO,
                         _ -> 0
                     };
@@ -1947,7 +1951,8 @@ machine is_callable_for_iter(
     let ok: bool8 = match value {
         |primitive|::Value::Function { .. } -> true,
         |primitive|::Value::Builtin { kind as bk } ->
-            !(|builtins|::builtin_to_call_kind(bk) in |builtins|::BuiltinKind::None) || bk == |primitive|::BUILTIN_FN_CALL || bk == |primitive|::BUILTIN_FN_APPLY,
+            !(|builtins|::builtin_to_call_kind(bk) in |builtins|::BuiltinKind::None) || bk == |primitive|::BUILTIN_FN_CALL || bk == |primitive|::BUILTIN_FN_APPLY
+                || |primitive|::is_builtin_gen_method(bk),
         _ -> false
     };
     ok
@@ -2866,15 +2871,19 @@ machine enter<const Read: |text|::Decode>(
                 node.form in |tree|::Form::FuncExpr ->
                     match node.form {
                         |tree|::Form::FuncExpr { pc } -> {
-                            let is_arrow: bool8 = pc < pending.length && pending[pc].target > pc && pending[pc].target <= pending.length && (pending[pending[pc].target -1].kind in |list|::Kind::FuncEnd)
-                                && pending[pending[pc].target -1].start != 0;
+                            let fn_flags: u64 = match pc < pending.length && pending[pc].target > pc && pending[pc].target <= pending.length && (pending[pending[pc].target -1].kind in |list|::Kind::FuncEnd) {
+                                true -> pending[pending[pc].target -1].start,
+                                false -> 0
+                            };
+                            let is_arrow: bool8 = (fn_flags & 1) != 0;
+                            let is_generator: bool8 = (fn_flags & 2) != 0;
                             let has_name: bool8 = pc < pending.length && pc + 1 < pending.length && (pending[pc + 1].kind in |list|::Kind::FuncExprName);
                             match has_name {
                                 true -> {
                                     let ns: |list|::Span = pending[pc + 1];
                                     match ns.stop > ns.start && ns.stop <= full_source.length {
                                         true ->
-                                            match |bindings|::make_closure(env, pc, true, @full_source[ns.start..ns.stop], is_arrow) {
+                                            match |bindings|::make_closure_gen(env, pc, true, @full_source[ns.start..ns.stop], is_arrow, is_generator) {
                                                 |bindings|::ReadResult::Value { value as fn_val } -> Step::Return { value: fn_val },
                                                 |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
                                                 |bindings|::ReadResult::Limit -> limit
@@ -2883,13 +2892,38 @@ machine enter<const Read: |text|::Decode>(
                                     }
                                 },
                                 false ->
-                                    match |bindings|::make_closure(env, pc, false, "", is_arrow) {
+                                    match |bindings|::make_closure_gen(env, pc, false, "", is_arrow, is_generator) {
                                         |bindings|::ReadResult::Value { value as fn_val } -> Step::Return { value: fn_val },
                                         |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
                                         |bindings|::ReadResult::Limit -> limit
                                     }
                             }
                         },
+                        _ -> limit
+                    },
+                node.form in |tree|::Form::Yield ->
+                    match node.form {
+                        |tree|::Form::Yield { has_expr, is_star } ->
+                            match has_expr {
+                                false -> Step::SuspendYield {
+                                        value: |primitive|::Value::Undefined,
+                                        is_star: false,
+                                        offset: node.start
+                                    },
+                                true ->
+                                    match index == 0 || depth >= frames.length {
+                                        true -> limit,
+                                        false -> {
+                                            frames[depth] = Frame::YieldWait {
+                                                parent: index,
+                                                base: $cursor,
+                                                is_star: is_star,
+                                                offset: node.start
+                                            };
+                                            Step::Enter { index: index - 1 }
+                                        }
+                                    }
+                            },
                         _ -> limit
                     },
                 node.form in |tree|::Form::ClassExpr ->
@@ -3538,7 +3572,8 @@ machine is_callable_cb(
 {
     let ok: bool8 = match val {
         |primitive|::Value::Function { .. } -> true,
-        |primitive|::Value::Builtin { kind } -> !(|builtins|::builtin_to_call_kind(kind) in |builtins|::BuiltinKind::None),
+        |primitive|::Value::Builtin { kind } ->
+            !(|builtins|::builtin_to_call_kind(kind) in |builtins|::BuiltinKind::None) || |primitive|::is_builtin_gen_method(kind),
         _ -> false
     };
     ok
@@ -4806,9 +4841,14 @@ machine dispatch_call_step(
         is_new ->
             match callee {
                 |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } ->
-                    match |heap|::func_is_arrow(@env.heap, fn_id) || |heap|::func_is_method(@env.heap, fn_id) {
-                        true -> Step::Stop { result: Result::Unsupported { offset: offset } },
-                        false ->
+                    match {
+                        |heap|::func_is_generator(@env.heap, fn_id) -> {
+                            $call_arg_count = arg_base;
+                            throw_type_error(env)
+                        },
+                        |heap|::func_is_arrow(@env.heap, fn_id) || |heap|::func_is_method(@env.heap, fn_id) ->
+                            Step::Stop { result: Result::Unsupported { offset: offset } },
+                        _ ->
                             match is_super {
                                 false ->
                                     Step::SuspendCall {
@@ -5580,7 +5620,8 @@ public machine attach_one_class_method(
 ) -> |heap|::Outcome
     reaches none
 {
-    let is_static: bool8 = method_flags == 1 || method_flags == 5 || method_flags == 6;
+    let is_static: bool8 = method_flags == 1 || method_flags == 5 || method_flags == 6 || method_flags == 8;
+    let is_gen: bool8 = method_flags == 7 || method_flags == 8;
     let outcome: |heap|::Outcome = match !is_sym && is_static && is_prototype_key(key) {
         true -> |heap|::Outcome::Unsupported,
         false -> {
@@ -5598,6 +5639,10 @@ public machine attach_one_class_method(
                 |heap|::Outcome::Limit -> |heap|::Outcome::Limit,
                 |heap|::Outcome::Unsupported -> |heap|::Outcome::Unsupported,
                 |heap|::Outcome::Ready -> {
+                    match is_gen {
+                        true -> |heap|::func_set_generator(@mutable env.heap, m_fn_id),
+                        false -> {}
+                    };
                     let m_val: |primitive|::Value = |primitive|::Value::Function { pc: m_fn_pc, env_id: class_env, id: m_fn_id };
                     let undef: |primitive|::Value = |primitive|::Value::Undefined;
                     let has_val: bool8 = acc_kind == 0;
@@ -5678,7 +5723,8 @@ machine attach_private_class_method(
 ) -> |heap|::Outcome
     reaches none
 {
-    let is_static: bool8 = method_flags == 1 || method_flags == 5 || method_flags == 6;
+    let is_static: bool8 = method_flags == 1 || method_flags == 5 || method_flags == 6 || method_flags == 8;
+    let is_gen: bool8 = method_flags == 7 || method_flags == 8;
     let priv_kind: u8 = match {
         method_flags == 3 || method_flags == 5 -> |heap|::PRIV_GETTER,
         method_flags == 4 || method_flags == 6 -> |heap|::PRIV_SETTER,
@@ -5693,6 +5739,10 @@ machine attach_private_class_method(
         |heap|::Outcome::Limit -> |heap|::Outcome::Limit,
         |heap|::Outcome::Unsupported -> |heap|::Outcome::Unsupported,
         |heap|::Outcome::Ready -> {
+            match is_gen {
+                true -> |heap|::func_set_generator(@mutable env.heap, m_fn_id),
+                false -> {}
+            };
             let m_val: |primitive|::Value = |primitive|::Value::Function { pc: m_fn_pc, env_id: class_env, id: m_fn_id };
             let undef: |primitive|::Value = |primitive|::Value::Undefined;
             let mg_val: |primitive|::Value = match priv_kind == |heap|::PRIV_SETTER {
@@ -5877,7 +5927,8 @@ public machine init_class_shell(
                     match superclass_val {
                         |primitive|::Value::Null -> true,
                         |primitive|::Value::Function { pc as _, env_id as _, id as sp_id } ->
-                            !|heap|::func_is_arrow(@env.heap, sp_id) && !|heap|::func_is_method(@env.heap, sp_id) && !|heap|::func_is_bound(@env.heap, sp_id),
+                            !|heap|::func_is_arrow(@env.heap, sp_id) && !|heap|::func_is_method(@env.heap, sp_id) && !|heap|::func_is_bound(@env.heap, sp_id)
+                                && !|heap|::func_is_generator(@env.heap, sp_id),
                         |primitive|::Value::Builtin { kind } ->
                             kind == |primitive|::BUILTIN_OBJECT || |primitive|::is_builtin_error_ctor(kind) || kind == |primitive|::BUILTIN_MAP
                                 || kind == |primitive|::BUILTIN_SET,
@@ -6286,7 +6337,7 @@ machine eval_instanceof(
                         _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
                     },
                 |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } ->
-                    match |heap|::func_is_arrow(@env.heap, fn_id) || |heap|::func_is_method(@env.heap, fn_id) {
+                    match |heap|::func_is_arrow(@env.heap, fn_id) || (|heap|::func_is_method(@env.heap, fn_id) && !|heap|::func_is_generator(@env.heap, fn_id)) {
                         true -> Step::Stop { result: Result::Unsupported { offset: offset } },
                         false ->
                             match |heap|::get_or_init_func_proto(@mutable env.heap, unwrapped) {
@@ -6634,7 +6685,7 @@ machine resolve_method_call_k(
                     match |builtins|::read_builtin_prop(ns_kind, key) {
                         |primitive|::Value::Builtin { kind as fn_kind } -> {
                             let call_builtin: |builtins|::BuiltinKind = |builtins|::builtin_to_call_kind(fn_kind);
-                            let is_meta_call: bool8 = fn_kind == |primitive|::BUILTIN_FN_CALL || fn_kind == |primitive|::BUILTIN_FN_APPLY;
+                            let is_meta_call: bool8 = fn_kind == |primitive|::BUILTIN_FN_CALL || fn_kind == |primitive|::BUILTIN_FN_APPLY || |primitive|::is_builtin_gen_method(fn_kind);
                             match !(call_builtin in |builtins|::BuiltinKind::None) || is_meta_call {
                                 true ->
                                     start_call_args(
@@ -10682,10 +10733,24 @@ machine resume<const Read: |text|::Decode>(
         Frame::DestructArray { parent,.. } -> parent,
         Frame::DestructObject { parent,.. } -> parent,
         Frame::CollectIter { parent,.. } -> parent,
-        Frame::IterArgResume { parent,.. } -> parent
+        Frame::IterArgResume { parent,.. } -> parent,
+        Frame::YieldWait { parent,.. } -> parent
     };
     let limit: Step = Step::Stop { result: Result::Limit };
     let step: Step = match {
+        saved in Frame::YieldWait ->
+            match saved {
+                Frame::YieldWait { parent as _, base, is_star, offset } ->
+                    match |bindings|::save_value(env, env_units, value, @units[..]) {
+                        |bindings|::ReadResult::Limit -> limit,
+                        |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                        |bindings|::ReadResult::Value { value as saved_yield } -> {
+                            $cursor = base;
+                            Step::SuspendYield { value: saved_yield, is_star: is_star, offset: offset }
+                        }
+                    },
+                _ -> limit
+            },
         saved in Frame::SetterReturn ->
             match saved {
                 Frame::SetterReturn { parent as _, base, ret_val } -> {
@@ -10853,6 +10918,7 @@ machine resume<const Read: |text|::Decode>(
                 _ -> {
                     let op: @[u8] = @source[node.start..node.stop];
                     match saved {
+                        Frame::YieldWait { .. } -> limit,
                         Frame::SetterReturn { .. } -> limit,
                         Frame::CollectIter { .. } -> limit,
                         Frame::IterArgResume { .. } -> limit,
@@ -12943,7 +13009,10 @@ machine resume<const Read: |text|::Decode>(
                                                                     let has_p: bool8 = !|heap|::func_is_arrow(@env.heap, fn_id) && !|heap|::func_is_bound(
                                                                         @env.heap,
                                                                         fn_id
-                                                                    ) && !|heap|::func_is_method(@env.heap, fn_id);
+                                                                    ) && (!|heap|::func_is_method(@env.heap, fn_id) || |heap|::func_is_generator(
+                                                                        @env.heap,
+                                                                        fn_id
+                                                                    ));
                                                                     Step::Return { value: |primitive|::Value::Boolean { flag: has_p } }
                                                                 },
                                                                 false ->
@@ -13347,6 +13416,15 @@ machine run<const Read: |text|::Decode>(
                         cursor: $cursor,
                         offset: offset
                     },
+                Step::SuspendYield { value, is_star, offset } ->
+                    StepResult::Yield {
+                        value: value,
+                        is_star: is_star,
+                        node_count: nodes.length,
+                        depth: depth,
+                        cursor: $cursor,
+                        offset: offset
+                    },
                 Step::Enter { index } -> {
                     let next: Step = enter::<Read>(
                         env,
@@ -13576,13 +13654,14 @@ machine run<const Read: |text|::Decode>(
 
 // Start evaluating one expression from a validated Script, resolving any
 // embedded FunctionExpressions against the Script's statement spans.
-public machine start_expr_in_script<const Read: |text|::Decode>(
+public machine start_expr_in_script_gen<const Read: |text|::Decode>(
     env: @mutable |bindings|::Environment,
     env_units: @mutable [u16],
     full_source: @[u8],
     pending: @[|list|::Span],
     expr_offset: u64,
     source: @[u8],
+    in_generator: bool8,
     nodes: @mutable [|tree|::Node],
     frames: @mutable [Frame],
     units: @mutable [u16],
@@ -13592,7 +13671,7 @@ public machine start_expr_in_script<const Read: |text|::Decode>(
     reaches none
 {
     mutable cursor: u64 = 0;
-    let result: StepResult = match |lower|::expression_verified(source, expr_offset, pending, nodes) {
+    let result: StepResult = match |lower|::expression_verified_gen(source, expr_offset, pending, in_generator, nodes) {
         |lower|::Result::Limit -> StepResult::Limit,
         |lower|::Result::Invalid { offset } -> StepResult::Invalid { offset: offset },
         |lower|::Result::Unsupported { offset } -> StepResult::Unsupported { offset: offset },
@@ -13621,15 +13700,34 @@ public machine start_expr_in_script<const Read: |text|::Decode>(
     result
 }
 
-// Start assigning an env_units-backed value into a bare Array/Object
-// destructuring assignment pattern (used by for-in / for-of).
-public machine start_destruct_assign_in_script<const Read: |text|::Decode>(
+public machine start_expr_in_script<const Read: |text|::Decode>(
     env: @mutable |bindings|::Environment,
     env_units: @mutable [u16],
     full_source: @[u8],
     pending: @[|list|::Span],
     expr_offset: u64,
     source: @[u8],
+    nodes: @mutable [|tree|::Node],
+    frames: @mutable [Frame],
+    units: @mutable [u16],
+    call_args: @mutable [|primitive|::Value],
+    call_arg_count: @mutable u64
+) -> StepResult
+    reaches none
+{
+    start_expr_in_script_gen::<Read>(env, env_units, full_source, pending, expr_offset, source, false, nodes, frames, units, call_args, call_arg_count)
+}
+
+// Start assigning an env_units-backed value into a bare Array/Object
+// destructuring assignment pattern (used by for-in / for-of).
+public machine start_destruct_assign_in_script_gen<const Read: |text|::Decode>(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    full_source: @[u8],
+    pending: @[|list|::Span],
+    expr_offset: u64,
+    source: @[u8],
+    in_generator: bool8,
     src_val: |primitive|::Value,
     nodes: @mutable [|tree|::Node],
     frames: @mutable [Frame],
@@ -13640,7 +13738,7 @@ public machine start_destruct_assign_in_script<const Read: |text|::Decode>(
     reaches none
 {
     mutable cursor: u64 = 0;
-    let result: StepResult = match |lower|::expression_verified(source, expr_offset, pending, nodes) {
+    let result: StepResult = match |lower|::expression_verified_gen(source, expr_offset, pending, in_generator, nodes) {
         |lower|::Result::Limit -> StepResult::Limit,
         |lower|::Result::Invalid { offset } -> StepResult::Invalid { offset: offset },
         |lower|::Result::Unsupported { offset } -> StepResult::Unsupported { offset: offset },
@@ -13674,6 +13772,39 @@ public machine start_destruct_assign_in_script<const Read: |text|::Decode>(
             }
     };
     result
+}
+
+public machine start_destruct_assign_in_script<const Read: |text|::Decode>(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    full_source: @[u8],
+    pending: @[|list|::Span],
+    expr_offset: u64,
+    source: @[u8],
+    src_val: |primitive|::Value,
+    nodes: @mutable [|tree|::Node],
+    frames: @mutable [Frame],
+    units: @mutable [u16],
+    call_args: @mutable [|primitive|::Value],
+    call_arg_count: @mutable u64
+) -> StepResult
+    reaches none
+{
+    start_destruct_assign_in_script_gen::<Read>(
+        env,
+        env_units,
+        full_source,
+        pending,
+        expr_offset,
+        source,
+        false,
+        src_val,
+        nodes,
+        frames,
+        units,
+        call_args,
+        call_arg_count
+    )
 }
 
 // Resume a suspended Script expression evaluation with the callee's return value.
@@ -13804,6 +13935,7 @@ public machine evaluate_env<const Read: |text|::Decode>(
         StepResult::Throw { .. } -> Result::Unsupported { offset: 0 },
         StepResult::Call { offset,.. } -> Result::Unsupported { offset: offset },
         StepResult::BuildClass { offset,.. } -> Result::Unsupported { offset: offset },
+        StepResult::Yield { offset,.. } -> Result::Unsupported { offset: offset },
         StepResult::Invalid { offset } -> Result::Invalid { offset: offset },
         StepResult::Unsupported { offset } -> Result::Unsupported { offset: offset },
         StepResult::Limit -> Result::Limit

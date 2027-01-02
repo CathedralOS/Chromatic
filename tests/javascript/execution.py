@@ -381,7 +381,7 @@ def controls():
     yield "let g = function f() { f = 1; }; g()", ["unsupported", 23]
     yield "let g = function f() { return 1; }; f()", ["unsupported", 36]
     yield "let f = function() {}; f", ["unsupported", 0]
-    yield "let f = function* () {};", ["unsupported", 16]
+    yield "let f = function* () {};", "undefined"
     yield "new function() {}", ["unsupported", 4]
     yield "let f = function eval() { 'use strict'; };", ["invalid", 38]
     yield "let f = function(a, a) { 'use strict'; };", ["invalid", 37]
@@ -1937,7 +1937,6 @@ def controls():
         ("class Base {} class Sub extends Base { constructor() { return 42; } } new Sub()", 70),
         ("class Base {} class Sub extends Base { constructor() { super.x; super(); } } new Sub()", 61),
         ("class A { async m() {} }", 16),
-        ("class A { *m() {} }", 11),
         ("let x = A; class A {}", 8),
         ("class A {} A.prototype = {};", 23),
         ("let C = class Named { m() { Named = 1; } }; new C().m()", 28),
@@ -2788,6 +2787,94 @@ def controls():
         ("let o = {}; o?.m()", 15),
     ]:
         yield source, ["unsupported", offset]
+    # ES6 generators (function*, generator expressions, object/class/private *methods, yield, yield*, .next/.return/.throw)
+    for source, text in [
+        ("function* g() { yield 1; yield 2; return 3; } let it = g(); let a = it.next(), b = it.next(), c = it.next(), d = it.next(); a.value + ',' + a.done + '|' + b.value + ',' + b.done + '|' + c.value + ',' + c.done + '|' + String(d.value) + ',' + d.done", "1,false|2,false|3,true|undefined,true"),
+        ("function* e() {} let it = e(); let r = it.next(); String(r.value) + ',' + r.done", "undefined,true"),
+        ("function* b() { yield; yield 1; } let it = b(); let r1 = it.next(), r2 = it.next(), r3 = it.next(); String(r1.value) + ',' + r1.done + '|' + r2.value + ',' + r2.done + '|' + String(r3.value) + ',' + r3.done", "undefined,false|1,false|undefined,true"),
+        ("function* echo() { let x = yield 'a'; let y = yield x * 10; return x + y; } let it = echo(); let a = it.next(999); let b = it.next(4); let c = it.next(7); a.value + ',' + b.value + ',' + c.value + ',' + c.done", "a,40,11,true"),
+        ("function* expr() { return (yield 1) + (yield 2) * 10; } let it = expr(); let a = it.next(); let b = it.next(3); let c = it.next(5); a.value + ',' + b.value + ',' + c.value + ',' + c.done", "1,2,53,true"),
+        ("function add3(a, b, c) { return a + b * 10 + c * 100; } function* g() { return add3(1, yield 'x', yield 'y'); } let it = g(); let r1 = it.next(); let r2 = it.next(2); let r3 = it.next(3); r1.value + ',' + r2.value + ',' + r3.value", "x,y,321"),
+        ("function* range(n) { for (let i = 0; i < n; i++) { yield i * i; } } [...range(5)].join(',')", "0,1,4,9,16"),
+        ("function* wh() { let i = 3; while (i > 0) { yield i--; } } [...wh()].join(',')", "3,2,1"),
+        ("function* dw() { let i = 0; do { yield i; i += 2; } while (i < 6); } [...dw()].join(',')", "0,2,4"),
+        ("function* fof() { for (let x of [10, 20, 30]) { yield x + 1; } } [...fof()].join(',')", "11,21,31"),
+        ("function* fin() { let o = {a: 1, b: 2, c: 3}; for (let k in o) { yield k + ':' + o[k]; } } [...fin()].join(',')", "a:1,b:2,c:3"),
+        ("let g = function* fib(n) { let a = 0, b = 1; for (let i = 0; i < n; i++) { yield a; let t = a + b; a = b; b = t; } }; [...g(6)].join(',')", "0,1,1,2,3,5"),
+        ("let o = { v: 10, *gen(x) { yield this.v; yield this.v + x; } }; [...o.gen(5)].join(',')", "10,15"),
+        ("class C { constructor(v) { this.v = v; } *m() { yield this.v; yield this.v * 2; } static *sm() { yield 's1'; yield 's2'; } } [...new C(7).m()].join(',') + '|' + [...C.sm()].join(',')", "7,14|s1,s2"),
+        ("let k = 'iter'; class B { base() { return 100; } } class D extends B { *[k]() { yield super.base(); yield 200; } } [...new D().iter()].join(',')", "100,200"),
+        ("class P { #x = 9; *#pg() { yield this.#x; yield this.#x + 1; } run() { return [...this.#pg()].join(','); } } new P().run()", "9,10"),
+        ("let obj = { *[Symbol.iterator]() { yield 'x'; yield 'y'; yield 'z'; } }; let out = []; for (let v of obj) { out.push(v); } out.join(',')", "x,y,z"),
+        ("function* g() { yield 10; yield 20; yield 30; return 99; } let [a, b, ...rest] = g(); a + ',' + b + ',' + rest.join(':') + '|' + Array.from(g()).join(',') + '|' + [...new Set(g())].join(',')", "10,20,30|10,20,30|10,20,30"),
+        ("function* pairs() { yield ['k1', 1]; yield ['k2', 2]; } let m = new Map(pairs()); m.get('k1') + ',' + m.get('k2') + ',' + m.size", "1,2,2"),
+        ("function* g() { yield 1; } let it = g(); (it[Symbol.iterator]() === it) + ',' + (it instanceof g) + ',' + (Object.getPrototypeOf(it) === g.prototype) + ',' + Object.prototype.toString.call(g) + ',' + Object.prototype.toString.call(it)", "true,true,true,[object GeneratorFunction],[object Generator]"),
+        ("let o = { *m() { yield 1; } }; let it = o.m(); (Object.getPrototypeOf(it) === o.m.prototype) + ',' + Object.prototype.hasOwnProperty.call(o.m.prototype, 'constructor')", "true,false"),
+        ("function* g() { yield 1; yield 2; } let it = g(); let a = it.return(42); let b = it.next(); a.value + ',' + a.done + '|' + String(b.value) + ',' + b.done", "42,true|undefined,true"),
+        ("function* g() { try { yield 1; yield 2; } finally { log.push('fin'); } } let log = []; let it = g(); let a = it.next(); let b = it.return(99); let c = it.next(); a.value + ',' + a.done + '|' + b.value + ',' + b.done + '|' + String(c.value) + ',' + c.done + '|' + log.join(',')", "1,false|99,true|undefined,true|fin"),
+        ("function* g() { try { yield 1; } finally { yield 'from-finally'; } } let it = g(); let a = it.next(); let b = it.return(77); let c = it.next(); a.value + ',' + a.done + '|' + b.value + ',' + b.done + '|' + c.value + ',' + c.done", "1,false|from-finally,false|77,true"),
+        ("function* g() { try { yield 1; } finally { return 'override'; } } let it = g(); let a = it.next(); let b = it.return(77); a.value + ',' + a.done + '|' + b.value + ',' + b.done", "1,false|override,true"),
+        ("function* g() { yield 1; } let it = g(); let r = ''; try { it.throw('boom'); } catch (e) { r = e; } let after = it.next(); r + '|' + String(after.value) + ',' + after.done", "boom|undefined,true"),
+        ("function* g() { try { yield 1; } catch (e) { yield 'caught:' + e; } yield 'after'; } let it = g(); let a = it.next(); let b = it.throw('err'); let c = it.next(); let d = it.next(); a.value + '|' + b.value + '|' + c.value + '|' + d.done", "1|caught:err|after|true"),
+        ("function* g() { yield 1; yield 2; } let it = g(); it.next(); let r = ''; try { it.throw('die'); } catch (e) { r = e; } let after = it.next(); r + '|' + String(after.value) + ',' + after.done", "die|undefined,true"),
+        ("function* g() { yield 1; } let it = g(); it.next(); it.next(); let r = ''; try { it.throw('after-done'); } catch (e) { r = e; } r", "after-done"),
+        ("function* g() { yield 1; throw 'fail'; yield 2; } let it = g(); let a = it.next(); let r = ''; try { it.next(); } catch (e) { r = e; } let b = it.next(); a.value + '|' + r + '|' + String(b.value) + ',' + b.done", "1|fail|undefined,true"),
+        ("let it; function* g() { it.next(); } it = g(); let r = ''; try { it.next(); } catch (e) { r = e.name; } r", "TypeError"),
+        ("function* g() {} let r = ''; try { new g(); } catch (e) { r = e.name; } r", "TypeError"),
+        ("let log = []; function* g(a = (log.push('def'), 10), { b } = { b: 20 }) { log.push('body'); yield a + b; } let it = g(); let pre = log.join(','); let r = it.next(); pre + '|' + log.join(',') + '|' + r.value", "def|def,body|30"),
+        ("function* counter(start, step) { let n = start; while (true) { yield n; n += step; } } let a = counter(1, 2), b = counter(10, 10); a.next().value + ',' + b.next().value + ',' + a.next().value + ',' + b.next().value", "1,10,3,20"),
+        ("function* inner() { yield 'i1'; yield 'i2'; return 'ret-val'; } function* outer() { let r = yield* inner(); yield 'got:' + r; } [...outer()].join(',')", "i1,i2,got:ret-val"),
+        ("function* g() { yield* [1, 2]; yield* 'ab'; yield* new Set([3, 4]); } [...g()].join(',')", "1,2,a,b,3,4"),
+        ("function* inner() { let x = yield 'a'; return x + 100; } function* outer() { let r = yield* inner(); return r * 2; } let it = outer(); let r1 = it.next(); let r2 = it.next(5); r1.value + ',' + r1.done + '|' + r2.value + ',' + r2.done", "a,false|210,true"),
+        ("let log = []; function* inner() { try { yield 1; yield 2; } finally { log.push('inner-fin'); } } function* outer() { try { yield* inner(); } finally { log.push('outer-fin'); } } let it = outer(); let a = it.next(); let b = it.return(55); a.value + '|' + b.value + ',' + b.done + '|' + log.join(',')", "1|55,true|inner-fin,outer-fin"),
+        ("function* inner() { try { yield 1; } catch (e) { yield 'inner-caught:' + e; } } function* outer() { yield* inner(); yield 'done'; } let it = outer(); let a = it.next(); let b = it.throw('oops'); let c = it.next(); a.value + '|' + b.value + '|' + c.value", "1|inner-caught:oops|done"),
+        ("let closed = false; let custom = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, return() { closed = true; return { value: undefined, done: true }; } }; } }; function* outer() { yield* custom; } let it = outer(); let a = it.next(); let err = ''; try { it.throw('x'); } catch (e) { err = e.name; } a.value + '|' + closed + '|' + err", "1|true|TypeError"),
+        ("function* sw(x) { switch (x) { case 1: yield 'one'; case 2: yield 'two'; break; default: yield 'def'; } yield 'end'; } [...sw(1)].join(',') + '|' + [...sw(9)].join(',')", "one,two,end|def,end"),
+        ("function* nf() { try { try { yield 1; } finally { yield 2; } } finally { yield 3; } } let it = nf(); let r1 = it.next(), r2 = it.return(99), r3 = it.next(), r4 = it.next(); r1.value + ',' + r2.value + ',' + r3.value + ',' + r4.value + ',' + r4.done", "1,2,3,99,true"),
+        ("function* sc() { let x = 1; { let x = 2; yield x; { let x = 3; yield x; } yield x; } yield x; } [...sc()].join(',')", "2,3,2,1"),
+        ("function* dd() { let [a = yield 'da', b = yield 'db'] = [undefined, 10]; return a + ':' + b; } let it = dd(); let r1 = it.next(), r2 = it.next(5); r1.value + '|' + r2.value + ',' + r2.done", "da|5:10,true"),
+        ("function* lit() { let o = { a: yield 1, [yield 2]: yield 3 }; let arr = [yield 4, yield 5]; return o.a + ',' + o.k + ',' + arr.join(':') + ',' + `${yield 6}-${yield 7}`; } let it = lit(); let vs = []; let r = it.next(); vs.push(r.value); r = it.next(10); vs.push(r.value); r = it.next('k'); vs.push(r.value); r = it.next(20); vs.push(r.value); r = it.next(30); vs.push(r.value); r = it.next(40); vs.push(r.value); r = it.next('A'); vs.push(r.value); r = it.next('B'); vs.join(',') + '|' + r.value", "1,2,3,4,5,6,7|10,20,30:40,A-B"),
+        ("function* ops() { let a = (yield 1) || (yield 2); let b = (yield 3) && (yield 4); let c = (yield 5) ?? (yield 6); let d = yield yield 7; return a + ',' + b + ',' + c + ',' + d; } let it = ops(); it.next(); it.next(0); it.next(11); it.next(1); it.next(22); it.next(null); it.next(33); it.next(); let r = it.next(44); r.value", "11,22,33,44"),
+        ("function* g(x) { let f = (y) => x + y; yield f(1); yield f(2); } [...g(10)].join(',')", "11,12"),
+        ("function* g() { let x = yield 1; return x + 2; } let it = g(); let nxt = it.next; let r1 = nxt.call(it); let r2 = nxt.apply(it, [40]); let b = it.return.bind(it); let r3 = b(99); r1.value + ',' + r2.value + ',' + r3.value + ',' + r3.done", "1,42,99,true"),
+        ("let nxt = (function*(){})().next; let r = ''; try { nxt.call({}); } catch (e) { r = e.name; } r", "TypeError"),
+        ("let g = function* countdown(n) { if (n > 0) { yield n; yield* countdown(n - 1); } }; [...g(4)].join(',')", "4,3,2,1"),
+        ("function* inner() { yield 1; throw 'boom'; } function* outer() { try { yield* inner(); } catch (e) { yield 'caught:' + e; } yield 'end'; } [...outer()].join(',')", "1,caught:boom,end"),
+        ("function* inner() { try { yield 1; } finally { yield 'inner-fin-yield'; } } function* outer() { yield* inner(); yield 'unreachable'; } let it = outer(); let r1 = it.next(), r2 = it.return(88), r3 = it.next(); r1.value + ',' + r1.done + '|' + r2.value + ',' + r2.done + '|' + r3.value + ',' + r3.done", "1,false|inner-fin-yield,false|unreachable,false"),
+        ("function* g(x) { yield* x; } let r1 = '', r2 = ''; try { g(123).next(); } catch (e) { r1 = e.name; } try { g(null).next(); } catch (e) { r2 = e.name; } r1 + ',' + r2", "TypeError,TypeError"),
+        ("let bad = { [Symbol.iterator]() { return { next() { return 42; } }; } }; function* g() { yield* bad; } let r = ''; try { g().next(); } catch (e) { r = e.name; } r", "TypeError"),
+        ("function* g() { yield 1; } g.prototype.tag = 'ok'; let a = g().tag; g.prototype = { tag: 'custom' }; let b = g().tag; g.prototype = null; let c = Object.getPrototypeOf(g()) === Object.getPrototypeOf(Object.getPrototypeOf((function*(){})())); a + ',' + b + ',' + c", "ok,custom,true"),
+        ("function* g() { yield this.x; } let o = { x: 42, g: g }; o.g().next().value + ',' + g.call({ x: 99 }).next().value", "42,99"),
+        ("let r = [...hoisted()].join(','); function* hoisted() { yield 'h1'; yield 'h2'; } r", "h1,h2"),
+        ("function* innerGen() { let o = { x: 1, y: 2 }; for (let k in o) { yield k; } } let outer = { a: 1, b: 2 }; let out = []; for (let k in outer) { let g = innerGen(); out.push(k + ':' + g.next().value + ':' + g.next().value); } out.join(',')", "a:x:y,b:x:y"),
+        ("function* innerGen(arr) { for (let x of arr) { yield x * 2; } } let out = []; for (let row of [[1, 2], [3, 4]]) { for (let v of innerGen(row)) { out.push(v); } } out.join(',')", "2,4,6,8"),
+        ("function* seq(n) { yield n; yield n + 1; } let gs = [seq(1), seq(10), seq(20), seq(30), seq(40), seq(50)]; gs.map(x => x.next().value).join(',') + '|' + gs.map(x => x.next().value).join(',')", "1,10,20,30,40,50|2,11,21,31,41,51"),
+        ("function* g() { yield* new Map([['a', 1], ['b', 2]]); } let o = Object.fromEntries(g()); o.a + ',' + o.b", "1,2"),
+        ("function* g() { let a = (yield 1)?.x; let b = (yield 2)?.x; return String(a) + ',' + b; } let it = g(); it.next(); it.next(null); let r = it.next({ x: 7 }); r.value", "undefined,7"),
+        ("let proto = { val() { return 55; } }; let obj = { *gen() { yield super.val(); yield 66; } }; Object.setPrototypeOf(obj, proto); [...obj.gen()].join(',')", "55,66"),
+        ("function* g() { try { yield 1; throw 'after'; } catch (e) { yield 'c:' + e; } finally { yield 'f'; } } [...g()].join(',')", "1,c:after,f"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    for source, value in [
+        ("let yield = 10; function* g() { function f() { let yield = 5; return yield; } yield f(); } yield + g().next().value", 15.0),
+        ("function sum(a, b, c) { return a + b + c; } function* g() { yield 10; yield 20; yield 30; } sum(...g())", 60.0),
+    ]:
+        yield source, pack(">d", value).hex()
+    # Generator syntax errors and fail-closed capacity limits
+    for source, offset in [
+        ("function* g(a = yield 1) {}", 16),
+        ("function* g() { yield\n* 1; }", 22),
+        ("function* g() { var yield = 1; }", 20),
+        ("function* g(yield) {}", 12),
+        ("function* g() { yield = 1; }", 22),
+        ("function* g() { function yield() {} }", 25),
+        ("class C { *constructor() {} }", 11),
+        ("class C { static *prototype() {} }", 18),
+        ("let o = { *get m() {} };", 15),
+        ("let o = { get *m() {} };", 14),
+    ]:
+        yield source, ["invalid", offset]
+    yield "function* g() { yield 1; } g(); g(); g(); g(); g(); g(); g(); g(); g();", ["limit", 0]
 
 
 def summarize(cases, results, total):
