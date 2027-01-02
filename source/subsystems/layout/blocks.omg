@@ -2397,8 +2397,12 @@ machine gather_flex_children(
                                                     boxes[child].pad_bottom = pad_bottom;
                                                     boxes[child].margin_top = mt;
                                                     boxes[child].margin_bottom = mb;
+                                                    boxes[child].margin_left = ml;
+                                                    boxes[child].margin_right = mr;
                                                     boxes[child].margin_top_auto = mt_auto;
                                                     boxes[child].margin_bottom_auto = mb_auto;
+                                                    boxes[child].margin_left_auto = ml_auto;
+                                                    boxes[child].margin_right_auto = mr_auto;
                                                     boxes[child].min_content_height = min_h;
                                                     boxes[child].has_max_height = has_max_h;
                                                     boxes[child].max_content_height = max_h;
@@ -10053,6 +10057,168 @@ machine relative_delta(
     result
 }
 
+machine find_scroll_container(
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @[Box],
+    ancestor: u64,
+    remaining: u64
+) -> u64
+    requires nodes.length == styles.length, nodes.length == boxes.length
+    ensures result < boxes.length || result == 0
+    terminates by remaining
+    reaches none
+{
+    let found: u64 = match ancestor == 0 || ancestor >= nodes.length || remaining == 0 {
+        true -> 0,
+        false ->
+            match establishes_overflow_bfc(nodes, styles, boxes, ancestor) {
+                true -> ancestor,
+                false -> find_scroll_container(nodes, styles, boxes, nodes[ancestor].parent, remaining - 1)
+            }
+    };
+    found
+}
+
+machine sticky_axis(
+    flow_pos: i64,
+    box_size: u64,
+    margin_start: u64,
+    margin_end: u64,
+    cb_start: u64,
+    cb_size: u64,
+    sp_start: u64,
+    sp_size: u64,
+    start_set: bool8,
+    start_off: u64,
+    end_set: bool8,
+    end_off: u64
+) -> i64
+    requires flow_pos >= -2147483647, flow_pos <= 2147483647, box_size <= LIMIT, margin_start <= LIMIT, margin_end <= LIMIT, cb_start <= LIMIT, cb_size <= LIMIT, sp_start <= LIMIT, sp_size <= LIMIT, start_off <= LIMIT, end_off <= LIMIT
+    reaches none
+{
+    let after_end: i64 = match end_set {
+        false -> flow_pos,
+        true -> {
+            let max_pos: i64 = (sp_start as i64) + (sp_size as i64) - (end_off as i64) - (box_size as i64);
+            let min_cb_pos: i64 = (cb_start as i64) + (margin_start as i64);
+            let clamped: i64 = match max_pos < min_cb_pos {
+                true -> min_cb_pos,
+                false -> max_pos
+            };
+            match flow_pos > max_pos && clamped < flow_pos {
+                true -> clamped,
+                false -> flow_pos
+            }
+        }
+    };
+    let after_start: i64 = match start_set {
+        false -> after_end,
+        true -> {
+            let min_pos: i64 = (sp_start as i64) + (start_off as i64);
+            let max_cb_pos: i64 = (cb_start as i64) + (cb_size as i64) - (margin_end as i64) - (box_size as i64);
+            let clamped: i64 = match min_pos > max_cb_pos {
+                true -> max_cb_pos,
+                false -> min_pos
+            };
+            match after_end < min_pos && clamped > after_end {
+                true -> clamped,
+                false -> after_end
+            }
+        }
+    };
+    after_start - flow_pos
+}
+
+machine sticky_delta(
+    id: u64,
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @[Box],
+    flow_x: i64,
+    flow_y: i64,
+    viewport_width: u64,
+    viewport_height: u64
+) -> RelDelta
+    requires id < nodes.length, nodes.length == styles.length, nodes.length == boxes.length, viewport_width <= LIMIT, viewport_height <= LIMIT
+    reaches none
+{
+    let parent: u64 = nodes[id].parent;
+    let sc: u64 = find_scroll_container(nodes, styles, boxes, parent, nodes.length);
+    let result: RelDelta = match {
+        parent >= boxes.length || sc >= boxes.length -> RelDelta { ok: false, dx: 0, dy: 0 },
+        flow_x < -2147483647 || flow_x > 2147483647 || flow_y < -2147483647 || flow_y > 2147483647 -> RelDelta { ok: false, dx: 0, dy: 0 },
+        _ -> {
+            let box: Box = boxes[id];
+            let cb_box: Box = boxes[parent];
+            let sp_box: Box = boxes[sc];
+            match box.width > LIMIT || box.height > LIMIT || box.margin_left > LIMIT || box.margin_right > LIMIT || box.margin_top > LIMIT || box.margin_bottom > LIMIT
+                    || cb_box.content_x > LIMIT || cb_box.content_y > LIMIT || cb_box.content_width > LIMIT || cb_box.content_height > LIMIT || sp_box.content_x > LIMIT
+                    || sp_box.content_y > LIMIT || sp_box.content_width > LIMIT || sp_box.content_height > LIMIT {
+                true -> RelDelta { ok: false, dx: 0, dy: 0 },
+                false -> {
+                    let style: |declarations|::Style = styles[id].style;
+                    let left_set: bool8 = !(style.left in |size|::Length::Auto);
+                    let right_set: bool8 = !(style.right in |size|::Length::Auto);
+                    let top_set: bool8 = !(style.top in |size|::Length::Auto);
+                    let bottom_set: bool8 = !(style.bottom in |size|::Length::Auto);
+                    let left_off: u64 = match left_set {
+                        true -> resolve_length(style.left, sp_box.content_width, viewport_width, viewport_height),
+                        false -> 0
+                    };
+                    let right_off: u64 = match right_set {
+                        true -> resolve_length(style.right, sp_box.content_width, viewport_width, viewport_height),
+                        false -> 0
+                    };
+                    let top_off: u64 = match top_set {
+                        true -> resolve_length(style.top, sp_box.content_height, viewport_width, viewport_height),
+                        false -> 0
+                    };
+                    let bottom_off: u64 = match bottom_set {
+                        true -> resolve_length(style.bottom, sp_box.content_height, viewport_width, viewport_height),
+                        false -> 0
+                    };
+                    match left_off > LIMIT || right_off > LIMIT || top_off > LIMIT || bottom_off > LIMIT {
+                        true -> RelDelta { ok: false, dx: 0, dy: 0 },
+                        false -> {
+                            let dx: i64 = sticky_axis(
+                                flow_x,
+                                box.width,
+                                box.margin_left,
+                                box.margin_right,
+                                cb_box.content_x,
+                                cb_box.content_width,
+                                sp_box.content_x,
+                                sp_box.content_width,
+                                left_set,
+                                left_off,
+                                right_set,
+                                right_off
+                            );
+                            let dy: i64 = sticky_axis(
+                                flow_y,
+                                box.height,
+                                box.margin_top,
+                                box.margin_bottom,
+                                cb_box.content_y,
+                                cb_box.content_height,
+                                sp_box.content_y,
+                                sp_box.content_height,
+                                top_set,
+                                top_off,
+                                bottom_set,
+                                bottom_off
+                            );
+                            RelDelta { ok: true, dx: dx, dy: dy }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
 data StaticPos [copy] {
     x: i64;
     y: i64;
@@ -10433,47 +10599,54 @@ machine offsets(
                 true -> false,
                 false -> {
                     let p_shift_x: i64 = boxes[parent].shift_x;
-                    let rel: RelDelta = relative_delta(styles[id].style, boxes[parent], vw, vh);
-                    match !rel.ok || p_shift_x < -2147483647 || p_shift_x > 2147483647 || rel.dx < -2147483647 || rel.dx > 2147483647 || rel.dy < -2147483647
-                            || rel.dy > 2147483647 {
+                    match p_shift_x < -2147483647 || p_shift_x > 2147483647 {
                         true -> false,
                         false -> {
-                            let total_dx: i64 = p_shift_x + rel.dx;
-                            let nx_i: i64 = (boxes[id].x as i64) + total_dx;
-                            let ncx_i: i64 = (boxes[id].content_x as i64) + total_dx;
-                            let ny_i: i64 = (boxes[id].y as i64) + rel.dy;
-                            let ncy_i: i64 = (boxes[id].content_y as i64) + rel.dy;
-                            match nx_i < 0 || nx_i >(LIMIT as i64) || ncx_i < 0 || ncx_i >(LIMIT as i64) || ny_i < 0 || ny_i >(LIMIT as i64) || ncy_i < 0
-                                    || ncy_i >(LIMIT as i64) {
+                            let rel: RelDelta = match styles[id].style.position in |declarations|::Position::Sticky {
+                                true -> sticky_delta(id, nodes, styles, @boxes[..], (boxes[id].x as i64) + p_shift_x, boxes[id].y as i64, vw, vh),
+                                false -> relative_delta(styles[id].style, boxes[parent], vw, vh)
+                            };
+                            match !rel.ok || rel.dx < -2147483647 || rel.dx > 2147483647 || rel.dy < -2147483647 || rel.dy > 2147483647 {
                                 true -> false,
                                 false -> {
-                                    let nx: u64 = nx_i as u64;
-                                    let ncx: u64 = ncx_i as u64;
-                                    let ny: u64 = ny_i as u64;
-                                    let ncy: u64 = ncy_i as u64;
-                                    match {
-                                        nx + boxes[id].width > LIMIT || ny + boxes[id].height > LIMIT -> false,
-                                        !(boxes[id].glyph_start == boxes[id].glyph_end || (ncx % 64 == 0 && ncy % 64 == 0)) -> false,
-                                        _ -> {
-                                            boxes[id].x = nx;
-                                            boxes[id].content_x = ncx;
-                                            boxes[id].shift_x = total_dx;
-                                            boxes[id].y = ny;
-                                            boxes[id].content_y = ncy;
-                                            boxes[id].cursor = ncy;
-                                            boxes[id].placed = false;
-                                            boxes[id].pending_margin = 0;
-                                            boxes[id].collapse_top = false;
-                                            let container_ok: bool8 = match {
-                                                boxes[id].is_flex -> place_flex_offsets(id, nodes, styles, boxes),
-                                                boxes[id].is_grid -> place_grid_offsets(id, nodes, styles, boxes),
-                                                boxes[id].is_table -> place_table_offsets(id, nodes, styles, boxes),
-                                                boxes[id].is_ib_container -> place_ib_offsets(id, nodes, styles, boxes),
-                                                _ -> true
-                                            };
-                                            match container_ok {
-                                                true -> offsets(nodes, styles, boxes, styles[id].next, remaining - 1),
-                                                false -> false
+                                    let total_dx: i64 = p_shift_x + rel.dx;
+                                    let nx_i: i64 = (boxes[id].x as i64) + total_dx;
+                                    let ncx_i: i64 = (boxes[id].content_x as i64) + total_dx;
+                                    let ny_i: i64 = (boxes[id].y as i64) + rel.dy;
+                                    let ncy_i: i64 = (boxes[id].content_y as i64) + rel.dy;
+                                    match nx_i < 0 || nx_i >(LIMIT as i64) || ncx_i < 0 || ncx_i >(LIMIT as i64) || ny_i < 0 || ny_i >(LIMIT as i64)
+                                            || ncy_i < 0 || ncy_i >(LIMIT as i64) {
+                                        true -> false,
+                                        false -> {
+                                            let nx: u64 = nx_i as u64;
+                                            let ncx: u64 = ncx_i as u64;
+                                            let ny: u64 = ny_i as u64;
+                                            let ncy: u64 = ncy_i as u64;
+                                            match {
+                                                nx + boxes[id].width > LIMIT || ny + boxes[id].height > LIMIT -> false,
+                                                !(boxes[id].glyph_start == boxes[id].glyph_end || (ncx % 64 == 0 && ncy % 64 == 0)) -> false,
+                                                _ -> {
+                                                    boxes[id].x = nx;
+                                                    boxes[id].content_x = ncx;
+                                                    boxes[id].shift_x = total_dx;
+                                                    boxes[id].y = ny;
+                                                    boxes[id].content_y = ncy;
+                                                    boxes[id].cursor = ncy;
+                                                    boxes[id].placed = false;
+                                                    boxes[id].pending_margin = 0;
+                                                    boxes[id].collapse_top = false;
+                                                    let container_ok: bool8 = match {
+                                                        boxes[id].is_flex -> place_flex_offsets(id, nodes, styles, boxes),
+                                                        boxes[id].is_grid -> place_grid_offsets(id, nodes, styles, boxes),
+                                                        boxes[id].is_table -> place_table_offsets(id, nodes, styles, boxes),
+                                                        boxes[id].is_ib_container -> place_ib_offsets(id, nodes, styles, boxes),
+                                                        _ -> true
+                                                    };
+                                                    match container_ok {
+                                                        true -> offsets(nodes, styles, boxes, styles[id].next, remaining - 1),
+                                                        false -> false
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -10517,60 +10690,68 @@ machine offsets(
                         through -> p_cursor + max_margin(p_pending, self_top),
                         _ -> p_cursor + max_margin(p_pending, out_top)
                     };
-                    let rel: RelDelta = relative_delta(styles[id].style, boxes[parent], vw, vh);
-                    match !rel.ok || flow_y > LIMIT || flow_y + height > LIMIT || p_shift_x < -2147483647 || p_shift_x > 2147483647 || rel.dx < -2147483647
-                            || rel.dx > 2147483647 || rel.dy < -2147483647 || rel.dy > 2147483647 {
+                    match flow_y > LIMIT || flow_y + height > LIMIT || p_shift_x < -2147483647 || p_shift_x > 2147483647 {
                         true -> false,
                         false -> {
-                            let total_dx: i64 = p_shift_x + rel.dx;
-                            let nx_i: i64 = (boxes[id].x as i64) + total_dx;
-                            let ncx_i: i64 = (boxes[id].content_x as i64) + total_dx;
-                            let ny_i: i64 = (flow_y as i64) + rel.dy;
-                            match nx_i < 0 || nx_i >(LIMIT as i64) || ncx_i < 0 || ncx_i >(LIMIT as i64) || ny_i < 0 || ny_i >(LIMIT as i64) {
+                            let rel: RelDelta = match styles[id].style.position in |declarations|::Position::Sticky {
+                                true -> sticky_delta(id, nodes, styles, @boxes[..], (boxes[id].x as i64) + p_shift_x, flow_y as i64, vw, vh),
+                                false -> relative_delta(styles[id].style, boxes[parent], vw, vh)
+                            };
+                            match !rel.ok || rel.dx < -2147483647 || rel.dx > 2147483647 || rel.dy < -2147483647 || rel.dy > 2147483647 {
                                 true -> false,
                                 false -> {
-                                    let nx: u64 = nx_i as u64;
-                                    let ncx: u64 = ncx_i as u64;
-                                    let ny: u64 = ny_i as u64;
-                                    match nx + width > LIMIT || ny + inset_top > LIMIT || ny + height > LIMIT {
+                                    let total_dx: i64 = p_shift_x + rel.dx;
+                                    let nx_i: i64 = (boxes[id].x as i64) + total_dx;
+                                    let ncx_i: i64 = (boxes[id].content_x as i64) + total_dx;
+                                    let ny_i: i64 = (flow_y as i64) + rel.dy;
+                                    match nx_i < 0 || nx_i >(LIMIT as i64) || ncx_i < 0 || ncx_i >(LIMIT as i64) || ny_i < 0 || ny_i >(LIMIT as i64) {
                                         true -> false,
                                         false -> {
-                                            let content_y: u64 = ny + inset_top;
-                                            match boxes[id].glyph_start == boxes[id].glyph_end || (ncx % 64 == 0 && content_y % 64 == 0) {
-                                                false -> false,
-                                                true -> {
-                                                    let overflow_bfc: bool8 = establishes_overflow_bfc(nodes, styles, @boxes[..], id);
-                                                    let is_bfc_box: bool8 = boxes[id].is_flex || boxes[id].is_grid || boxes[id].is_table || boxes[id].is_ib_container;
-                                                    boxes[id].x = nx;
-                                                    boxes[id].content_x = ncx;
-                                                    boxes[id].shift_x = total_dx;
-                                                    boxes[id].y = ny;
-                                                    boxes[id].content_y = content_y;
-                                                    boxes[id].cursor = content_y;
-                                                    boxes[id].placed = false;
-                                                    boxes[id].pending_margin = 0;
-                                                    boxes[id].collapse_top = !is_root && !is_bfc_box && !overflow_bfc && inset_top == 0;
-                                                    match {
-                                                        is_root -> {},
-                                                        through -> {
-                                                            boxes[parent].pending_margin = max_margin(p_pending, out_bottom);
-                                                        },
-                                                        _ -> {
-                                                            boxes[parent].placed = true;
-                                                            boxes[parent].cursor = flow_y + height;
-                                                            boxes[parent].pending_margin = out_bottom;
+                                            let nx: u64 = nx_i as u64;
+                                            let ncx: u64 = ncx_i as u64;
+                                            let ny: u64 = ny_i as u64;
+                                            match nx + width > LIMIT || ny + inset_top > LIMIT || ny + height > LIMIT {
+                                                true -> false,
+                                                false -> {
+                                                    let content_y: u64 = ny + inset_top;
+                                                    match boxes[id].glyph_start == boxes[id].glyph_end || (ncx % 64 == 0 && content_y % 64 == 0) {
+                                                        false -> false,
+                                                        true -> {
+                                                            let overflow_bfc: bool8 = establishes_overflow_bfc(nodes, styles, @boxes[..], id);
+                                                            let is_bfc_box: bool8 = boxes[id].is_flex || boxes[id].is_grid || boxes[id].is_table
+                                                                || boxes[id].is_ib_container;
+                                                            boxes[id].x = nx;
+                                                            boxes[id].content_x = ncx;
+                                                            boxes[id].shift_x = total_dx;
+                                                            boxes[id].y = ny;
+                                                            boxes[id].content_y = content_y;
+                                                            boxes[id].cursor = content_y;
+                                                            boxes[id].placed = false;
+                                                            boxes[id].pending_margin = 0;
+                                                            boxes[id].collapse_top = !is_root && !is_bfc_box && !overflow_bfc && inset_top == 0;
+                                                            match {
+                                                                is_root -> {},
+                                                                through -> {
+                                                                    boxes[parent].pending_margin = max_margin(p_pending, out_bottom);
+                                                                },
+                                                                _ -> {
+                                                                    boxes[parent].placed = true;
+                                                                    boxes[parent].cursor = flow_y + height;
+                                                                    boxes[parent].pending_margin = out_bottom;
+                                                                }
+                                                            };
+                                                            let container_ok: bool8 = match {
+                                                                boxes[id].is_flex -> place_flex_offsets(id, nodes, styles, boxes),
+                                                                boxes[id].is_grid -> place_grid_offsets(id, nodes, styles, boxes),
+                                                                boxes[id].is_table -> place_table_offsets(id, nodes, styles, boxes),
+                                                                boxes[id].is_ib_container -> place_ib_offsets(id, nodes, styles, boxes),
+                                                                _ -> true
+                                                            };
+                                                            match container_ok {
+                                                                true -> offsets(nodes, styles, boxes, styles[id].next, remaining - 1),
+                                                                false -> false
+                                                            }
                                                         }
-                                                    };
-                                                    let container_ok: bool8 = match {
-                                                        boxes[id].is_flex -> place_flex_offsets(id, nodes, styles, boxes),
-                                                        boxes[id].is_grid -> place_grid_offsets(id, nodes, styles, boxes),
-                                                        boxes[id].is_table -> place_table_offsets(id, nodes, styles, boxes),
-                                                        boxes[id].is_ib_container -> place_ib_offsets(id, nodes, styles, boxes),
-                                                        _ -> true
-                                                    };
-                                                    match container_ok {
-                                                        true -> offsets(nodes, styles, boxes, styles[id].next, remaining - 1),
-                                                        false -> false
                                                     }
                                                 }
                                             }

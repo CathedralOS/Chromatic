@@ -569,7 +569,7 @@ class BlockTests(unittest.TestCase):
                        DOCTYPE + "<body style='margin:0'><div style='display:flex;flex-wrap:wrap;align-content:flex-end;width:100px;height:50px'><div style='width:80px;height:40px'></div><div style='width:80px;height:40px'></div></div></body>",
                        DOCTYPE + "<body style='margin:0'><div style='display:flex;flex-direction:column;flex-wrap:wrap;width:200px;height:80px'><div style='width:50px'><div style='height:30px'></div></div></div></body>",
                        DOCTYPE + "<body style='margin:0'><div style='display:flex;flex-direction:column;width:200px;align-items:flex-start'><div><div style='height:20px'></div></div></div></body>",
-                       DOCTYPE + "<div style='position:sticky'>",
+                       DOCTYPE + "<div style='position:center'>",
                        DOCTYPE + "<div style='top:-5px'>",
                        DOCTYPE + "<div style='inset:1px 2px 3px 4px 5px'>",
                        DOCTYPE + "<div style='z-index:1.5'>",
@@ -1032,6 +1032,157 @@ class BlockTests(unittest.TestCase):
             proc = run([ROOT / "build/chromatic", "boxes"], cwd=ROOT, input=bad.encode(), stdout=PIPE, timeout=10)
             self.assertEqual(proc.returncode, 65)
             self.assertEqual(proc.stdout, b"")
+
+    def test_position_sticky(self):
+        # CSS Positioned Layout Level 3 §3.4 position: sticky at initial scroll
+        # offset (0, 0), verified 1:1 against Chrome 158:
+        # 1) basic top shift + sibling keeps flow position
+        # 2) CB clamping with padding/border and margin-bottom
+        # 3) viewport bottom shift (800x600) + CB top clamping
+        # 4) horizontal left + margin-right clamping
+        # 5) overflow:hidden scroll container with border/padding, % top/bottom,
+        #    flex-row right shift, and over-constrained top+bottom (top wins)
+        # 6) overflow:clip does NOT establish a scroll container
+        # 7) abspos child inside sticky, flex/grid sticky items, @supports
+        cases = [
+            (
+                "basic_top_and_sibling",
+                DOCTYPE + """<style>
+                  body{margin:0}
+                  #c{height:300px;width:200px}
+                  #s{position:sticky;top:40px;height:50px;width:100px}
+                  #after{height:30px;width:100px}
+                </style><div id=c><div id=s></div><div id=after></div></div>""",
+                [
+                    ["div", 0, 0, 12800, 19200],
+                    ["div", 0, 2560, 6400, 3200],
+                    ["div", 0, 3200, 6400, 1920],
+                ],
+                False,
+            ),
+            (
+                "cb_padding_and_margin_clamp",
+                DOCTYPE + """<style>
+                  body{margin:0}
+                  #c1{height:70px;padding:10px;border:5px solid #000;width:200px}
+                  #s1{position:sticky;top:40px;height:50px;width:100px}
+                  #c2{height:70px;width:200px}
+                  #s2{position:sticky;top:40px;margin-bottom:10px;height:50px;width:100px}
+                  #c3{width:80px;height:100px}
+                  #s3{position:sticky;left:40px;margin-right:10px;width:60px;height:40px}
+                </style>
+                <div id=c1><div id=s1></div></div>
+                <div id=c2><div id=s2></div></div>
+                <div id=c3><div id=s3></div></div>""",
+                [
+                    ["div", 0, 0, 14720, 6400],
+                    ["div", 960, 2240, 6400, 3200],
+                    ["div", 0, 6400, 12800, 4480],
+                    ["div", 0, 6400, 6400, 3200],
+                    ["div", 0, 10880, 5120, 6400],
+                    ["div", 640, 10880, 3840, 2560],
+                ],
+                False,
+            ),
+            (
+                "viewport_bottom_and_cb_top_clamp",
+                DOCTYPE + """<style>
+                  body{margin:0}
+                  #c{height:900px;width:200px}
+                  #sp{height:700px}
+                  #s{position:sticky;bottom:30px;height:50px;width:100px}
+                </style><div id=c><div id=sp></div><div id=s></div></div>""",
+                [
+                    ["div", 0, 0, 12800, 57600],
+                    ["div", 0, 0, 12800, 44800],
+                    ["div", 0, 33280, 6400, 3200],
+                ],
+                False,
+            ),
+            (
+                "scroll_container_hidden_vs_clip_and_pct",
+                DOCTYPE + """<style>
+                  body{margin:0}
+                  #sc1{margin-top:20px;width:200px;height:200px;border:5px solid #000;padding:10px;overflow:hidden}
+                  #c1{height:400px}
+                  #s1{position:sticky;top:10%;width:50px;height:40px}
+                  #sc2{width:200px;height:200px;border:5px solid #000;padding:10px;overflow:hidden}
+                  #c2{height:400px}
+                  #sp2{height:250px}
+                  #s2{position:sticky;bottom:10%;width:50px;height:40px}
+                  #sc3{margin-top:20px;width:200px;height:200px;overflow:clip}
+                  #c3{height:400px}
+                  #s3{position:sticky;top:10px;width:50px;height:40px}
+                </style>
+                <div id=sc1><div id=c1><div id=s1></div></div></div>
+                <div id=sc2><div id=c2><div id=sp2></div><div id=s2></div></div></div>
+                <div id=sc3><div id=c3><div id=s3></div></div></div>""",
+                [
+                    ["div", 0, 1280, 14720, 14720],
+                    ["div", 960, 2240, 12800, 25600],
+                    ["div", 960, 3520, 3200, 2560],
+                    ["div", 0, 16000, 14720, 14720],
+                    ["div", 960, 16960, 12800, 25600],
+                    ["div", 960, 16960, 12800, 16000],
+                    ["div", 960, 25920, 3200, 2560],
+                    ["div", 0, 32000, 12800, 12800],
+                    ["div", 0, 32000, 12800, 25600],
+                    ["div", 0, 32000, 3200, 2560],
+                ],
+                False,
+            ),
+            (
+                "overconstrained_flex_grid_abspos_and_supports",
+                DOCTYPE + """<style>
+                  body{margin:0}
+                  #sc{width:200px;height:100px;overflow:hidden}
+                  #c{height:400px}
+                  #sp{height:200px}
+                  #s{position:sticky;top:40px;bottom:40px;width:50px;height:50px}
+                  #f{width:200px;height:100px;overflow:hidden}
+                  #fi{display:flex;width:500px;height:100px}
+                  #fsp{width:300px;height:40px;flex-shrink:0}
+                  #fs{position:sticky;right:20px;width:50px;height:40px;flex-shrink:0}
+                  #g{display:grid;grid-template-columns:100px 100px;width:200px;height:200px;align-items:start}
+                  @supports (position: sticky) {
+                    #gs{position:sticky;top:250px;left:20px;width:60px;height:40px}
+                  }
+                  #ga{position:absolute;top:5px;left:10px;width:20px;height:20px}
+                  #gsib{width:60px;height:40px}
+                </style>
+                <div id=sc><div id=c><div id=sp></div><div id=s></div></div></div>
+                <div id=f><div id=fi><div id=fsp></div><div id=fs></div></div></div>
+                <div id=g><div id=gs><div id=ga></div></div><div id=gsib></div></div>""",
+                [
+                    ["div", 0, 0, 12800, 6400],
+                    ["div", 0, 0, 12800, 25600],
+                    ["div", 0, 0, 12800, 12800],
+                    ["div", 0, 2560, 3200, 3200],
+                    ["div", 0, 6400, 12800, 6400],
+                    ["div", 0, 6400, 32000, 6400],
+                    ["div", 0, 6400, 19200, 2560],
+                    ["div", 8320, 6400, 3200, 2560],
+                    ["div", 0, 12800, 12800, 12800],
+                    ["div", 1280, 16000, 3840, 2560],
+                    ["div", 1920, 16320, 1280, 1280],
+                    ["div", 6400, 12800, 3840, 2560],
+                ],
+                True,
+            ),
+        ]
+        for name, source, expected, check_psi in cases:
+            with self.subTest(case=name, psi=False):
+                self.assertEqual(boxes(source, psi=False)[2:], expected)
+            if check_psi:
+                with self.subTest(case=name, psi=True):
+                    self.assertEqual(boxes(source, psi=True)[2:], expected)
+
+        for bad in (
+            DOCTYPE + "<div style='position:center'></div>",
+            DOCTYPE + "<div style='position:sticky relative'></div>",
+        ):
+            proc = run([ROOT / "build/chromatic", "boxes"], cwd=ROOT, input=bad.encode(), stdout=PIPE, timeout=10)
+            self.assertEqual((proc.returncode, proc.stdout), (65, b""))
 
 
 if __name__ == "__main__":
