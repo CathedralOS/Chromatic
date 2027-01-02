@@ -3,6 +3,7 @@ use subsystems/css/declarations.omg;
 use subsystems/css/filter.omg;
 use subsystems/css/size.omg;
 use subsystems/graphics/clip_paint.omg;
+use subsystems/graphics/blend_paint.omg;
 use subsystems/layout/blocks.omg;
 
 // Pure-Omega CSS Filter Effects Level 1 pixel filter engine.
@@ -1515,126 +1516,6 @@ machine run_ops(
     result
 }
 
-machine composite_row(
-    pixels: @mutable [u8],
-    backdrop: @[u8],
-    rgba: @[u8],
-    prep: @|clip_paint|::PreparedClip,
-    use_clip: bool8,
-    opacity: u32,
-    width: u64,
-    row_y: u64,
-    col_x: u64,
-    stop_x: u64
-)
-    requires col_x <= stop_x, stop_x <= width, width <= 4096, row_y < 4096, opacity <= 255, pixels.length == backdrop.length
-    terminates by stop_x - col_x
-    reaches none
-{
-    match col_x < stop_x {
-        false -> {},
-        true -> {
-            let pix_idx: u64 = row_y * width + col_x;
-            let rgb_off: u64 = pix_idx * 3;
-            let rgba_off: u64 = pix_idx * 4;
-            match rgb_off <= pixels.length && pixels.length - rgb_off >= 3 && rgba_off <= rgba.length && rgba.length - rgba_off >= 4 {
-                true -> {
-                    let pa: u32 = rgba[rgba_off + 3] as u32;
-                    match pa == 0u32 {
-                        true -> {},
-                        false -> {
-                            let cov: u32 = match use_clip {
-                                true -> |clip_paint|::pixel_coverage(prep, col_x, row_y) as u32,
-                                false -> 255u32
-                            };
-                            let layer_alpha: u32 = match {
-                                cov == 0u32 || opacity == 0u32 -> 0u32,
-                                cov == 255u32 -> opacity,
-                                opacity == 255u32 -> cov,
-                                _ -> (cov * opacity + 127u32) / 255u32
-                            };
-                            match layer_alpha == 0u32 {
-                                true -> {},
-                                false -> {
-                                    let pr: u32 = rgba[rgba_off] as u32;
-                                    let pg: u32 = rgba[rgba_off + 1] as u32;
-                                    let pb: u32 = rgba[rgba_off + 2] as u32;
-                                    let sr: u32 = match layer_alpha == 255u32 {
-                                        true -> pr,
-                                        false -> (pr * layer_alpha + 127u32) / 255u32
-                                    };
-                                    let sg: u32 = match layer_alpha == 255u32 {
-                                        true -> pg,
-                                        false -> (pg * layer_alpha + 127u32) / 255u32
-                                    };
-                                    let sb: u32 = match layer_alpha == 255u32 {
-                                        true -> pb,
-                                        false -> (pb * layer_alpha + 127u32) / 255u32
-                                    };
-                                    let sa: u32 = match layer_alpha == 255u32 {
-                                        true -> pa,
-                                        false -> (pa * layer_alpha + 127u32) / 255u32
-                                    };
-                                    let inv: u32 = 255u32 - sa;
-                                    let r_raw: u32 = sr + ((backdrop[rgb_off] as u32) * inv + 127u32) / 255u32;
-                                    let g_raw: u32 = sg + ((backdrop[rgb_off + 1] as u32) * inv + 127u32) / 255u32;
-                                    let b_raw: u32 = sb + ((backdrop[rgb_off + 2] as u32) * inv + 127u32) / 255u32;
-                                    pixels[rgb_off] = match r_raw > 255u32 {
-                                        true -> 255,
-                                        false -> r_raw as u8
-                                    };
-                                    pixels[rgb_off + 1] = match g_raw > 255u32 {
-                                        true -> 255,
-                                        false -> g_raw as u8
-                                    };
-                                    pixels[rgb_off + 2] = match b_raw > 255u32 {
-                                        true -> 255,
-                                        false -> b_raw as u8
-                                    };
-                                }
-                            };
-                        }
-                    };
-                },
-                false -> {}
-            };
-        }
-    };
-    transition col_x < stop_x {
-        false -> {},
-        true -> composite_row(pixels, backdrop, rgba, prep, use_clip, opacity, width, row_y, col_x + 1, stop_x)
-    }
-}
-
-machine composite_rows(
-    pixels: @mutable [u8],
-    backdrop: @[u8],
-    rgba: @[u8],
-    prep: @|clip_paint|::PreparedClip,
-    use_clip: bool8,
-    opacity: u32,
-    width: u64,
-    row_y: u64,
-    stop_y: u64,
-    min_x: u64,
-    max_x: u64
-)
-    requires row_y <= stop_y, stop_y <= 4096, min_x <= max_x, max_x <= width, width <= 4096, opacity <= 255, pixels.length == backdrop.length
-    terminates by stop_y - row_y
-    reaches none
-{
-    match row_y < stop_y {
-        false -> {},
-        true -> {
-            composite_row(pixels, backdrop, rgba, prep, use_clip, opacity, width, row_y, min_x, max_x);
-        }
-    };
-    transition row_y < stop_y {
-        false -> {},
-        true -> composite_rows(pixels, backdrop, rgba, prep, use_clip, opacity, width, row_y + 1, stop_y, min_x, max_x)
-    }
-}
-
 machine copy_bytes(
     src: @[u8],
     dst: @mutable [u8],
@@ -1656,13 +1537,13 @@ machine copy_bytes(
     }
 }
 
-// Recover premultiplied RGBA from (black_rgb, white_rgb), apply `style.filter`,
-// and composite onto `backdrop` (writing final RGB into `pixels`) with
-// `style.clip_path` and `style.opacity`.
-public machine apply_filtered_layer(
+// Recover premultiplied RGBA from (pixels=black_rgb, child_white=white_rgb),
+// apply `style.filter`, and composite onto opaque `backdrop` (writing final RGB
+// into `pixels`) with `style.clip_path`, `style.opacity`, and `style.mix_blend_mode`.
+public machine apply_filtered_layer_opaque(
     pixels: @mutable [u8],
+    child_white: @[u8],
     backdrop: @[u8],
-    black_rgb: @[u8],
     rgba_a: @mutable [u8],
     rgba_b: @mutable [u8],
     width: u64,
@@ -1678,14 +1559,14 @@ public machine apply_filtered_layer(
             let rgb_len: u64 = width * height * 3;
             let rgba_len: u64 = width * height * 4;
             match {
-                pixels.length != rgb_len || backdrop.length != rgb_len || black_rgb.length != rgb_len -> false,
+                pixels.length != rgb_len || child_white.length != rgb_len || backdrop.length != rgb_len -> false,
                 rgba_a.length != rgba_len || rgba_b.length != rgba_len -> false,
                 style.opacity == 0 -> {
                     copy_bytes(backdrop, pixels, 0);
                     true
                 },
                 _ -> {
-                    let init_bounds: Bounds = recover_rows(black_rgb, @pixels[..], rgba_a, width, height, 0, empty_bounds());
+                    let init_bounds: Bounds = recover_rows(@pixels[..], child_white, rgba_a, width, height, 0, empty_bounds());
                     let count: u64 = match style.filter.count > 8 {
                         true -> 8,
                         false -> style.filter.count as u64
@@ -1707,13 +1588,108 @@ public machine apply_filtered_layer(
                                     let max_y: u64 = min_u64(final_bounds.max_y, height);
                                     match min_x < max_x && min_y < max_y {
                                         true -> {
-                                            composite_rows(
+                                            |blend_paint|::composite_rgba_onto_opaque(
                                                 pixels,
                                                 backdrop,
                                                 @rgba_a[..],
                                                 @prep,
                                                 use_clip,
                                                 style.opacity as u32,
+                                                style.mix_blend_mode,
+                                                width,
+                                                min_y,
+                                                max_y,
+                                                min_x,
+                                                max_x
+                                            );
+                                        },
+                                        false -> {}
+                                    };
+                                    true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
+// Recover premultiplied RGBA from (pixels=black_rgb, white_slots[child_w_off..]),
+// apply `style.filter`, and composite onto an enclosing isolated dual-backdrop
+// parent (backdrop_black, white_slots[parent_w_off..]) with `style.clip_path`,
+// `style.opacity`, and `style.mix_blend_mode`.
+public machine apply_filtered_layer_dual(
+    pixels: @mutable [u8],
+    white_slots: @mutable [u8],
+    parent_w_off: u64,
+    child_w_off: u64,
+    backdrop_black: @[u8],
+    rgba_a: @mutable [u8],
+    rgba_b: @mutable [u8],
+    width: u64,
+    height: u64,
+    style: |declarations|::Style,
+    box: |blocks|::Box
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match width > 4096 || height > 4096 {
+        true -> false,
+        false -> {
+            let rgb_len: u64 = width * height * 3;
+            let rgba_len: u64 = width * height * 4;
+            match {
+                pixels.length != rgb_len || backdrop_black.length != rgb_len -> false,
+                parent_w_off > white_slots.length || white_slots.length - parent_w_off < rgb_len -> false,
+                child_w_off > white_slots.length || white_slots.length - child_w_off < rgb_len -> false,
+                rgba_a.length != rgba_len || rgba_b.length != rgba_len -> false,
+                style.opacity == 0 -> {
+                    copy_bytes(backdrop_black, pixels, 0);
+                    true
+                },
+                _ -> {
+                    let init_bounds: Bounds = recover_rows(
+                        @pixels[..],
+                        @white_slots[child_w_off..child_w_off + rgb_len],
+                        rgba_a,
+                        width,
+                        height,
+                        0,
+                        empty_bounds()
+                    );
+                    let count: u64 = match style.filter.count > 8 {
+                        true -> 8,
+                        false -> style.filter.count as u64
+                    };
+                    let filter_list: |filter|::FilterList = style.filter;
+                    let final_bounds: Bounds = run_ops(rgba_a, rgba_b, width, height, @filter_list, 0, count, init_bounds);
+                    copy_bytes(backdrop_black, pixels, 0);
+                    match !final_bounds.active {
+                        true -> true,
+                        false -> {
+                            let use_clip: bool8 = style.clip_path.active;
+                            let prep: |clip_paint|::PreparedClip = |clip_paint|::prepare_clip_path(style, box, width, height);
+                            match use_clip && prep.always_empty {
+                                true -> true,
+                                false -> {
+                                    let min_x: u64 = min_u64(final_bounds.min_x, width);
+                                    let max_x: u64 = min_u64(final_bounds.max_x, width);
+                                    let min_y: u64 = min_u64(final_bounds.min_y, height);
+                                    let max_y: u64 = min_u64(final_bounds.max_y, height);
+                                    match min_x < max_x && min_y < max_y {
+                                        true -> {
+                                            |blend_paint|::composite_rgba_onto_dual(
+                                                pixels,
+                                                @mutable white_slots[parent_w_off..parent_w_off + rgb_len],
+                                                backdrop_black,
+                                                @rgba_a[..],
+                                                @prep,
+                                                use_clip,
+                                                style.opacity as u32,
+                                                style.mix_blend_mode,
                                                 width,
                                                 min_y,
                                                 max_y,

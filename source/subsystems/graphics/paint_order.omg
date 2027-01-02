@@ -15,6 +15,8 @@ public data Kind [copy] {
     case Outline;
     case LayerBegin;
     case LayerEnd;
+    case RgbaLayerBegin;
+    case RgbaLayerEnd;
 }
 
 public data Step [copy] {
@@ -38,6 +40,8 @@ data Frame [copy] {
     is_sc: bool8;
     is_root: bool8;
     has_layer: bool8;
+    is_rgba_layer: bool8;
+    in_rgba: bool8;
     stage: u8;
     pool_start: u64;
     pool_len: u64;
@@ -96,7 +100,7 @@ machine creates_sc(
     let s: |declarations|::Style = styles[id].style;
     let has_z: bool8 = s.z_index in |declarations|::ZIndex::Integer;
     nodes[id].parent == 0 || (s.position in |declarations|::Position::Fixed) || ((is_positioned(s) || boxes[id].flex_item) && has_z) || s.opacity_sc
-        || s.transform.active || s.clip_path.active || s.filter.active
+        || s.transform.active || s.clip_path.active || s.filter.active || !(s.mix_blend_mode in |declarations|::BlendMode::Normal) || (s.isolation in |declarations|::Isolation::Isolate)
 }
 
 machine push_step(
@@ -233,6 +237,33 @@ machine collect_sc(
         _ -> collect_sc(nodes, styles, boxes, subtree_enter(nodes, boxes, cur, stop_root), stop_root, pool, top, remaining - 1)
     };
     total
+}
+
+// Return true if any visible participant inside stacking context `stop_root`
+// has a non-normal mix-blend-mode and therefore blends against `stop_root`'s
+// isolated group backdrop.
+machine sc_has_blend_participant(
+    nodes: @[|tree|::Node],
+    styles: @[|computed|::Row],
+    boxes: @[|blocks|::Box],
+    cur: u64,
+    stop_root: u64,
+    remaining: u64
+) -> bool8
+    requires nodes.length == styles.length, nodes.length == boxes.length
+    terminates by remaining
+    reaches none
+{
+    let found: bool8 = match {
+        cur == 0 || cur >= nodes.length || remaining == 0 -> false,
+        !boxes[cur].visible || styles[cur].style.opacity == 0 || boxes[cur].collapsed_transform ->
+            sc_has_blend_participant(nodes, styles, boxes, subtree_skip(nodes, boxes, cur, stop_root, nodes.length), stop_root, remaining - 1),
+        !(styles[cur].style.mix_blend_mode in |declarations|::BlendMode::Normal) -> true,
+        creates_sc(nodes, styles, boxes, cur) ->
+            sc_has_blend_participant(nodes, styles, boxes, subtree_skip(nodes, boxes, cur, stop_root, nodes.length), stop_root, remaining - 1),
+        _ -> sc_has_blend_participant(nodes, styles, boxes, subtree_enter(nodes, boxes, cur, stop_root), stop_root, remaining - 1)
+    };
+    found
 }
 
 // Stable insertion sort by z-index ascending (preserving DOM tree order on ties).
@@ -674,7 +705,18 @@ machine drive(
                     match !f.is_root && (opacity == 0 || boxes[f.id].collapsed_transform) {
                         true -> drive(nodes, styles, boxes, skip_bg_id, steps, count, frames, sp - 1, pool, pool_top, layer_depth, max_layer_depth, fuel - 1),
                         false -> {
-                            let needs_layer: bool8 = !f.is_root && (opacity < 255 || styles[f.id].style.clip_path.active || styles[f.id].style.filter.active);
+                            let has_blend_child: bool8 = f.is_sc && sc_has_blend_participant(
+                                nodes,
+                                styles,
+                                boxes,
+                                paint_first(nodes, boxes, f.id),
+                                f.id,
+                                nodes.length
+                            );
+                            let own_rgba: bool8 = styles[f.id].style.filter.active || !(styles[f.id].style.mix_blend_mode in |declarations|::BlendMode::Normal)
+                                || has_blend_child;
+                            let needs_layer: bool8 = !f.is_root && (own_rgba || opacity < 255 || styles[f.id].style.clip_path.active);
+                            let use_rgba: bool8 = needs_layer && (own_rgba || f.in_rgba);
                             match needs_layer && layer_depth >= MAX_LAYER_DEPTH {
                                 true -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
                                 false -> {
@@ -689,7 +731,13 @@ machine drive(
                                     let p0: Plan = match needs_layer {
                                         true -> {
                                             frames[f_idx].has_layer = true;
-                                            push_step(steps, count, next_max, f.id, Kind::LayerBegin)
+                                            frames[f_idx].is_rgba_layer = use_rgba;
+                                            frames[f_idx].in_rgba = f.in_rgba || use_rgba;
+                                            let begin_kind: Kind = match use_rgba {
+                                                true -> Kind::RgbaLayerBegin,
+                                                false -> Kind::LayerBegin
+                                            };
+                                            push_step(steps, count, next_max, f.id, begin_kind)
                                         },
                                         false -> Plan { ok: true, count: count, max_layer_depth: next_max }
                                     };
@@ -818,6 +866,8 @@ machine drive(
                                                                 is_sc: true,
                                                                 is_root: false,
                                                                 has_layer: false,
+                                                                is_rgba_layer: false,
+                                                                in_rgba: f.in_rgba,
                                                                 stage: 0,
                                                                 pool_start: 0,
                                                                 pool_len: 0,
@@ -944,6 +994,8 @@ machine drive(
                                                 is_sc: true,
                                                 is_root: false,
                                                 has_layer: false,
+                                                is_rgba_layer: false,
+                                                in_rgba: f.in_rgba,
                                                 stage: 0,
                                                 pool_start: 0,
                                                 pool_len: 0,
@@ -979,6 +1031,8 @@ machine drive(
                                         is_sc: false,
                                         is_root: false,
                                         has_layer: false,
+                                        is_rgba_layer: false,
+                                        in_rgba: f.in_rgba,
                                         stage: 0,
                                         pool_start: 0,
                                         pool_len: 0,
@@ -1035,7 +1089,11 @@ machine drive(
                                             match layer_depth == 0 {
                                                 true -> Plan { ok: false, count: count, max_layer_depth: max_layer_depth },
                                                 false -> {
-                                                    let p_end: Plan = push_step(steps, count, max_layer_depth, f.id, Kind::LayerEnd);
+                                                    let end_kind: Kind = match f.is_rgba_layer {
+                                                        true -> Kind::RgbaLayerEnd,
+                                                        false -> Kind::LayerEnd
+                                                    };
+                                                    let p_end: Plan = push_step(steps, count, max_layer_depth, f.id, end_kind);
                                                     match !p_end.ok {
                                                         true -> p_end,
                                                         false ->
@@ -1091,6 +1149,8 @@ machine drive(
                                                                 is_sc: true,
                                                                 is_root: false,
                                                                 has_layer: false,
+                                                                is_rgba_layer: false,
+                                                                in_rgba: f.in_rgba,
                                                                 stage: 0,
                                                                 pool_start: 0,
                                                                 pool_len: 0,
@@ -1183,13 +1243,18 @@ public machine build(
                 !boxes[root_id].visible -> Plan { ok: false, count: 0, max_layer_depth: 0 },
                 styles[root_id].style.opacity == 0 || boxes[root_id].collapsed_transform -> Plan { ok: true, count: 0, max_layer_depth: 0 },
                 _ -> {
-                    let root_has_layer: bool8 = styles[root_id].style.opacity < 255 || styles[root_id].style.clip_path.active || styles[root_id].style.filter.active;
+                    let root_needs_rgba: bool8 = styles[root_id].style.filter.active || !(styles[root_id].style.mix_blend_mode in |declarations|::BlendMode::Normal);
+                    let root_has_layer: bool8 = root_needs_rgba || styles[root_id].style.opacity < 255 || styles[root_id].style.clip_path.active;
                     let init_depth: u64 = match root_has_layer {
                         true -> 1,
                         false -> 0
                     };
+                    let root_begin_kind: Kind = match root_needs_rgba {
+                        true -> Kind::RgbaLayerBegin,
+                        false -> Kind::LayerBegin
+                    };
                     let p_layer: Plan = match root_has_layer {
-                        true -> push_step(steps, 0, init_depth, root_id, Kind::LayerBegin),
+                        true -> push_step(steps, 0, init_depth, root_id, root_begin_kind),
                         false -> Plan { ok: true, count: 0, max_layer_depth: 0 }
                     };
                     let root_bg: u32 = styles[root_id].style.background;
@@ -1223,6 +1288,8 @@ public machine build(
                                 is_sc: true,
                                 is_root: true,
                                 has_layer: root_has_layer,
+                                is_rgba_layer: root_needs_rgba,
+                                in_rgba: root_needs_rgba,
                                 stage: 0,
                                 pool_start: 0,
                                 pool_len: 0,
@@ -1253,40 +1320,7 @@ public machine build(
     result
 }
 
-// Find the index of the matching `LayerEnd` step for a `LayerBegin` at `start - 1`.
-// Returns `steps.length` if no matching `LayerEnd` is found.
-public machine find_layer_end(
-    steps: @[Step],
-    index: u64,
-    nesting: u64
-) -> u64
-    requires index <= steps.length
-    ensures index <= result, result <= steps.length
-    terminates by steps.length - index
-    reaches none
-{
-    let found: u64 = match index == steps.length {
-        true -> steps.length,
-        false ->
-            match steps[index].kind {
-                Kind::LayerBegin ->
-                    match nesting < MAX_LAYER_DEPTH {
-                        true -> find_layer_end(steps, index + 1, nesting + 1),
-                        false -> steps.length
-                    },
-                Kind::LayerEnd ->
-                    match nesting == 0 {
-                        true -> index,
-                        false -> find_layer_end(steps, index + 1, nesting - 1)
-                    },
-                _ -> find_layer_end(steps, index + 1, nesting)
-            }
-    };
-    found
-}
-
-machine scan_filter_depth(
-    styles: @[|computed|::Row],
+machine scan_rgba_depth(
     steps: @[Step],
     index: u64,
     current: u64,
@@ -1299,12 +1333,10 @@ machine scan_filter_depth(
 {
     let best: u64 = match index == steps.length {
         true -> peak,
-        false -> {
-            let step: Step = steps[index];
-            let has_filter: bool8 = step.id < styles.length && styles[step.id].style.filter.active;
-            match step.kind {
-                Kind::LayerBegin -> {
-                    let next_cur: u64 = match has_filter && current < MAX_LAYER_DEPTH {
+        false ->
+            match steps[index].kind {
+                Kind::RgbaLayerBegin -> {
+                    let next_cur: u64 = match current < MAX_LAYER_DEPTH {
                         true -> current + 1,
                         false -> current
                     };
@@ -1312,28 +1344,57 @@ machine scan_filter_depth(
                         true -> next_cur,
                         false -> peak
                     };
-                    scan_filter_depth(styles, steps, index + 1, next_cur, next_peak)
+                    scan_rgba_depth(steps, index + 1, next_cur, next_peak)
                 },
-                Kind::LayerEnd -> {
-                    let next_cur: u64 = match has_filter && current > 0 {
+                Kind::RgbaLayerEnd -> {
+                    let next_cur: u64 = match current > 0 {
                         true -> current - 1,
                         false -> current
                     };
-                    scan_filter_depth(styles, steps, index + 1, next_cur, peak)
+                    scan_rgba_depth(steps, index + 1, next_cur, peak)
                 },
-                _ -> scan_filter_depth(styles, steps, index + 1, current, peak)
+                _ -> scan_rgba_depth(steps, index + 1, current, peak)
             }
-        }
     };
     best
 }
 
-public machine max_filter_depth(
-    styles: @[|computed|::Row],
+public machine max_rgba_depth(
     steps: @[Step]
 ) -> u64
     ensures result <= MAX_LAYER_DEPTH
     reaches none
 {
-    scan_filter_depth(styles, steps, 0, 0, 0)
+    scan_rgba_depth(steps, 0, 0, 0)
+}
+
+machine scan_has_filter(
+    styles: @[|computed|::Row],
+    steps: @[Step],
+    index: u64
+) -> bool8
+    requires index <= steps.length
+    terminates by steps.length - index
+    reaches none
+{
+    let found: bool8 = match index == steps.length {
+        true -> false,
+        false -> {
+            let step: Step = steps[index];
+            match (step.kind in Kind::RgbaLayerBegin) && step.id < styles.length && styles[step.id].style.filter.active {
+                true -> true,
+                false -> scan_has_filter(styles, steps, index + 1)
+            }
+        }
+    };
+    found
+}
+
+public machine has_any_filter(
+    styles: @[|computed|::Row],
+    steps: @[Step]
+) -> bool8
+    reaches none
+{
+    scan_has_filter(styles, steps, 0)
 }

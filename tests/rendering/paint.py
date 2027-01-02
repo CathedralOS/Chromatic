@@ -2650,6 +2650,144 @@ class BackgroundTests(unittest.TestCase):
             self.assertEqual(refused.returncode, 65, msg=bad)
             self.assertEqual(refused.stdout, b"", msg=bad)
 
+    def test_mix_blend_mode_and_isolation(self):
+        """CSS Compositing and Blending Level 1: mix-blend-mode (16 modes) and isolation."""
+        def paint_rgb(html):
+            result = run(
+                [ROOT / "build/chromatic", "png"],
+                cwd=ROOT,
+                env={"PATH": ""},
+                input=(DOCTYPE + html).encode(),
+                stdout=PIPE,
+                timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, msg=html)
+            return decode(result.stdout, WIDTH, HEIGHT)
+
+        def px(pixels, x, y):
+            off = (y * WIDTH + x) * 3
+            return tuple(pixels[off:off + 3])
+
+        # 1. All 16 W3C Compositing 1 blend modes over rgb(220, 180, 60) with fg rgb(80, 160, 210)
+        modes = [
+            ("normal", (80, 160, 210)),
+            ("multiply", (69, 113, 49)),
+            ("screen", (231, 227, 221)),
+            ("overlay", (207, 199, 99)),
+            ("darken", (80, 160, 60)),
+            ("lighten", (220, 180, 210)),
+            ("color-dodge", (255, 255, 255)),
+            ("color-burn", (143, 135, 18)),
+            ("hard-light", (138, 199, 186)),
+            ("soft-light", (209, 189, 101)),
+            ("difference", (140, 20, 150)),
+            ("exclusion", (162, 114, 171)),
+            ("hue", (110, 199, 255)),
+            ("saturation", (212, 180, 82)),
+            ("color", (117, 197, 247)),
+            ("luminosity", (183, 143, 23)),
+        ]
+        cells = "".join(
+            f"<div style='position:absolute;left:{idx * 45}px;top:60px;width:40px;height:40px;"
+            f"background:rgb(80,160,210);mix-blend-mode:{mode}'></div>"
+            for idx, (mode, _) in enumerate(modes)
+        )
+        sheet = paint_rgb(
+            "<style>html,body{margin:0;padding:0;width:800px;height:600px;background:rgb(220,180,60)}</style>"
+            # Non-isolated wrapper vs isolation:isolate vs z-index:0 stacking context
+            "<div style='position:absolute;left:0px;top:0px;width:40px;height:40px'>"
+            "<div style='width:40px;height:40px;background:rgb(50,120,200);mix-blend-mode:difference'></div></div>"
+            "<div style='position:absolute;left:50px;top:0px;width:40px;height:40px;isolation:isolate'>"
+            "<div style='width:40px;height:40px;background:rgb(50,120,200);mix-blend-mode:difference'></div></div>"
+            "<div style='position:absolute;left:100px;top:0px;width:40px;height:40px;z-index:0'>"
+            "<div style='width:40px;height:40px;background:rgb(50,120,200);mix-blend-mode:difference'></div></div>"
+            # Semi-transparent isolated group + semi-transparent blended child
+            "<div style='position:absolute;left:150px;top:0px;width:40px;height:40px;isolation:isolate;background:rgba(255,0,0,0.5)'>"
+            "<div style='width:40px;height:40px;background:rgba(0,0,255,0.5);mix-blend-mode:multiply'></div></div>"
+            # mix-blend-mode + opacity, + filter, + clip-path
+            "<div style='position:absolute;left:200px;top:0px;width:40px;height:40px;background:rgb(50,120,200);mix-blend-mode:multiply;opacity:0.5'></div>"
+            "<div style='position:absolute;left:250px;top:0px;width:40px;height:40px;background:rgb(50,120,200);mix-blend-mode:difference;filter:invert(1)'></div>"
+            "<div style='position:absolute;left:300px;top:0px;width:40px;height:40px;background:rgb(50,120,200);mix-blend-mode:difference;clip-path:inset(10px)'></div>"
+            + cells
+        )
+        self.assertEqual(px(sheet, 700, 500), (220, 180, 60))
+        self.assertEqual(px(sheet, 20, 20), (170, 60, 140))
+        self.assertEqual(px(sheet, 70, 20), (50, 120, 200))
+        self.assertEqual(px(sheet, 120, 20), (50, 120, 200))
+        self.assertEqual(px(sheet, 170, 20), (118, 44, 79))
+        self.assertEqual(px(sheet, 220, 20), (131, 132, 53))
+        self.assertEqual(px(sheet, 270, 20), (15, 45, 5))
+        self.assertEqual(px(sheet, 320, 20), (170, 60, 140))
+        self.assertEqual(px(sheet, 302, 2), (220, 180, 60))
+        for idx, (mode, expected) in enumerate(modes):
+            self.assertEqual(px(sheet, idx * 45 + 20, 80), expected, msg=mode)
+
+        # 2. W3C color-dodge / color-burn boundary cases (Cb=0 -> 0; Cb=1 -> 1)
+        edge = paint_rgb(
+            "<style>body{margin:0;background:#fff}</style>"
+            "<div style='position:absolute;left:0px;top:0px;width:40px;height:40px;background:#000'></div>"
+            "<div style='position:absolute;left:0px;top:0px;width:40px;height:40px;background:#fff;mix-blend-mode:color-dodge'></div>"
+            "<div style='position:absolute;left:50px;top:0px;width:40px;height:40px;background:#fff'></div>"
+            "<div style='position:absolute;left:50px;top:0px;width:40px;height:40px;background:#000;mix-blend-mode:color-burn'></div>"
+            "<div style='position:absolute;left:100px;top:0px;width:40px;height:40px;background:#808080'></div>"
+            "<div style='position:absolute;left:100px;top:0px;width:40px;height:40px;background:#fff;mix-blend-mode:color-dodge'></div>"
+            "<div style='position:absolute;left:150px;top:0px;width:40px;height:40px;background:#808080'></div>"
+            "<div style='position:absolute;left:150px;top:0px;width:40px;height:40px;background:#000;mix-blend-mode:color-burn'></div>"
+        )
+        self.assertEqual(px(edge, 20, 20), (0, 0, 0))
+        self.assertEqual(px(edge, 70, 20), (255, 255, 255))
+        self.assertEqual(px(edge, 120, 20), (255, 255, 255))
+        self.assertEqual(px(edge, 170, 20), (0, 0, 0))
+
+        # 3. Root html blending against canvas, body canvas propagation, isolation stacking context, @supports & var()
+        root_img = paint_rgb(
+            "<style>html{background:#00f;mix-blend-mode:difference}body{margin:0}</style>"
+        )
+        self.assertEqual(px(root_img, 40, 40), (255, 255, 0))
+
+        body_prop = paint_rgb(
+            "<style>body{margin:0;width:200px;height:200px;background:#00f;mix-blend-mode:difference}</style>"
+            "<div style='width:100px;height:100px;background:#f00'></div>"
+        )
+        self.assertEqual(px(body_prop, 50, 50), (255, 0, 255))
+        self.assertEqual(px(body_prop, 150, 150), (0, 0, 255))
+
+        sc_img = paint_rgb(
+            "<style>"
+            "body{margin:0;background:#ff0;--bm:difference;--iso:isolate}"
+            "@supports (mix-blend-mode: multiply) and (isolation: isolate){"
+            ".wrap{position:relative;width:60px;height:60px;background:#0f0;isolation:var(--iso)}"
+            ".neg{position:absolute;top:0;left:0;width:40px;height:40px;background:#00f;z-index:-1}"
+            ".sup{width:40px;height:40px;background:#00f;mix-blend-mode:var(--bm)}"
+            "}"
+            "</style>"
+            "<div class=wrap><div class=neg></div></div>"
+            "<div class=sup></div>"
+        )
+        # Because .wrap creates a stacking context via isolation:isolate, z-index:-1 .neg paints ABOVE .wrap's #0f0 background
+        self.assertEqual(px(sc_img, 20, 20), (0, 0, 255))
+        # .sup blends blue over yellow body with difference -> white
+        self.assertEqual(px(sc_img, 20, 80), (255, 255, 255))
+
+        # 4. Fail-closed invalid mix-blend-mode / isolation declarations -> exit 65
+        for bad in [
+            "<div style='width:40px;height:40px;mix-blend-mode:none'></div>",
+            "<div style='width:40px;height:40px;mix-blend-mode:plus-lighter'></div>",
+            "<div style='width:40px;height:40px;mix-blend-mode:multiply screen'></div>",
+            "<div style='width:40px;height:40px;isolation:none'></div>",
+            "<div style='width:40px;height:40px;isolation:isolate auto'></div>",
+        ]:
+            refused = run(
+                [ROOT / "build/chromatic", "png"],
+                cwd=ROOT,
+                env={"PATH": ""},
+                input=(DOCTYPE + bad).encode(),
+                stdout=PIPE,
+                timeout=10,
+            )
+            self.assertEqual(refused.returncode, 65, msg=bad)
+            self.assertEqual(refused.stdout, b"", msg=bad)
+
 
 if __name__ == "__main__":
     unittest.main()

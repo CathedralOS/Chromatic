@@ -431,8 +431,25 @@ for `blur()` and `drop-shadow()`), and composites with `clip-path` and `opacity`
 negative amounts or blur radii, percentages in `blur()` or `drop-shadow()`,
 `inset` or 4th spread-radius lengths in `drop-shadow()`, unitless non-zero
 `hue-rotate()` angles, chains exceeding 8 filter functions, and non-unit scaled
-transforms with `filter` fail closed with exit 65. The `style` command still
-prints only colors and declaration status.
+transforms with `filter` fail closed with exit 65. CSS Compositing and Blending
+Level 1 `mix-blend-mode` (all 16 `<blend-mode>` values: `normal`, `multiply`,
+`screen`, `overlay`, `darken`, `lighten`, `color-dodge`, `color-burn`,
+`hard-light`, `soft-light`, `difference`, `exclusion`, `hue`, `saturation`,
+`color`, `luminosity`, plus `inherit`, `initial`, `unset`, `!important`, `var()`,
+and `@supports`) and `isolation` (`auto`, `isolate`, `inherit`, `initial`,
+`unset`, `!important`, `var()`, and `@supports`) are supported across
+declarations ([declarations.omg](../source/subsystems/css/declarations.omg)),
+stacking-context paint order ([paint_order.omg](../source/subsystems/graphics/paint_order.omg)),
+and single-pass dual-backdrop premultiplied-RGBA compositing
+([blend_paint.omg](../source/subsystems/graphics/blend_paint.omg),
+[filter_paint.omg](../source/subsystems/graphics/filter_paint.omg),
+[raster.omg](../source/subsystems/graphics/raster.omg)) in both the Ahem and
+Latin rasterizers. Any non-`normal` `mix-blend-mode` or `isolation: isolate`
+establishes a stacking context and isolated backdrop group (all stacking contexts
+with blended participants isolate their backdrop up to layer depth 8), composing
+with `filter`, `clip-path`, and `opacity`. Unknown or Level 2 blend modes (such
+as `plus-lighter`) and invalid `isolation` keywords fail closed with exit 65.
+The `style` command still prints only colors and declaration status.
 
 ### Compound selectors
 
