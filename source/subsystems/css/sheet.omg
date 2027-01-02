@@ -13,6 +13,13 @@ use subsystems/dom/tree.omg;
 use {system}/virtual_memory/dynamic_buffer.omg as buffer;
 use {system}/virtual_memory/virtual_memory.omg;
 
+// One enclosing style rule in a CSS Nesting Level 1 chain.
+public data Ancestor [copy] {
+    start: u64;
+    stop: u64;
+    max_spec: u64;
+}
+
 // Selector spans are absolute offsets in the immutable document bytes.
 // Rules are collected once in attached document order, before style
 // computation. A later style element can affect earlier siblings.
@@ -26,6 +33,9 @@ public data Rule [copy] {
     has_combinators: bool8;
     has_custom: bool8;
     has_var: bool8;
+    nest_depth: u8;
+    has_amp: bool8;
+    ancestors: [Ancestor; 8];
     values: |declarations|::Winners;
 }
 
@@ -45,25 +55,184 @@ public data MatchSummary [copy] {
 const MAX_RULES: u64 = 1024;
 const MAX_PARTS: u64 = 128;
 const MAX_MEDIA_DEPTH: u64 = 8;
+const MAX_NEST_DEPTH: u64 = 8;
+const MAX_BLOCK_DEPTH: u64 = 16;
+const MAX_MATCH_BUDGET: u64 = 65536;
 
 data Part [copy] {
     start: u64;
     stop: u64;
     link: |complex|::Link;
     specificity: u64;
+    implicit_amp: bool8;
+    has_amp: bool8;
 }
 
-// Split a stylesheet selector list into compounds linked by combinators,
-// validating each compound in stylesheet mode and checking component-wise
-// specificity limits across every complex selector. Returns 0 on failure.
-machine split_selector(
-    input: @[u8],
-    parts: @mutable [Part]
+data SplitResult [copy] {
+    count: u64;
+    max_spec: u64;
+}
+
+data SelectorCheck [copy] {
+    ok: bool8;
+    max_spec: u64;
+    has_combinators: bool8;
+    has_amp: bool8;
+}
+
+data BlockKind [copy] {
+    case AtRule;
+    case StyleRule;
+}
+
+data BlockFrame [copy] {
+    kind: BlockKind;
+    active: bool8;
+    layer_id: u16;
+    at_depth: u64;
+    style_depth: u64;
+}
+
+data StyleFrame [copy] {
+    start: u64;
+    stop: u64;
+    max_spec: u64;
+    has_combinators: bool8;
+    has_amp: bool8;
+}
+
+data ItemKind [copy] {
+    case Invalid;
+    case Decl(end: u64, next: u64, saw_escape: bool8);
+    case NestedRule(end: u64, body_start: u64);
+}
+
+data DeclBatch [copy] {
+    ok: bool8;
+    decl_stop: u64;
+    next_cursor: u64;
+}
+
+machine weight_from_packed(
+    packed: u64
+) -> |rank|::Weight
+    reaches none
+{
+    |rank|::Weight {
+        ids: packed / 65536,
+        classes: (packed / 256) % 256,
+        types: packed % 256
+    }
+}
+
+machine max_u64(
+    a: u64,
+    b: u64
 ) -> u64
     reaches none
 {
+    transition a >= b {
+        true -> a,
+        false -> b
+    }
+}
+
+// Scan for an unescaped, unquoted, unbracketed `&` nesting selector.
+// When `stop_at_comma` is true, stops at the next top-level `,`.
+machine scan_has_amp(
+    input: @[u8],
+    cursor: u64,
+    stop_at_comma: bool8,
+    paren_depth: u64,
+    in_bracket: bool8
+) -> bool8
+    requires cursor <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let result: bool8 = match {
+        cursor == input.length -> false,
+        input.length - cursor >= 2 && input[cursor] == 47 && input[cursor + 1] == 42 -> {
+            let after: u64 = |lex|::comment_end(input, cursor + 2);
+            match after > cursor && after <= input.length {
+                true -> scan_has_amp(input, after, stop_at_comma, paren_depth, in_bracket),
+                false -> false
+            }
+        },
+        input[cursor] == 92 -> {
+            let after: u64 = |escapes|::end(input, cursor, false);
+            match after > cursor && after <= input.length {
+                true -> scan_has_amp(input, after, stop_at_comma, paren_depth, in_bracket),
+                false -> false
+            }
+        },
+        in_bracket && (input[cursor] == 34 || input[cursor] == 39) -> {
+            let after: u64 = |lex|::quoted_end(input, cursor);
+            match after > cursor && after <= input.length {
+                true -> scan_has_amp(input, after, stop_at_comma, paren_depth, true),
+                false -> false
+            }
+        },
+        in_bracket ->
+            match input[cursor] == 93 {
+                true -> scan_has_amp(input, cursor + 1, stop_at_comma, paren_depth, false),
+                false -> scan_has_amp(input, cursor + 1, stop_at_comma, paren_depth, true)
+            },
+        stop_at_comma && paren_depth == 0 && input[cursor] == 44 -> false,
+        input[cursor] == 38 -> true,
+        input[cursor] == 91 -> scan_has_amp(input, cursor + 1, stop_at_comma, paren_depth, true),
+        input[cursor] == 40 ->
+            match paren_depth < 64 {
+                true -> scan_has_amp(input, cursor + 1, stop_at_comma, paren_depth + 1, false),
+                false -> false
+            },
+        input[cursor] == 41 && paren_depth > 0 -> scan_has_amp(input, cursor + 1, stop_at_comma, paren_depth - 1, false),
+        _ -> scan_has_amp(input, cursor + 1, stop_at_comma, paren_depth, false)
+    };
+    result
+}
+
+machine selector_item_has_amp(
+    input: @[u8],
+    start: u64
+) -> bool8
+    requires start <= input.length
+    reaches none
+{
+    scan_has_amp(input, start, true, 0, false)
+}
+
+machine selector_list_has_amp(
+    input: @[u8]
+) -> bool8
+    reaches none
+{
+    scan_has_amp(input, 0, false, 0, false)
+}
+
+machine compound_has_amp(
+    compound: @[u8]
+) -> bool8
+    reaches none
+{
+    scan_has_amp(compound, 0, false, 0, false)
+}
+
+// Split a stylesheet selector list into compounds linked by combinators,
+// validating each compound in stylesheet mode (with CSS Nesting `&` support)
+// and checking component-wise specificity limits across every complex selector.
+// Returns count == 0 on failure.
+machine split_selector_nested(
+    input: @[u8],
+    parts: @mutable [Part],
+    nested: bool8,
+    parent_spec: u64
+) -> SplitResult
+    ensures result.count <= parts.length
+    reaches none
+{
     mutable zero: |rank|::Weight;
-    split_at(input, parts, 0, 0, |complex|::Link::Start, zero)
+    split_at(input, parts, 0, 0, |complex|::Link::Start, zero, nested, parent_spec, 0, 1)
 }
 
 machine split_at(
@@ -72,43 +241,138 @@ machine split_at(
     cursor: u64,
     count: u64,
     link: |complex|::Link,
-    weight: |rank|::Weight
-) -> u64
-    requires cursor <= input.length
-    terminates by input.length - cursor
+    weight: |rank|::Weight,
+    nested: bool8,
+    parent_spec: u64,
+    max_spec: u64,
+    at_start: u64
+) -> SplitResult
+    requires cursor <= input.length, count <= parts.length, at_start <= 1
+    ensures result.count <= parts.length
+    terminates by parts.length - count
     reaches none
 {
+    let fail: SplitResult = SplitResult { count: 0, max_spec: 0 };
     let start: u64 = |lex|::trivia(input, cursor);
-    let result: u64 = match {
-        start < cursor || start >= input.length || count >= parts.length -> 0,
+    let result: SplitResult = match {
+        start < cursor || start >= input.length || count >= parts.length -> fail,
+        at_start == 1 && (input[start] == 62 || input[start] == 43 || input[start] == 126) ->
+            match nested {
+                false -> fail,
+                true -> {
+                    let next_link: |complex|::Link = match input[start] {
+                        62 -> |complex|::Link::Child,
+                        43 -> |complex|::Link::Adjacent,
+                        _ -> |complex|::Link::Subsequent
+                    };
+                    parts[count] = Part {
+                        start: 0,
+                        stop: 0,
+                        link: |complex|::Link::Start,
+                        specificity: parent_spec,
+                        implicit_amp: true,
+                        has_amp: false
+                    };
+                    let amp_weight: |rank|::Weight = weight_from_packed(parent_spec);
+                    let next_max: u64 = max_u64(max_spec, parent_spec);
+                    split_at(input, parts, start + 1, count + 1, next_link, amp_weight, nested, parent_spec, next_max, 0)
+                }
+            },
+        at_start == 1 && nested && !selector_item_has_amp(input, start) -> {
+            parts[count] = Part {
+                start: 0,
+                stop: 0,
+                link: |complex|::Link::Start,
+                specificity: parent_spec,
+                implicit_amp: true,
+                has_amp: false
+            };
+            let amp_weight: |rank|::Weight = weight_from_packed(parent_spec);
+            let next_max: u64 = max_u64(max_spec, parent_spec);
+            split_at(input, parts, start, count + 1, |complex|::Link::Descendant, amp_weight, nested, parent_spec, next_max, 0)
+        },
         _ -> {
             let stop: u64 = |lex|::compound_end(input, start);
             match {
-                stop <= start || stop > input.length -> 0,
+                stop <= start || stop > input.length -> fail,
                 _ -> {
-                    let compound_spec: u64 = |selectors|::compound_specificity(@input[start..stop]);
+                    let compound: @[u8] = @input[start..stop];
+                    let compound_spec: u64 = |selectors|::compound_specificity_nested(compound, parent_spec);
                     mutable total: |rank|::Weight = weight;
                     match {
-                        compound_spec == 0 || !|rank|::add(@mutable total, compound_spec - 1) -> 0,
-                        total.ids > 255 || total.classes > 255 || total.types > 255 -> 0,
+                        compound_spec == 0 || !|rank|::add(@mutable total, compound_spec - 1) -> fail,
+                        total.ids > 255 || total.classes > 255 || total.types > 255 -> fail,
                         _ -> {
                             let packed: u64 = total.ids * 65536 + total.classes * 256 + total.types;
-                            parts[count] = Part { start: start, stop: stop, link: link, specificity: packed };
+                            let next_max: u64 = max_u64(max_spec, packed);
+                            parts[count] = Part {
+                                start: start,
+                                stop: stop,
+                                link: link,
+                                specificity: packed,
+                                implicit_amp: false,
+                                has_amp: compound_has_amp(compound)
+                            };
                             let next: u64 = |lex|::trivia(input, stop);
                             mutable fresh: |rank|::Weight;
                             match {
-                                next < stop || next > input.length -> 0,
-                                next == input.length -> count + 1,
-                                input[next] == 44 -> split_at(input, parts, next + 1, count + 1, |complex|::Link::Start, fresh),
-                                input[next] == 62 -> split_at(input, parts, next + 1, count + 1, |complex|::Link::Child, total),
-                                input[next] == 43 -> split_at(input, parts, next + 1, count + 1, |complex|::Link::Adjacent, total),
-                                input[next] == 126 -> split_at(input, parts, next + 1, count + 1, |complex|::Link::Subsequent, total),
-                                next > stop -> split_at(input, parts, next, count + 1, |complex|::Link::Descendant, total),
-                                _ -> 0
+                                next < stop || next > input.length -> fail,
+                                next == input.length -> SplitResult { count: count + 1, max_spec: next_max },
+                                input[next] == 44 ->
+                                    split_at(input, parts, next + 1, count + 1, |complex|::Link::Start, fresh, nested, parent_spec, next_max, 1),
+                                input[next] == 62 ->
+                                    split_at(input, parts, next + 1, count + 1, |complex|::Link::Child, total, nested, parent_spec, next_max, 0),
+                                input[next] == 43 ->
+                                    split_at(input, parts, next + 1, count + 1, |complex|::Link::Adjacent, total, nested, parent_spec, next_max, 0),
+                                input[next] == 126 ->
+                                    split_at(input, parts, next + 1, count + 1, |complex|::Link::Subsequent, total, nested, parent_spec, next_max, 0),
+                                next > stop -> split_at(input, parts, next, count + 1, |complex|::Link::Descendant, total, nested, parent_spec, next_max, 0),
+                                _ -> fail
                             }
                         }
                     }
                 }
+            }
+        }
+    };
+    result
+}
+
+machine validate_selector(
+    selector: @[u8],
+    nested: bool8,
+    parent_spec: u64
+) -> SelectorCheck
+    reaches none
+{
+    let has_amp: bool8 = selector_list_has_amp(selector);
+    let has_combinators: bool8 = |lex|::relationships(selector, 0);
+    let result: SelectorCheck = match !nested && !has_combinators && !has_amp {
+        true -> {
+            let spec: u64 = |selectors|::compound_specificity(selector);
+            match spec == 0 {
+                true -> SelectorCheck {
+                        ok: false,
+                        max_spec: 0,
+                        has_combinators: false,
+                        has_amp: false
+                    },
+                false -> SelectorCheck {
+                        ok: true,
+                        max_spec: spec - 1,
+                        has_combinators: false,
+                        has_amp: false
+                    }
+            }
+        },
+        false -> {
+            mutable parts: [Part; MAX_PARTS];
+            let split: SplitResult = split_selector_nested(selector, @mutable parts[..], nested, parent_spec);
+            SelectorCheck {
+                ok: split.count != 0,
+                max_spec: split.max_spec,
+                has_combinators: has_combinators,
+                has_amp: has_amp
             }
         }
     };
@@ -157,6 +421,117 @@ machine delimiter(
             _ -> bytes.length
         }
     }
+}
+
+// Scan one item inside a style rule block starting at `start` (which is already
+// past trivia and not `;`, `}`, or `@`). Stops at top-level `;` or `}` (a
+// declaration) or `{` (a nested qualified rule).
+machine scan_style_item(
+    bytes: @[u8],
+    start: u64
+) -> ItemKind
+    requires start < bytes.length, bytes[start] != 125, bytes[start] != 59, bytes[start] != 64
+    reaches none
+{
+    scan_item_at(bytes, start, 0, false, false)
+}
+
+machine scan_item_at(
+    bytes: @[u8],
+    i: u64,
+    paren_depth: u64,
+    in_bracket: bool8,
+    saw_escape: bool8
+) -> ItemKind
+    requires i <= bytes.length
+    terminates by bytes.length - i
+    reaches none
+{
+    let result: ItemKind = match {
+        i == bytes.length -> ItemKind::Invalid,
+        bytes.length - i >= 2 && bytes[i] == 47 && bytes[i + 1] == 42 -> {
+            let after: u64 = |lex|::comment_end(bytes, i + 2);
+            match after > i && after <= bytes.length {
+                true -> scan_item_at(bytes, after, paren_depth, in_bracket, saw_escape),
+                false -> ItemKind::Invalid
+            }
+        },
+        bytes[i] == 34 || bytes[i] == 39 -> {
+            let after: u64 = |lex|::quoted_end(bytes, i);
+            match after > i && after <= bytes.length {
+                true -> scan_item_at(bytes, after, paren_depth, in_bracket, saw_escape),
+                false -> ItemKind::Invalid
+            }
+        },
+        bytes[i] == 92 -> {
+            let after: u64 = |escapes|::end(bytes, i, false);
+            match after > i && after <= bytes.length {
+                true -> scan_item_at(bytes, after, paren_depth, in_bracket, true),
+                false -> ItemKind::Invalid
+            }
+        },
+        in_bracket ->
+            match {
+                bytes[i] == 93 -> scan_item_at(bytes, i + 1, paren_depth, false, saw_escape),
+                bytes[i] == 123 || bytes[i] == 125 -> ItemKind::Invalid,
+                _ -> scan_item_at(bytes, i + 1, paren_depth, true, saw_escape)
+            },
+        paren_depth > 0 ->
+            match {
+                bytes[i] == 40 ->
+                    match paren_depth >= 64 {
+                        true -> ItemKind::Invalid,
+                        false -> scan_item_at(bytes, i + 1, paren_depth + 1, false, saw_escape)
+                    },
+                bytes[i] == 41 -> scan_item_at(bytes, i + 1, paren_depth - 1, false, saw_escape),
+                bytes[i] == 91 -> scan_item_at(bytes, i + 1, paren_depth, true, saw_escape),
+                bytes[i] == 123 || bytes[i] == 125 -> ItemKind::Invalid,
+                _ -> scan_item_at(bytes, i + 1, paren_depth, false, saw_escape)
+            },
+        bytes[i] == 59 -> ItemKind::Decl { end: i, next: i + 1, saw_escape: saw_escape },
+        bytes[i] == 125 -> ItemKind::Decl { end: i, next: i, saw_escape: saw_escape },
+        bytes[i] == 123 -> ItemKind::NestedRule { end: i, body_start: i + 1 },
+        bytes[i] == 64 || bytes[i] == 41 || bytes[i] == 93 -> ItemKind::Invalid,
+        bytes[i] == 40 -> scan_item_at(bytes, i + 1, 1, false, saw_escape),
+        bytes[i] == 91 -> scan_item_at(bytes, i + 1, 0, true, saw_escape),
+        _ -> scan_item_at(bytes, i + 1, 0, false, saw_escape)
+    };
+    result
+}
+
+// Batch consecutive declarations inside a style rule into a single slice before
+// the next nested rule, nested at-rule, or closing `}`.
+machine scan_decl_batch(
+    bytes: @[u8],
+    cur_end: u64,
+    cursor: u64
+) -> DeclBatch
+    requires cur_end <= cursor, cursor <= bytes.length
+    ensures result.decl_stop <= bytes.length, cursor <= result.next_cursor, result.next_cursor <= bytes.length
+    terminates by bytes.length - cursor
+    reaches none
+{
+    let p: u64 = |syntax|::skip(bytes, cursor);
+    let result: DeclBatch = match {
+        p < cursor || p >= bytes.length -> DeclBatch { ok: false, decl_stop: cur_end, next_cursor: cursor },
+        bytes[p] == 125 || bytes[p] == 64 -> DeclBatch { ok: true, decl_stop: cur_end, next_cursor: p },
+        bytes[p] == 59 -> scan_decl_batch(bytes, cur_end, p + 1),
+        _ ->
+            match scan_style_item(bytes, p) {
+                ItemKind::Invalid -> DeclBatch { ok: false, decl_stop: cur_end, next_cursor: cursor },
+                ItemKind::NestedRule { end as _, body_start as _ } -> DeclBatch { ok: true, decl_stop: cur_end, next_cursor: p },
+                ItemKind::Decl { end, next, saw_escape } ->
+                    match saw_escape || end > next || next > bytes.length || next <= p {
+                        true ->
+                            match !saw_escape && end == next && next >= p && next < bytes.length && bytes[next] == 125 {
+                                true -> DeclBatch { ok: true, decl_stop: end, next_cursor: next },
+                                false -> DeclBatch { ok: false, decl_stop: cur_end, next_cursor: cursor }
+                            },
+                        false -> scan_decl_batch(bytes, end, next)
+                    }
+            }
+    };
+    result
 }
 
 // Scan an @media prelude up to '{', skipping comments and rejecting strings, escapes, ';', '@', or '}'.
@@ -380,6 +755,66 @@ machine is_layer_at_rule(
     ok
 }
 
+machine copy_ancestors(
+    src: @[StyleFrame],
+    dst: @mutable [Ancestor; 8],
+    count: u64,
+    index: u64
+)
+    requires count <= 8, count <= src.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let more: bool8 = index < count;
+    match more {
+        true -> {
+            let frame: StyleFrame = src[index];
+            dst[index] = Ancestor {
+                start: frame.start,
+                stop: frame.stop,
+                max_spec: frame.max_spec
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_ancestors(src, dst, count, index + 1),
+        false -> {}
+    }
+}
+
+machine build_rule(
+    style_stack: @[StyleFrame],
+    style_depth: u64,
+    decl_start: u64,
+    decl_stop: u64,
+    layer_id: u16,
+    values: |declarations|::Winners
+) -> Rule
+    requires style_depth > 0, style_depth <= 9, style_depth <= style_stack.length
+    reaches none
+{
+    let current: StyleFrame = style_stack[style_depth - 1];
+    let nest_count: u64 = style_depth - 1;
+    mutable ancestors: [Ancestor; 8];
+    copy_ancestors(style_stack, @mutable ancestors, nest_count, 0);
+    Rule {
+        start: current.start,
+        stop: current.stop,
+        decl_start: decl_start,
+        decl_stop: decl_stop,
+        layer_id: layer_id,
+        layer_rank: |layers|::UNLAYERED_RANK,
+        has_combinators: current.has_combinators,
+        has_custom: values.has_custom,
+        has_var: values.has_var,
+        nest_depth: nest_count as u8,
+        has_amp: current.has_amp,
+        ancestors: ancestors,
+        values: values
+    }
+}
+
 machine stamp_layer_ranks(
     rules: @mutable [Rule],
     layer_tree: @|layers|::Tree,
@@ -402,6 +837,28 @@ machine stamp_layer_ranks(
     }
 }
 
+machine run_parse(
+    bytes: @[u8],
+    rules: @mutable |buffer|::DynamicBuffer<Rule>,
+    env: |media|::Environment,
+    layer_tree: @mutable |layers|::Tree,
+    start: u64
+) -> i32
+    requires start <= bytes.length
+    reaches |virtual_memory|::OsPageMemory
+{
+    mutable blocks: [BlockFrame; 17];
+    blocks[0] = BlockFrame {
+        kind: BlockKind::AtRule,
+        active: true,
+        layer_id: 0,
+        at_depth: 0,
+        style_depth: 0
+    };
+    mutable style_stack: [StyleFrame; 9];
+    parse(bytes, rules, env, layer_tree, @mutable blocks[..], @mutable style_stack[..], start, 0)
+}
+
 machine text_content(
     text: |tree|::Node,
     bytes: @[u8],
@@ -414,11 +871,7 @@ machine text_content(
     let code: i32 = match {
         !(text.kind in |tree|::Kind::Text) -> 65,
         text.start > text.stop || text.stop > bytes.length -> 70,
-        _ -> {
-            let prefix: @[u8] = @bytes[..text.stop];
-            mutable layer_stack: [u16; 9];
-            parse(prefix, rules, env, layer_tree, @mutable layer_stack[..], text.start, 0, 1)
-        }
+        _ -> run_parse(@bytes[..text.stop], rules, env, layer_tree, text.start)
     };
     code
 }
@@ -428,27 +881,34 @@ machine parse(
     rules: @mutable |buffer|::DynamicBuffer<Rule>,
     env: |media|::Environment,
     layer_tree: @mutable |layers|::Tree,
-    layer_stack: @mutable [u16],
+    blocks: @mutable [BlockFrame],
+    style_stack: @mutable [StyleFrame],
     i: u64,
-    depth: u64,
-    active_mask: u64
+    block_depth: u64
 ) -> i32
-    requires i <= bytes.length, depth <= MAX_MEDIA_DEPTH, layer_stack.length == MAX_MEDIA_DEPTH + 1
+    requires i <= bytes.length, block_depth <= MAX_BLOCK_DEPTH,
+    blocks.length == MAX_BLOCK_DEPTH + 1, style_stack.length == MAX_NEST_DEPTH + 1
     terminates by bytes.length - i
     reaches |virtual_memory|::OsPageMemory
 {
     let start: u64 = |syntax|::skip(bytes, i);
-    let active: bool8 = ((active_mask >> depth) & 1) != 0;
+    let cur: BlockFrame = blocks[block_depth];
     let code: i32 = match {
+        cur.style_depth > MAX_NEST_DEPTH + 1 || cur.at_depth > MAX_MEDIA_DEPTH -> 65,
         start == bytes.length ->
-            match depth == 0 {
+            match block_depth == 0 {
                 true -> 0,
                 false -> 65
             },
         bytes[start] == 125 ->
-            match depth == 0 {
+            match block_depth == 0 {
                 true -> 65,
-                false -> parse(bytes, rules, env, layer_tree, layer_stack, start + 1, depth - 1, active_mask)
+                false -> parse(bytes, rules, env, layer_tree, blocks, style_stack, start + 1, block_depth - 1)
+            },
+        bytes[start] == 59 ->
+            match cur.style_depth > 0 {
+                true -> parse(bytes, rules, env, layer_tree, blocks, style_stack, start + 1, block_depth),
+                false -> 65
             },
         bytes[start] == 64 -> {
             let name_start: u64 = start + 1;
@@ -458,20 +918,20 @@ machine parse(
                 is_media_at_rule(at_name) -> {
                     let open: u64 = media_prelude_end(bytes, name_end);
                     match {
-                        depth >= MAX_MEDIA_DEPTH || open >= bytes.length || bytes[open] != 123 -> 65,
+                        cur.at_depth >= MAX_MEDIA_DEPTH || block_depth >= MAX_BLOCK_DEPTH || open >= bytes.length || bytes[open] != 123 -> 65,
                         _ ->
                             match |media|::evaluate(@bytes[name_end..open], env) {
                                 |media|::Outcome::Invalid -> 65,
                                 |media|::Outcome::Unsupported -> 65,
                                 |media|::Outcome::Match { matched } -> {
-                                    let next_depth: u64 = depth + 1;
-                                    let bit: u64 = 1u64 << next_depth;
-                                    let next_mask: u64 = match active && matched {
-                                        true -> active_mask | bit,
-                                        false -> active_mask & (~bit)
+                                    blocks[block_depth + 1] = BlockFrame {
+                                        kind: BlockKind::AtRule,
+                                        active: cur.active && matched,
+                                        layer_id: cur.layer_id,
+                                        at_depth: cur.at_depth + 1,
+                                        style_depth: cur.style_depth
                                     };
-                                    layer_stack[next_depth] = layer_stack[depth];
-                                    parse(bytes, rules, env, layer_tree, layer_stack, open + 1, next_depth, next_mask)
+                                    parse(bytes, rules, env, layer_tree, blocks, style_stack, open + 1, block_depth + 1)
                                 }
                             }
                     }
@@ -487,24 +947,24 @@ machine parse(
                                 |supports|::Outcome::Match { matched } ->
                                     match matched {
                                         true ->
-                                            match depth >= MAX_MEDIA_DEPTH {
+                                            match cur.at_depth >= MAX_MEDIA_DEPTH || block_depth >= MAX_BLOCK_DEPTH {
                                                 true -> 65,
                                                 false -> {
-                                                    let next_depth: u64 = depth + 1;
-                                                    let bit: u64 = 1u64 << next_depth;
-                                                    let next_mask: u64 = match active {
-                                                        true -> active_mask | bit,
-                                                        false -> active_mask & (~bit)
+                                                    blocks[block_depth + 1] = BlockFrame {
+                                                        kind: BlockKind::AtRule,
+                                                        active: cur.active,
+                                                        layer_id: cur.layer_id,
+                                                        at_depth: cur.at_depth + 1,
+                                                        style_depth: cur.style_depth
                                                     };
-                                                    layer_stack[next_depth] = layer_stack[depth];
-                                                    parse(bytes, rules, env, layer_tree, layer_stack, open + 1, next_depth, next_mask)
+                                                    parse(bytes, rules, env, layer_tree, blocks, style_stack, open + 1, block_depth + 1)
                                                 }
                                             },
                                         false -> {
                                             let close: u64 = skip_supports_block(bytes, open + 1, 1);
                                             match close >= bytes.length {
                                                 true -> 65,
-                                                false -> parse(bytes, rules, env, layer_tree, layer_stack, close + 1, depth, active_mask)
+                                                false -> parse(bytes, rules, env, layer_tree, blocks, style_stack, close + 1, block_depth)
                                             }
                                         }
                                     }
@@ -516,26 +976,30 @@ machine parse(
                     match {
                         end >= bytes.length -> 65,
                         bytes[end] == 59 ->
-                            match |layers|::register_statement(layer_tree, layer_stack[depth], @bytes[name_end..end], active) {
-                                false -> 65,
-                                true -> parse(bytes, rules, env, layer_tree, layer_stack, end + 1, depth, active_mask)
+                            match cur.style_depth > 0 {
+                                true -> 65,
+                                false ->
+                                    match |layers|::register_statement(layer_tree, cur.layer_id, @bytes[name_end..end], cur.active) {
+                                        false -> 65,
+                                        true -> parse(bytes, rules, env, layer_tree, blocks, style_stack, end + 1, block_depth)
+                                    }
                             },
                         bytes[end] == 123 ->
-                            match depth >= MAX_MEDIA_DEPTH {
+                            match cur.at_depth >= MAX_MEDIA_DEPTH || block_depth >= MAX_BLOCK_DEPTH {
                                 true -> 65,
                                 false -> {
-                                    let reg: |layers|::BlockResult = |layers|::register_block(layer_tree, layer_stack[depth], @bytes[name_end..end], active);
+                                    let reg: |layers|::BlockResult = |layers|::register_block(layer_tree, cur.layer_id, @bytes[name_end..end], cur.active);
                                     match !reg.ok {
                                         true -> 65,
                                         false -> {
-                                            let next_depth: u64 = depth + 1;
-                                            let bit: u64 = 1u64 << next_depth;
-                                            let next_mask: u64 = match active {
-                                                true -> active_mask | bit,
-                                                false -> active_mask & (~bit)
+                                            blocks[block_depth + 1] = BlockFrame {
+                                                kind: BlockKind::AtRule,
+                                                active: cur.active,
+                                                layer_id: reg.layer_id,
+                                                at_depth: cur.at_depth + 1,
+                                                style_depth: cur.style_depth
                                             };
-                                            layer_stack[next_depth] = reg.layer_id;
-                                            parse(bytes, rules, env, layer_tree, layer_stack, end + 1, next_depth, next_mask)
+                                            parse(bytes, rules, env, layer_tree, blocks, style_stack, end + 1, block_depth + 1)
                                         }
                                     }
                                 }
@@ -546,52 +1010,98 @@ machine parse(
                 _ -> 65
             }
         },
-        _ -> {
+        cur.style_depth == 0 -> {
             let stop: u64 = delimiter(bytes, start, true);
             match {
-                stop == bytes.length || bytes[stop] != 123 || (active && rules.length >= MAX_RULES) -> 65,
+                stop == bytes.length || bytes[stop] != 123 || block_depth >= MAX_BLOCK_DEPTH -> 65,
                 _ -> {
-                    let selector: @[u8] = @bytes[start..stop];
-                    let has_combinators: bool8 = |lex|::relationships(selector, 0);
-                    let valid: bool8 = match has_combinators {
-                        false -> |selectors|::match_list_root(selector, "html", "", true) != 0,
-                        true -> {
-                            mutable parts: [Part; MAX_PARTS];
-                            split_selector(selector, @mutable parts[..]) != 0
-                        }
-                    };
-                    match valid {
+                    let check: SelectorCheck = validate_selector(@bytes[start..stop], false, 0);
+                    match check.ok {
                         false -> 65,
                         true -> {
-                            let end: u64 = delimiter(bytes, stop + 1, false);
-                            match {
-                                end == bytes.length || bytes[end] != 125 -> 65,
-                                _ -> {
-                                    let values: |declarations|::Winners = |declarations|::parse(@bytes[stop + 1..end]);
-                                    let rule: Rule = Rule {
+                            style_stack[0] = StyleFrame {
+                                start: start,
+                                stop: stop,
+                                max_spec: check.max_spec,
+                                has_combinators: check.has_combinators,
+                                has_amp: check.has_amp
+                            };
+                            blocks[block_depth + 1] = BlockFrame {
+                                kind: BlockKind::StyleRule,
+                                active: cur.active,
+                                layer_id: cur.layer_id,
+                                at_depth: cur.at_depth,
+                                style_depth: 1
+                            };
+                            parse(bytes, rules, env, layer_tree, blocks, style_stack, stop + 1, block_depth + 1)
+                        }
+                    }
+                }
+            }
+        },
+        _ ->
+            match scan_style_item(bytes, start) {
+                ItemKind::Invalid -> 65,
+                ItemKind::NestedRule { end, body_start } ->
+                    match {
+                        end <= start || end > bytes.length || body_start <= start || body_start > bytes.length -> 65,
+                        cur.style_depth > MAX_NEST_DEPTH || block_depth >= MAX_BLOCK_DEPTH -> 65,
+                        _ -> {
+                            let parent_spec: u64 = style_stack[cur.style_depth - 1].max_spec;
+                            let check: SelectorCheck = validate_selector(@bytes[start..end], true, parent_spec);
+                            match check.ok {
+                                false -> 65,
+                                true -> {
+                                    style_stack[cur.style_depth] = StyleFrame {
                                         start: start,
-                                        stop: stop,
-                                        decl_start: stop + 1,
-                                        decl_stop: end,
-                                        layer_id: layer_stack[depth],
-                                        layer_rank: |layers|::UNLAYERED_RANK,
-                                        has_combinators: has_combinators,
-                                        has_custom: values.has_custom,
-                                        has_var: values.has_var,
-                                        values: values
+                                        stop: end,
+                                        max_spec: check.max_spec,
+                                        has_combinators: check.has_combinators,
+                                        has_amp: check.has_amp
                                     };
+                                    blocks[block_depth + 1] = BlockFrame {
+                                        kind: BlockKind::StyleRule,
+                                        active: cur.active,
+                                        layer_id: cur.layer_id,
+                                        at_depth: cur.at_depth,
+                                        style_depth: cur.style_depth + 1
+                                    };
+                                    parse(bytes, rules, env, layer_tree, blocks, style_stack, body_start, block_depth + 1)
+                                }
+                            }
+                        }
+                    },
+                ItemKind::Decl { end, next, saw_escape } ->
+                    match {
+                        saw_escape || end <= start || end > next || next > bytes.length -> 65,
+                        _ -> {
+                            let batch: DeclBatch = scan_decl_batch(bytes, end, next);
+                            match {
+                                !batch.ok || batch.decl_stop < start || batch.decl_stop > bytes.length || batch.next_cursor <= start -> 65,
+                                _ -> {
+                                    let values: |declarations|::Winners = |declarations|::parse(@bytes[start..batch.decl_stop]);
                                     match {
                                         values.rejected -> 65,
-                                        active && !|buffer|::push_in_place::<Rule>(rules, rule) -> 71,
-                                        _ -> parse(bytes, rules, env, layer_tree, layer_stack, end + 1, depth, active_mask)
+                                        cur.active && rules.length >= MAX_RULES -> 65,
+                                        _ -> {
+                                            let pushed: bool8 = match cur.active {
+                                                false -> true,
+                                                true -> {
+                                                    let rule: Rule = build_rule(@style_stack[..], cur.style_depth, start, batch.decl_stop, cur.layer_id, values);
+                                                    |buffer|::push_in_place::<Rule>(rules, rule)
+                                                }
+                                            };
+                                            match pushed {
+                                                false -> 71,
+                                                true -> parse(bytes, rules, env, layer_tree, blocks, style_stack, batch.next_cursor, block_depth)
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                }
             }
-        }
     };
     code
 }
@@ -651,10 +1161,7 @@ machine external(
 {
     let code: i32 = match row.start > row.stop || row.stop > bytes.length {
         true -> 65,
-        false -> {
-            mutable layer_stack: [u16; 9];
-            parse(@bytes[..row.stop], rules, env, layer_tree, @mutable layer_stack[..], row.start, 0, 1)
-        }
+        false -> run_parse(@bytes[..row.stop], rules, env, layer_tree, row.start)
     };
     code
 }
@@ -741,16 +1248,46 @@ public machine collect(
     collect_in_viewport(linked, store, rules, |media|::screen_viewport())
 }
 
-data Run [copy] {
-    case Hit(left: u64, remaining: u64);
-    case Miss;
-    case Invalid;
+data MatchPhase [copy] {
+    case InitLevel;
+    case NextComplex;
+    case StartChain;
+    case StartRow;
+    case StartAdj;
+    case EvalPart;
+    case ResumeImplicitAmp;
+    case ResumeCompoundAmp;
 }
 
-data Chain [copy] {
-    case Hit(parent: u64, remaining: u64);
-    case Miss;
-    case Invalid;
+data MatchFrame [copy] {
+    level: u64;
+    sel_start: u64;
+    sel_stop: u64;
+    parent_spec: u64;
+    parts_base: u64;
+    parts_count: u64;
+    target_id: u64;
+    best: u64;
+    complex_start: u64;
+    complex_stop: u64;
+    path_id: u64;
+    path_anchored: bool8;
+    path_stop: u64;
+    path_visits: u64;
+    chain_id: u64;
+    chain_stop: u64;
+    row_id: u64;
+    row_anchored: bool8;
+    row_stop: u64;
+    row_visits: u64;
+    adj_id: u64;
+    adj_stop: u64;
+    phase: MatchPhase;
+}
+
+data StepAction [copy] {
+    case Continue(depth: u64, child_score: u64);
+    case Done(score: u64);
 }
 
 machine match_compound(
@@ -776,148 +1313,6 @@ machine match_compound(
     result
 }
 
-machine adjacent(
-    nodes: @[|tree|::Node],
-    bytes: @[u8],
-    selector: @[u8],
-    parts: @[Part],
-    id: u64
-) -> Run
-    terminates by parts.length
-    reaches none
-{
-    let result: Run = match {
-        id == 0 -> Run::Miss,
-        parts.length == 0 || id >= nodes.length -> Run::Invalid,
-        _ -> {
-            let last: u64 = parts.length - 1;
-            let part: Part = parts[last];
-            match {
-                part.start >= part.stop || part.stop > selector.length -> Run::Invalid,
-                _ -> {
-                    let hit: u64 = match_compound(nodes, bytes, @selector[part.start..part.stop], id);
-                    match {
-                        hit == 0 -> Run::Invalid,
-                        hit == 1 -> Run::Miss,
-                        part.link in |complex|::Link::Adjacent -> {
-                            let prev: |traversal|::Position = |traversal|::previous_element(nodes, id);
-                            match prev.failed {
-                                true -> Run::Invalid,
-                                false -> adjacent(nodes, bytes, selector, @parts[..last], prev.index)
-                            }
-                        },
-                        _ -> Run::Hit { left: id, remaining: last }
-                    }
-                }
-            }
-        }
-    };
-    result
-}
-
-machine row(
-    nodes: @[|tree|::Node],
-    bytes: @[u8],
-    selector: @[u8],
-    parts: @[Part],
-    id: u64,
-    anchored: bool8,
-    visits: u64
-) -> Run
-    terminates by visits
-    reaches none
-{
-    let result: Run = match {
-        id == 0 -> Run::Miss,
-        visits == 0 || id >= nodes.length || parts.length == 0 -> Run::Invalid,
-        _ ->
-            match adjacent(nodes, bytes, selector, parts, id) {
-                Run::Invalid -> Run::Invalid,
-                Run::Miss ->
-                    match anchored {
-                        true -> Run::Miss,
-                        false -> {
-                            let prev: |traversal|::Position = |traversal|::previous_element(nodes, id);
-                            match prev.failed {
-                                true -> Run::Invalid,
-                                false -> row(nodes, bytes, selector, parts, prev.index, false, visits - 1)
-                            }
-                        }
-                    },
-                Run::Hit { left, remaining } ->
-                    match {
-                        remaining >= parts.length -> Run::Invalid,
-                        !(parts[remaining].link in |complex|::Link::Subsequent) -> Run::Hit { left: left, remaining: remaining },
-                        _ -> {
-                            let prev: |traversal|::Position = |traversal|::previous_element(nodes, left);
-                            match prev.failed {
-                                true -> Run::Invalid,
-                                false -> row(nodes, bytes, selector, @parts[..remaining], prev.index, false, visits - 1)
-                            }
-                        }
-                    }
-            }
-    };
-    result
-}
-
-machine chain(
-    nodes: @[|tree|::Node],
-    bytes: @[u8],
-    selector: @[u8],
-    parts: @[Part],
-    id: u64
-) -> Chain
-    terminates by parts.length
-    reaches none
-{
-    let result: Chain = match row(nodes, bytes, selector, parts, id, true, nodes.length) {
-        Run::Miss -> Chain::Miss,
-        Run::Invalid -> Chain::Invalid,
-        Run::Hit { left, remaining } ->
-            match {
-                remaining >= parts.length || left >= nodes.length -> Chain::Invalid,
-                parts[remaining].link in |complex|::Link::Child -> chain(nodes, bytes, selector, @parts[..remaining], nodes[left].parent),
-                _ -> Chain::Hit { parent: nodes[left].parent, remaining: remaining }
-            }
-    };
-    result
-}
-
-machine path(
-    nodes: @[|tree|::Node],
-    bytes: @[u8],
-    selector: @[u8],
-    parts: @[Part],
-    id: u64,
-    anchored: bool8,
-    visits: u64
-) -> u64
-    terminates by visits
-    reaches none
-{
-    let result: u64 = match {
-        parts.length == 0 -> 2,
-        id == 0 -> 1,
-        visits == 0 || id >= nodes.length -> 0,
-        _ ->
-            match chain(nodes, bytes, selector, parts, id) {
-                Chain::Invalid -> 0,
-                Chain::Miss ->
-                    match anchored {
-                        true -> 1,
-                        false -> path(nodes, bytes, selector, parts, nodes[id].parent, false, visits - 1)
-                    },
-                Chain::Hit { parent, remaining } ->
-                    match {
-                        remaining >= parts.length -> 0,
-                        _ -> path(nodes, bytes, selector, @parts[..remaining], parent, false, visits - 1)
-                    }
-            }
-    };
-    result
-}
-
 machine first(
     parts: @[Part],
     i: u64
@@ -931,54 +1326,607 @@ machine first(
     }
 }
 
-machine best_complex(
-    nodes: @[|tree|::Node],
+machine make_frame(
+    rule: @Rule,
     bytes: @[u8],
-    selector: @[u8],
-    parts: @[Part],
-    id: u64,
-    best: u64
-) -> u64
-    terminates by parts.length
+    level: u64,
+    stack_depth: u64,
+    target_id: u64
+) -> MatchFrame
+    requires level <= MAX_NEST_DEPTH, stack_depth <= MAX_NEST_DEPTH
     reaches none
 {
-    let result: u64 = match {
-        parts.length == 0 -> best,
+    let rule_depth: u64 = rule.nest_depth as u64;
+    let sel_start: u64 = match {
+        level == rule_depth -> rule.start,
+        level < 8 -> rule.ancestors[level].start,
+        _ -> bytes.length
+    };
+    let sel_stop: u64 = match {
+        level == rule_depth -> rule.stop,
+        level < 8 -> rule.ancestors[level].stop,
+        _ -> 0
+    };
+    let parent_spec: u64 = match level == 0 {
+        true -> 0,
+        false -> rule.ancestors[level - 1].max_spec
+    };
+    MatchFrame {
+        level: level,
+        sel_start: sel_start,
+        sel_stop: sel_stop,
+        parent_spec: parent_spec,
+        parts_base: stack_depth * MAX_PARTS,
+        parts_count: 0,
+        target_id: target_id,
+        best: 1,
+        complex_start: 0,
+        complex_stop: 0,
+        path_id: 0,
+        path_anchored: true,
+        path_stop: 0,
+        path_visits: 0,
+        chain_id: 0,
+        chain_stop: 0,
+        row_id: 0,
+        row_anchored: true,
+        row_stop: 0,
+        row_visits: 0,
+        adj_id: 0,
+        adj_stop: 0,
+        phase: MatchPhase::InitLevel
+    }
+}
+
+machine apply_part_hit(
+    nodes: @[|tree|::Node],
+    parts_pool: @[Part],
+    frame: @mutable MatchFrame,
+    hit: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        hit == 0 -> false,
+        hit == 1 ->
+            match frame.row_anchored {
+                true ->
+                    match frame.path_anchored {
+                        true -> {
+                            frame.complex_stop = frame.complex_start;
+                            frame.phase = MatchPhase::NextComplex;
+                            true
+                        },
+                        false ->
+                            match frame.path_id >= nodes.length || frame.path_visits == 0 {
+                                true -> false,
+                                false -> {
+                                    frame.path_id = nodes[frame.path_id].parent;
+                                    frame.path_visits = frame.path_visits - 1;
+                                    frame.phase = MatchPhase::StartChain;
+                                    true
+                                }
+                            }
+                    },
+                false ->
+                    match frame.row_id >= nodes.length || frame.row_visits == 0 {
+                        true -> false,
+                        false -> {
+                            let prev: |traversal|::Position = |traversal|::previous_element(nodes, frame.row_id);
+                            match prev.failed {
+                                true -> false,
+                                false -> {
+                                    frame.row_id = prev.index;
+                                    frame.row_visits = frame.row_visits - 1;
+                                    frame.phase = MatchPhase::StartAdj;
+                                    true
+                                }
+                            }
+                        }
+                    }
+            },
+        frame.adj_stop == 0 || frame.adj_stop > frame.parts_count || frame.adj_id >= nodes.length -> false,
         _ -> {
-            let start: u64 = first(parts, parts.length - 1);
-            let spec: u64 = parts[parts.length - 1].specificity;
-            match {
-                start >= parts.length || !(parts[start].link in |complex|::Link::Start) || spec > 16777215 -> 0,
-                spec + 2 <= best -> best_complex(nodes, bytes, selector, @parts[..start], id, best),
-                _ -> {
-                    let hit: u64 = path(nodes, bytes, selector, @parts[start..], id, true, nodes.length);
-                    match hit {
-                        0 -> 0,
-                        1 -> best_complex(nodes, bytes, selector, @parts[..start], id, best),
-                        _ -> best_complex(nodes, bytes, selector, @parts[..start], id, spec + 2)
+            let last: u64 = frame.adj_stop - 1;
+            match frame.parts_base > parts_pool.length || last >= parts_pool.length - frame.parts_base {
+                true -> false,
+                false -> {
+                    let link: |complex|::Link = parts_pool[frame.parts_base + last].link;
+                    match link {
+                        |complex|::Link::Adjacent -> {
+                            let prev: |traversal|::Position = |traversal|::previous_element(nodes, frame.adj_id);
+                            match prev.failed || last <= frame.complex_start {
+                                true -> false,
+                                false -> {
+                                    frame.adj_id = prev.index;
+                                    frame.adj_stop = last;
+                                    frame.phase = MatchPhase::EvalPart;
+                                    true
+                                }
+                            }
+                        },
+                        |complex|::Link::Subsequent -> {
+                            let prev: |traversal|::Position = |traversal|::previous_element(nodes, frame.adj_id);
+                            match prev.failed || frame.row_visits == 0 {
+                                true -> false,
+                                false -> {
+                                    frame.row_id = prev.index;
+                                    frame.row_stop = last;
+                                    frame.row_anchored = false;
+                                    frame.row_visits = frame.row_visits - 1;
+                                    frame.phase = MatchPhase::StartAdj;
+                                    true
+                                }
+                            }
+                        },
+                        |complex|::Link::Child -> {
+                            frame.chain_id = nodes[frame.adj_id].parent;
+                            frame.chain_stop = last;
+                            frame.phase = MatchPhase::StartRow;
+                            true
+                        },
+                        _ ->
+                            match frame.path_visits == 0 {
+                                true -> false,
+                                false -> {
+                                    frame.path_id = nodes[frame.adj_id].parent;
+                                    frame.path_stop = last;
+                                    frame.path_anchored = false;
+                                    frame.path_visits = frame.path_visits - 1;
+                                    frame.phase = MatchPhase::StartChain;
+                                    true
+                                }
+                            }
                     }
                 }
             }
         }
     };
+    ok
+}
+
+machine step_init_level(
+    bytes: @[u8],
+    rule: @Rule,
+    frames: @mutable [MatchFrame; 9],
+    parts_pool: @mutable [Part; 1152],
+    depth: u64
+) -> StepAction
+    requires depth <= MAX_NEST_DEPTH
+    reaches none
+{
+    mutable cur: MatchFrame = frames[depth];
+    let rule_depth: u64 = rule.nest_depth as u64;
+    let action: StepAction = match {
+        cur.level > rule_depth || cur.sel_start > cur.sel_stop || cur.sel_stop > bytes.length -> StepAction::Done { score: 0 },
+        cur.parts_base > parts_pool.length || MAX_PARTS > parts_pool.length - cur.parts_base -> StepAction::Done { score: 0 },
+        _ -> {
+            let selector: @[u8] = @bytes[cur.sel_start..cur.sel_stop];
+            let split: SplitResult = split_selector_nested(
+                selector,
+                @mutable parts_pool[cur.parts_base..cur.parts_base + MAX_PARTS],
+                cur.level > 0,
+                cur.parent_spec
+            );
+            match split.count == 0 || split.count > MAX_PARTS {
+                true -> StepAction::Done { score: 0 },
+                false -> {
+                    cur.parts_count = split.count;
+                    cur.complex_stop = split.count;
+                    cur.best = 1;
+                    cur.phase = MatchPhase::NextComplex;
+                    frames[depth] = cur;
+                    StepAction::Continue { depth: depth, child_score: 0 }
+                }
+            }
+        }
+    };
+    action
+}
+
+machine step_next_complex(
+    nodes: @[|tree|::Node],
+    frames: @mutable [MatchFrame; 9],
+    parts_pool: @[Part],
+    depth: u64
+) -> StepAction
+    requires depth <= MAX_NEST_DEPTH
+    reaches none
+{
+    mutable cur: MatchFrame = frames[depth];
+    let action: StepAction = match cur.complex_stop == 0 {
+        true ->
+            match depth == 0 {
+                true -> StepAction::Done { score: cur.best },
+                false -> StepAction::Continue { depth: depth - 1, child_score: cur.best }
+            },
+        false ->
+            match cur.complex_stop > cur.parts_count || cur.parts_base > parts_pool.length || cur.parts_count > parts_pool.length - cur.parts_base {
+                true -> StepAction::Done { score: 0 },
+                false -> {
+                    let level_parts: @[Part] = @parts_pool[cur.parts_base..cur.parts_base + cur.complex_stop];
+                    let start: u64 = first(level_parts, cur.complex_stop - 1);
+                    let spec: u64 = level_parts[cur.complex_stop - 1].specificity;
+                    match {
+                        start >= cur.complex_stop || !(level_parts[start].link in |complex|::Link::Start) || spec > 16777215 -> StepAction::Done { score: 0 },
+                        spec + 2 <= cur.best -> {
+                            cur.complex_stop = start;
+                            frames[depth] = cur;
+                            StepAction::Continue { depth: depth, child_score: 0 }
+                        },
+                        _ -> {
+                            cur.complex_start = start;
+                            cur.path_id = cur.target_id;
+                            cur.path_anchored = true;
+                            cur.path_stop = cur.complex_stop;
+                            cur.path_visits = nodes.length;
+                            cur.phase = MatchPhase::StartChain;
+                            frames[depth] = cur;
+                            StepAction::Continue { depth: depth, child_score: 0 }
+                        }
+                    }
+                }
+            }
+    };
+    action
+}
+
+machine step_start_chain(
+    nodes: @[|tree|::Node],
+    frames: @mutable [MatchFrame; 9],
+    parts_pool: @[Part],
+    depth: u64
+) -> StepAction
+    requires depth <= MAX_NEST_DEPTH
+    reaches none
+{
+    mutable cur: MatchFrame = frames[depth];
+    let action: StepAction = match {
+        cur.path_stop == cur.complex_start ->
+            match cur.complex_stop == 0 || cur.complex_stop > cur.parts_count || cur.parts_base > parts_pool.length || cur.complex_stop > parts_pool.length - cur.parts_base {
+                true -> StepAction::Done { score: 0 },
+                false -> {
+                    let spec: u64 = parts_pool[cur.parts_base + cur.complex_stop - 1].specificity;
+                    match spec > 16777215 {
+                        true -> StepAction::Done { score: 0 },
+                        false -> {
+                            cur.best = spec + 2;
+                            cur.complex_stop = cur.complex_start;
+                            cur.phase = MatchPhase::NextComplex;
+                            frames[depth] = cur;
+                            StepAction::Continue { depth: depth, child_score: 0 }
+                        }
+                    }
+                }
+            },
+        cur.path_id == 0 -> {
+            cur.complex_stop = cur.complex_start;
+            cur.phase = MatchPhase::NextComplex;
+            frames[depth] = cur;
+            StepAction::Continue { depth: depth, child_score: 0 }
+        },
+        cur.path_visits == 0 || cur.path_id >= nodes.length -> StepAction::Done { score: 0 },
+        _ -> {
+            cur.chain_id = cur.path_id;
+            cur.chain_stop = cur.path_stop;
+            cur.phase = MatchPhase::StartRow;
+            frames[depth] = cur;
+            StepAction::Continue { depth: depth, child_score: 0 }
+        }
+    };
+    action
+}
+
+machine step_start_adj(
+    nodes: @[|tree|::Node],
+    frames: @mutable [MatchFrame; 9],
+    depth: u64
+) -> StepAction
+    requires depth <= MAX_NEST_DEPTH
+    reaches none
+{
+    mutable cur: MatchFrame = frames[depth];
+    let action: StepAction = match {
+        cur.row_id == 0 ->
+            match cur.path_anchored {
+                true -> {
+                    cur.complex_stop = cur.complex_start;
+                    cur.phase = MatchPhase::NextComplex;
+                    frames[depth] = cur;
+                    StepAction::Continue { depth: depth, child_score: 0 }
+                },
+                false ->
+                    match cur.path_id >= nodes.length || cur.path_visits == 0 {
+                        true -> StepAction::Done { score: 0 },
+                        false -> {
+                            cur.path_id = nodes[cur.path_id].parent;
+                            cur.path_visits = cur.path_visits - 1;
+                            cur.phase = MatchPhase::StartChain;
+                            frames[depth] = cur;
+                            StepAction::Continue { depth: depth, child_score: 0 }
+                        }
+                    }
+            },
+        cur.row_visits == 0 || cur.row_id >= nodes.length || cur.row_stop <= cur.complex_start -> StepAction::Done { score: 0 },
+        _ -> {
+            cur.adj_id = cur.row_id;
+            cur.adj_stop = cur.row_stop;
+            cur.phase = MatchPhase::EvalPart;
+            frames[depth] = cur;
+            StepAction::Continue { depth: depth, child_score: 0 }
+        }
+    };
+    action
+}
+
+machine step_eval_part(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rule: @Rule,
+    frames: @mutable [MatchFrame; 9],
+    parts_pool: @[Part],
+    depth: u64
+) -> StepAction
+    requires depth <= MAX_NEST_DEPTH
+    reaches none
+{
+    mutable cur: MatchFrame = frames[depth];
+    let action: StepAction = match {
+        cur.adj_id == 0 ->
+            match apply_part_hit(nodes, parts_pool, @mutable cur, 1) {
+                false -> StepAction::Done { score: 0 },
+                true -> {
+                    frames[depth] = cur;
+                    StepAction::Continue { depth: depth, child_score: 0 }
+                }
+            },
+        cur.adj_id >= nodes.length || cur.adj_stop <= cur.complex_start || cur.adj_stop > cur.parts_count -> StepAction::Done { score: 0 },
+        cur.parts_base > parts_pool.length || cur.adj_stop > parts_pool.length - cur.parts_base -> StepAction::Done { score: 0 },
+        cur.sel_start > cur.sel_stop || cur.sel_stop > bytes.length -> StepAction::Done { score: 0 },
+        _ -> {
+            let node: |tree|::Node = nodes[cur.adj_id];
+            let part: Part = parts_pool[cur.parts_base + cur.adj_stop - 1];
+            match {
+                !(node.kind in |tree|::Kind::Element) || !(node.space in |tree|::Space::Html) ->
+                    match apply_part_hit(nodes, parts_pool, @mutable cur, 1) {
+                        false -> StepAction::Done { score: 0 },
+                        true -> {
+                            frames[depth] = cur;
+                            StepAction::Continue { depth: depth, child_score: 0 }
+                        }
+                    },
+                node.start > node.name_end || node.name_end >= node.stop || node.stop > bytes.length -> StepAction::Done { score: 0 },
+                part.implicit_amp ->
+                    match cur.level == 0 || cur.level > MAX_NEST_DEPTH || depth >= MAX_NEST_DEPTH {
+                        true -> StepAction::Done { score: 0 },
+                        false -> {
+                            cur.phase = MatchPhase::ResumeImplicitAmp;
+                            frames[depth] = cur;
+                            frames[depth + 1] = make_frame(rule, bytes, cur.level - 1, depth + 1, cur.adj_id);
+                            StepAction::Continue { depth: depth + 1, child_score: 0 }
+                        }
+                    },
+                part.start >= part.stop || part.stop > cur.sel_stop - cur.sel_start -> StepAction::Done { score: 0 },
+                !part.has_amp -> {
+                    let hit: u64 = |selectors|::match_list_root(
+                        @bytes[cur.sel_start + part.start..cur.sel_start + part.stop],
+                        @bytes[node.start..node.name_end],
+                        @bytes[node.name_end + 1..node.stop],
+                        node.parent == 0
+                    );
+                    match apply_part_hit(nodes, parts_pool, @mutable cur, hit) {
+                        false -> StepAction::Done { score: 0 },
+                        true -> {
+                            frames[depth] = cur;
+                            StepAction::Continue { depth: depth, child_score: 0 }
+                        }
+                    }
+                },
+                cur.level == 0 -> {
+                    let hit: u64 = |selectors|::match_list_nested(
+                        @bytes[cur.sel_start + part.start..cur.sel_start + part.stop],
+                        @bytes[node.start..node.name_end],
+                        @bytes[node.name_end + 1..node.stop],
+                        node.parent == 0,
+                        node.parent == 0,
+                        0
+                    );
+                    match apply_part_hit(nodes, parts_pool, @mutable cur, hit) {
+                        false -> StepAction::Done { score: 0 },
+                        true -> {
+                            frames[depth] = cur;
+                            StepAction::Continue { depth: depth, child_score: 0 }
+                        }
+                    }
+                },
+                cur.level > MAX_NEST_DEPTH || depth >= MAX_NEST_DEPTH -> StepAction::Done { score: 0 },
+                _ -> {
+                    cur.phase = MatchPhase::ResumeCompoundAmp;
+                    frames[depth] = cur;
+                    frames[depth + 1] = make_frame(rule, bytes, cur.level - 1, depth + 1, cur.adj_id);
+                    StepAction::Continue { depth: depth + 1, child_score: 0 }
+                }
+            }
+        }
+    };
+    action
+}
+
+machine step_resume_compound(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    frames: @mutable [MatchFrame; 9],
+    parts_pool: @[Part],
+    depth: u64,
+    child_score: u64
+) -> StepAction
+    requires depth <= MAX_NEST_DEPTH
+    reaches none
+{
+    mutable cur: MatchFrame = frames[depth];
+    let action: StepAction = match {
+        child_score == 0 -> StepAction::Done { score: 0 },
+        cur.adj_id >= nodes.length || cur.adj_stop == 0 || cur.adj_stop > cur.parts_count -> StepAction::Done { score: 0 },
+        cur.parts_base > parts_pool.length || cur.adj_stop > parts_pool.length - cur.parts_base -> StepAction::Done { score: 0 },
+        cur.sel_start > cur.sel_stop || cur.sel_stop > bytes.length -> StepAction::Done { score: 0 },
+        _ -> {
+            let node: |tree|::Node = nodes[cur.adj_id];
+            let part: Part = parts_pool[cur.parts_base + cur.adj_stop - 1];
+            match {
+                node.start > node.name_end || node.name_end >= node.stop || node.stop > bytes.length -> StepAction::Done { score: 0 },
+                part.start >= part.stop || part.stop > cur.sel_stop - cur.sel_start -> StepAction::Done { score: 0 },
+                _ -> {
+                    let hit: u64 = |selectors|::match_list_nested(
+                        @bytes[cur.sel_start + part.start..cur.sel_start + part.stop],
+                        @bytes[node.start..node.name_end],
+                        @bytes[node.name_end + 1..node.stop],
+                        node.parent == 0,
+                        child_score >= 2,
+                        cur.parent_spec
+                    );
+                    match apply_part_hit(nodes, parts_pool, @mutable cur, hit) {
+                        false -> StepAction::Done { score: 0 },
+                        true -> {
+                            frames[depth] = cur;
+                            StepAction::Continue { depth: depth, child_score: 0 }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    action
+}
+
+machine eval_step(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rule: @Rule,
+    frames: @mutable [MatchFrame; 9],
+    parts_pool: @mutable [Part; 1152],
+    depth: u64,
+    child_score: u64
+) -> StepAction
+    requires depth <= MAX_NEST_DEPTH
+    reaches none
+{
+    let phase: MatchPhase = frames[depth].phase;
+    let action: StepAction = match phase {
+        MatchPhase::InitLevel -> step_init_level(bytes, rule, frames, parts_pool, depth),
+        MatchPhase::NextComplex -> step_next_complex(nodes, frames, @parts_pool[..], depth),
+        MatchPhase::StartChain -> step_start_chain(nodes, frames, @parts_pool[..], depth),
+        MatchPhase::StartRow -> {
+            frames[depth].row_id = frames[depth].chain_id;
+            frames[depth].row_anchored = true;
+            frames[depth].row_stop = frames[depth].chain_stop;
+            frames[depth].row_visits = nodes.length;
+            frames[depth].phase = MatchPhase::StartAdj;
+            StepAction::Continue { depth: depth, child_score: 0 }
+        },
+        MatchPhase::StartAdj -> step_start_adj(nodes, frames, depth),
+        MatchPhase::EvalPart -> step_eval_part(nodes, bytes, rule, frames, @parts_pool[..], depth),
+        MatchPhase::ResumeImplicitAmp -> {
+            mutable cur: MatchFrame = frames[depth];
+            match apply_part_hit(nodes, @parts_pool[..], @mutable cur, child_score) {
+                false -> StepAction::Done { score: 0 },
+                true -> {
+                    frames[depth] = cur;
+                    StepAction::Continue { depth: depth, child_score: 0 }
+                }
+            }
+        },
+        MatchPhase::ResumeCompoundAmp -> step_resume_compound(nodes, bytes, frames, @parts_pool[..], depth, child_score)
+    };
+    action
+}
+
+machine run_match_stack(
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    rule: @Rule,
+    frames: @mutable [MatchFrame; 9],
+    parts_pool: @mutable [Part; 1152],
+    depth: u64,
+    child_score: u64,
+    budget: u64
+) -> u64
+    requires depth <= MAX_NEST_DEPTH
+    terminates by budget
+    reaches none
+{
+    let result: u64 = match budget == 0 {
+        true -> 0,
+        false ->
+            match eval_step(nodes, bytes, rule, frames, parts_pool, depth, child_score) {
+                StepAction::Done { score } -> score,
+                StepAction::Continue { depth as next_depth, child_score as next_score } ->
+                    match next_depth <= MAX_NEST_DEPTH {
+                        true -> run_match_stack(nodes, bytes, rule, frames, parts_pool, next_depth, next_score, budget - 1),
+                        false -> 0
+                    }
+            }
+    };
     result
 }
 
-machine match_complex(
+public data MatchScratch {
+    frames: [MatchFrame; 9];
+    parts_pool: [Part; 1152];
+}
+
+machine match_rule(
     nodes: @[|tree|::Node],
     bytes: @[u8],
-    selector: @[u8],
+    rule: @Rule,
+    scratch: @mutable MatchScratch,
     id: u64
 ) -> u64
     reaches none
 {
-    mutable parts: [Part; MAX_PARTS];
-    let count: u64 = split_selector(selector, @mutable parts[..]);
-    let result: u64 = match count == 0 || count > parts.length {
-        true -> 0,
-        false -> best_complex(nodes, bytes, selector, @parts[..count], id, 1)
+    let depth: u64 = rule.nest_depth as u64;
+    let result: u64 = match {
+        depth > MAX_NEST_DEPTH || rule.start > rule.stop || rule.stop > bytes.length -> 0,
+        depth == 0 && !rule.has_combinators && !rule.has_amp -> match_compound(nodes, bytes, @bytes[rule.start..rule.stop], id),
+        _ -> {
+            scratch.frames[0] = make_frame(rule, bytes, depth, 0, id);
+            run_match_stack(nodes, bytes, rule, @mutable scratch.frames, @mutable scratch.parts_pool, 0, 0, MAX_MATCH_BUDGET)
+        }
     };
     result
+}
+
+machine apply_with_scratch(
+    rules: @[Rule],
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    id: u64,
+    winners: @mutable |declarations|::Winners,
+    scratch: @mutable MatchScratch,
+    i: u64
+) -> bool8
+    requires i <= rules.length
+    terminates by rules.length - i
+    reaches none
+{
+    let ok: bool8 = match i == rules.length {
+        true -> true,
+        false -> {
+            let score: u64 = match_rule(nodes, bytes, @rules[i], scratch, id);
+            match score >= 2 {
+                true -> {
+                    let norm: u64 = |layers|::normal_priority(rules[i].layer_rank, score - 2);
+                    let imp: u64 = |layers|::important_priority(rules[i].layer_rank, score - 2);
+                    |declarations|::cascade_layered(winners, rules[i].values, norm, imp);
+                },
+                false -> {}
+            };
+            match score == 0 {
+                true -> false,
+                false -> apply_with_scratch(rules, nodes, bytes, id, winners, scratch, i + 1)
+            }
+        }
+    };
+    ok
 }
 
 public machine apply(
@@ -990,47 +1938,20 @@ public machine apply(
     i: u64
 ) -> bool8
     requires i <= rules.length
-    terminates by rules.length - i
     reaches none
 {
-    let ok: bool8 = match i == rules.length {
-        true -> true,
-        false -> {
-            let rule: Rule = rules[i];
-            match {
-                rule.start > rule.stop || rule.stop > bytes.length -> false,
-                _ -> {
-                    let selector: @[u8] = @bytes[rule.start..rule.stop];
-                    let score: u64 = match rule.has_combinators {
-                        false -> match_compound(nodes, bytes, selector, id),
-                        true -> match_complex(nodes, bytes, selector, id)
-                    };
-                    match score >= 2 {
-                        true -> {
-                            let norm: u64 = |layers|::normal_priority(rule.layer_rank, score - 2);
-                            let imp: u64 = |layers|::important_priority(rule.layer_rank, score - 2);
-                            |declarations|::cascade_layered(winners, rule.values, norm, imp);
-                        },
-                        false -> {}
-                    };
-                    match score == 0 {
-                        true -> false,
-                        false -> apply(rules, nodes, bytes, id, winners, i + 1)
-                    }
-                }
-            }
-        }
-    };
-    ok
+    mutable scratch: MatchScratch;
+    apply_with_scratch(rules, nodes, bytes, id, winners, @mutable scratch, i)
 }
 
-public machine apply_tracking(
+public machine apply_tracking_with_scratch(
     rules: @[Rule],
     nodes: @[|tree|::Node],
     bytes: @[u8],
     id: u64,
     winners: @mutable |declarations|::Winners,
     matches: @mutable [Match],
+    scratch: @mutable MatchScratch,
     rule_index: u64,
     match_count: u64,
     has_custom: bool8,
@@ -1050,55 +1971,71 @@ public machine apply_tracking(
                 overflow: overflow
             },
         false -> {
-            let rule: Rule = rules[rule_index];
-            match {
-                rule.start > rule.stop || rule.stop > bytes.length ->
-                    MatchSummary {
+            let score: u64 = match_rule(nodes, bytes, @rules[rule_index], scratch, id);
+            match score == 0 {
+                true -> MatchSummary {
                         ok: false,
                         count: match_count,
                         has_custom: has_custom,
                         has_var: has_var,
                         overflow: overflow
                     },
-                _ -> {
-                    let selector: @[u8] = @bytes[rule.start..rule.stop];
-                    let score: u64 = match rule.has_combinators {
-                        false -> match_compound(nodes, bytes, selector, id),
-                        true -> match_complex(nodes, bytes, selector, id)
-                    };
-                    match score == 0 {
-                        true -> MatchSummary {
-                                ok: false,
-                                count: match_count,
-                                has_custom: has_custom,
-                                has_var: has_var,
-                                overflow: overflow
-                            },
-                        false -> {
-                            let next_count: u64 = match score >= 2 {
+                false -> {
+                    let next_count: u64 = match score >= 2 {
+                        true -> {
+                            let norm: u64 = |layers|::normal_priority(rules[rule_index].layer_rank, score - 2);
+                            let imp: u64 = |layers|::important_priority(rules[rule_index].layer_rank, score - 2);
+                            |declarations|::cascade_layered(winners, rules[rule_index].values, norm, imp);
+                            match match_count < matches.length {
                                 true -> {
-                                    let norm: u64 = |layers|::normal_priority(rule.layer_rank, score - 2);
-                                    let imp: u64 = |layers|::important_priority(rule.layer_rank, score - 2);
-                                    |declarations|::cascade_layered(winners, rule.values, norm, imp);
-                                    match match_count < matches.length {
-                                        true -> {
-                                            matches[match_count] = Match { rule_index: rule_index, specificity: score - 2 };
-                                            match_count + 1
-                                        },
-                                        false -> match_count
-                                    }
+                                    matches[match_count] = Match { rule_index: rule_index, specificity: score - 2 };
+                                    match_count + 1
                                 },
                                 false -> match_count
-                            };
-                            let next_overflow: bool8 = overflow || (score >= 2 && match_count >= matches.length);
-                            let next_custom: bool8 = has_custom || (score >= 2 && rule.has_custom);
-                            let next_var: bool8 = has_var || (score >= 2 && rule.has_var);
-                            apply_tracking(rules, nodes, bytes, id, winners, matches, rule_index + 1, next_count, next_custom, next_var, next_overflow)
-                        }
-                    }
+                            }
+                        },
+                        false -> match_count
+                    };
+                    let next_overflow: bool8 = overflow || (score >= 2 && match_count >= matches.length);
+                    let next_custom: bool8 = has_custom || (score >= 2 && rules[rule_index].has_custom);
+                    let next_var: bool8 = has_var || (score >= 2 && rules[rule_index].has_var);
+                    apply_tracking_with_scratch(
+                        rules,
+                        nodes,
+                        bytes,
+                        id,
+                        winners,
+                        matches,
+                        scratch,
+                        rule_index + 1,
+                        next_count,
+                        next_custom,
+                        next_var,
+                        next_overflow
+                    )
                 }
             }
         }
     };
     result
+}
+
+public machine apply_tracking(
+    rules: @[Rule],
+    nodes: @[|tree|::Node],
+    bytes: @[u8],
+    id: u64,
+    winners: @mutable |declarations|::Winners,
+    matches: @mutable [Match],
+    rule_index: u64,
+    match_count: u64,
+    has_custom: bool8,
+    has_var: bool8,
+    overflow: bool8
+) -> MatchSummary
+    requires rule_index <= rules.length, match_count <= matches.length
+    reaches none
+{
+    mutable scratch: MatchScratch;
+    apply_tracking_with_scratch(rules, nodes, bytes, id, winners, matches, @mutable scratch, rule_index, match_count, has_custom, has_var, overflow)
 }
