@@ -946,6 +946,39 @@ machine sample_over_color(
     result
 }
 
+machine sample_blend_over_color(
+    s: |gradient_paint|::Sample,
+    under: Color,
+    mode: |declarations|::BlendMode
+) -> Color
+    reaches none
+{
+    let result: Color = match mode in |declarations|::BlendMode::Normal {
+        true -> sample_over_color(s, under),
+        false -> {
+            let br: u32 = clamp_u32(under.red, 255u32);
+            let bg: u32 = clamp_u32(under.green, 255u32);
+            let bb: u32 = clamp_u32(under.blue, 255u32);
+            let ba: u32 = match under.scale == 0u32 {
+                true -> 255u32,
+                false -> 256u32 - under.scale
+            };
+            let sr: u32 = clamp_u32(s.red, 255u32);
+            let sg: u32 = clamp_u32(s.green, 255u32);
+            let sb: u32 = clamp_u32(s.blue, 255u32);
+            let sa: u32 = clamp_u32(s.alpha, 255u32);
+            let blended: |blend_paint|::RgbaU8 = |blend_paint|::composite_pixel_dual(br, bg, bb, ba, sr, sg, sb, sa, mode);
+            Color {
+                red: blended.r as u32,
+                green: blended.g as u32,
+                blue: blended.b as u32,
+                scale: 256u32 - (blended.a as u32)
+            }
+        }
+    };
+    result
+}
+
 machine blend_gradient_row(
     pixels: @mutable [u8],
     width: u64,
@@ -1019,6 +1052,93 @@ machine blend_gradient_rows(
         false -> {
             blend_gradient_row(pixels, width, py, x0, x1, prep, clip_round);
             blend_gradient_rows(pixels, width, py + 1, stop_y, x0, x1, prep, clip_round)
+        }
+    };
+    ok
+}
+
+machine blend_combined_gradient_row(
+    pixels: @mutable [u8],
+    width: u64,
+    py: u64,
+    px: u64,
+    stop_x: u64,
+    prep: @|gradient_paint|::Prepared,
+    clip_round: |blocks|::RoundedRect,
+    base_bg: Color,
+    mode: |declarations|::BlendMode
+)
+    requires py <= 4096, px <= stop_x, stop_x <= width, width <= 4096
+    terminates by stop_x - px
+    reaches none
+{
+    let more: bool8 = px < stop_x;
+    match more {
+        true -> {
+            let s: |gradient_paint|::Sample = |gradient_paint|::sample(prep, px, py);
+            let combined: Color = sample_blend_over_color(s, base_bg, mode);
+            match combined.scale < 256u32 {
+                true -> {
+                    let cov: u32 = match clip_round.has_radius {
+                        true -> |blocks|::pixel_rounded_coverage_16(px, py, clip_round),
+                        false -> 16u32
+                    };
+                    let off: u64 = (py * width + px) * 3;
+                    match cov > 0u32 && off + 2 < pixels.length {
+                        true -> {
+                            let c: Color = match cov == 16u32 {
+                                true -> combined,
+                                false -> {
+                                    let alpha: u32 = match combined.scale == 0u32 {
+                                        true -> 255u32,
+                                        false -> 256u32 - combined.scale
+                                    };
+                                    let r: u32 = clamp_u32((combined.red * cov + 8u32) / 16u32, 255u32);
+                                    let g: u32 = clamp_u32((combined.green * cov + 8u32) / 16u32, 255u32);
+                                    let b: u32 = clamp_u32((combined.blue * cov + 8u32) / 16u32, 255u32);
+                                    let a: u32 = clamp_u32((alpha * cov + 8u32) / 16u32, 255u32);
+                                    Color { red: r, green: g, blue: b, scale: 256u32 - a }
+                                }
+                            };
+                            pixels[off] = channel(c.red, pixels[off], c.scale);
+                            pixels[off + 1] = channel(c.green, pixels[off + 1], c.scale);
+                            pixels[off + 2] = channel(c.blue, pixels[off + 2], c.scale);
+                        },
+                        false -> {}
+                    };
+                },
+                false -> {}
+            };
+        },
+        false -> {}
+    };
+    transition more {
+        true -> blend_combined_gradient_row(pixels, width, py, px + 1, stop_x, prep, clip_round, base_bg, mode),
+        false -> {}
+    }
+}
+
+machine blend_combined_gradient_rows(
+    pixels: @mutable [u8],
+    width: u64,
+    py: u64,
+    stop_y: u64,
+    x0: u64,
+    x1: u64,
+    prep: @|gradient_paint|::Prepared,
+    clip_round: |blocks|::RoundedRect,
+    base_bg: Color,
+    mode: |declarations|::BlendMode
+) -> bool8
+    requires py <= stop_y, stop_y <= 4096, x0 <= x1, x1 <= width, width <= 4096
+    terminates by stop_y - py
+    reaches none
+{
+    let ok: bool8 = match py == stop_y {
+        true -> true,
+        false -> {
+            blend_combined_gradient_row(pixels, width, py, x0, x1, prep, clip_round, base_bg, mode);
+            blend_combined_gradient_rows(pixels, width, py + 1, stop_y, x0, x1, prep, clip_round, base_bg, mode)
         }
     };
     ok
@@ -1184,6 +1304,69 @@ machine paint_box_gradient(
     ok
 }
 
+machine paint_box_blended_background(
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64,
+    box: |blocks|::Box,
+    style: |declarations|::Style,
+    bg_rgba: u32,
+    outer_l: u64,
+    outer_t: u64,
+    outer_r: u64,
+    outer_b: u64
+) -> bool8
+    requires width <= 4096, height <= 4096, box.x <= 2147483647, box.y <= 2147483647, box.width <= 2147483647, box.height <= 2147483647
+    reaches none
+{
+    let cl: u64 = match box.clip.has_x && box.clip.left > outer_l {
+        true -> box.clip.left,
+        false -> outer_l
+    };
+    let cr: u64 = match box.clip.has_x && box.clip.right < outer_r {
+        true -> box.clip.right,
+        false -> outer_r
+    };
+    let ct: u64 = match box.clip.has_y && box.clip.top > outer_t {
+        true -> box.clip.top,
+        false -> outer_t
+    };
+    let cb: u64 = match box.clip.has_y && box.clip.bottom < outer_b {
+        true -> box.clip.bottom,
+        false -> outer_b
+    };
+    let ok: bool8 = match cl >= width || ct >= height || cr <= cl || cb <= ct {
+        true -> true,
+        false -> {
+            let prep: |gradient_paint|::Prepared = prepare_box_gradient(box, style, style, width, height);
+            match !prep.active {
+                true -> fill_clipped(pixels, width, height, outer_l, outer_t, outer_r, outer_b, box.clip, bg_rgba),
+                false -> {
+                    let x1: u64 = min_u64(cr, width);
+                    let y1: u64 = min_u64(cb, height);
+                    match cl < x1 && ct < y1 {
+                        true ->
+                            blend_combined_gradient_rows(
+                                pixels,
+                                width,
+                                ct,
+                                y1,
+                                cl,
+                                x1,
+                                @prep,
+                                box.clip.round,
+                                premultiply(bg_rgba),
+                                style.background_blend_mode
+                            ),
+                        false -> true
+                    }
+                }
+            }
+        }
+    };
+    ok
+}
+
 machine rounded_gradient_strip(
     pixels: @mutable [u8],
     width: u64,
@@ -1196,7 +1379,8 @@ machine rounded_gradient_strip(
     clip_round: |blocks|::RoundedRect,
     base_bg: Color,
     bd_rgba: u32,
-    prep: @|gradient_paint|::Prepared
+    prep: @|gradient_paint|::Prepared,
+    bg_blend_mode: |declarations|::BlendMode
 )
     requires py <= 4096, px <= stop_x, stop_x <= width, width <= 4096
     terminates by stop_x - px
@@ -1216,7 +1400,7 @@ machine rounded_gradient_strip(
             match bg_hits > 0u32 || bd_hits > 0u32 {
                 true -> {
                     let s: |gradient_paint|::Sample = |gradient_paint|::sample(prep, px, py);
-                    let bg_c: Color = sample_over_color(s, base_bg);
+                    let bg_c: Color = sample_blend_over_color(s, base_bg, bg_blend_mode);
                     let bo_c: Color = match has_border {
                         true -> over_color(bd_rgba, bg_c),
                         false -> bg_c
@@ -1230,7 +1414,7 @@ machine rounded_gradient_strip(
         false -> {}
     };
     transition more {
-        true -> rounded_gradient_strip(pixels, width, py, px + 1, stop_x, outer, inner, has_border, clip_round, base_bg, bd_rgba, prep),
+        true -> rounded_gradient_strip(pixels, width, py, px + 1, stop_x, outer, inner, has_border, clip_round, base_bg, bd_rgba, prep, bg_blend_mode),
         false -> {}
     }
 }
@@ -1244,7 +1428,8 @@ machine rounded_gradient_mid_strip(
     is_border: bool8,
     base_bg: Color,
     bd_rgba: u32,
-    prep: @|gradient_paint|::Prepared
+    prep: @|gradient_paint|::Prepared,
+    bg_blend_mode: |declarations|::BlendMode
 )
     requires py <= 4096, px <= stop_x, stop_x <= width, width <= 4096
     terminates by stop_x - px
@@ -1254,7 +1439,7 @@ machine rounded_gradient_mid_strip(
     match more {
         true -> {
             let s: |gradient_paint|::Sample = |gradient_paint|::sample(prep, px, py);
-            let bg_c: Color = sample_over_color(s, base_bg);
+            let bg_c: Color = sample_blend_over_color(s, base_bg, bg_blend_mode);
             let c: Color = match is_border {
                 true -> over_color(bd_rgba, bg_c),
                 false -> bg_c
@@ -1272,7 +1457,7 @@ machine rounded_gradient_mid_strip(
         false -> {}
     };
     transition more {
-        true -> rounded_gradient_mid_strip(pixels, width, py, px + 1, stop_x, is_border, base_bg, bd_rgba, prep),
+        true -> rounded_gradient_mid_strip(pixels, width, py, px + 1, stop_x, is_border, base_bg, bd_rgba, prep, bg_blend_mode),
         false -> {}
     }
 }
@@ -1290,7 +1475,8 @@ machine rounded_gradient_box_rows(
     clip_round: |blocks|::RoundedRect,
     base_bg: Color,
     bd_rgba: u32,
-    prep: @|gradient_paint|::Prepared
+    prep: @|gradient_paint|::Prepared,
+    bg_blend_mode: |declarations|::BlendMode
 ) -> bool8
     requires py <= stop_y, stop_y <= 4096, x0 <= x1, x1 <= width, width <= 4096
     terminates by stop_y - py
@@ -1319,7 +1505,7 @@ machine rounded_gradient_box_rows(
                 true -> x1,
                 false -> mid_r_lo
             };
-            rounded_gradient_strip(pixels, width, py, x0, mid_l, outer, inner, has_border, clip_round, base_bg, bd_rgba, prep);
+            rounded_gradient_strip(pixels, width, py, x0, mid_l, outer, inner, has_border, clip_round, base_bg, bd_rgba, prep, bg_blend_mode);
             let in_l_px: u64 = inner.left / 64;
             let in_r_px: u64 = inner.right / 64;
             let in_t_px: u64 = inner.top / 64;
@@ -1327,10 +1513,10 @@ machine rounded_gradient_box_rows(
             match {
                 mid_l >= mid_r -> {},
                 !has_border -> {
-                    rounded_gradient_mid_strip(pixels, width, py, mid_l, mid_r, false, base_bg, bd_rgba, prep);
+                    rounded_gradient_mid_strip(pixels, width, py, mid_l, mid_r, false, base_bg, bd_rgba, prep, bg_blend_mode);
                 },
                 py < in_t_px || py >= in_b_px || in_l_px >= in_r_px -> {
-                    rounded_gradient_mid_strip(pixels, width, py, mid_l, mid_r, true, base_bg, bd_rgba, prep);
+                    rounded_gradient_mid_strip(pixels, width, py, mid_l, mid_r, true, base_bg, bd_rgba, prep, bg_blend_mode);
                 },
                 _ -> {
                     let lb_stop: u64 = min_u64(mid_r, in_l_px);
@@ -1339,26 +1525,26 @@ machine rounded_gradient_box_rows(
                     let rb_start: u64 = min_u64(mid_r, max_u64(mid_l, in_r_px));
                     match mid_l < lb_stop {
                         true -> {
-                            rounded_gradient_mid_strip(pixels, width, py, mid_l, lb_stop, true, base_bg, bd_rgba, prep);
+                            rounded_gradient_mid_strip(pixels, width, py, mid_l, lb_stop, true, base_bg, bd_rgba, prep, bg_blend_mode);
                         },
                         false -> {}
                     };
                     match bg_start < bg_stop {
                         true -> {
-                            rounded_gradient_mid_strip(pixels, width, py, bg_start, bg_stop, false, base_bg, bd_rgba, prep);
+                            rounded_gradient_mid_strip(pixels, width, py, bg_start, bg_stop, false, base_bg, bd_rgba, prep, bg_blend_mode);
                         },
                         false -> {}
                     };
                     match rb_start < mid_r {
                         true -> {
-                            rounded_gradient_mid_strip(pixels, width, py, rb_start, mid_r, true, base_bg, bd_rgba, prep);
+                            rounded_gradient_mid_strip(pixels, width, py, rb_start, mid_r, true, base_bg, bd_rgba, prep, bg_blend_mode);
                         },
                         false -> {}
                     };
                 }
             };
-            rounded_gradient_strip(pixels, width, py, mid_r, x1, outer, inner, has_border, clip_round, base_bg, bd_rgba, prep);
-            rounded_gradient_box_rows(pixels, width, py + 1, stop_y, x0, x1, outer, inner, has_border, clip_round, base_bg, bd_rgba, prep)
+            rounded_gradient_strip(pixels, width, py, mid_r, x1, outer, inner, has_border, clip_round, base_bg, bd_rgba, prep, bg_blend_mode);
+            rounded_gradient_box_rows(pixels, width, py + 1, stop_y, x0, x1, outer, inner, has_border, clip_round, base_bg, bd_rgba, prep, bg_blend_mode)
         }
     };
     ok
@@ -2234,11 +2420,22 @@ machine paint_box_inner_ext(
                         true ->
                             match include_bg {
                                 true -> {
-                                    let bg_ok: bool8 = match bg_l < bg_r && bg_t < bg_b {
-                                        true -> fill_clipped(pixels, width, height, bg_l, bg_t, bg_r, bg_b, box.clip, style.background),
-                                        false -> true
+                                    let bg_blended: bool8 = has_grad && !(style.background_blend_mode in |declarations|::BlendMode::Normal);
+                                    let grad_ok: bool8 = match bg_blended {
+                                        true ->
+                                            match bg_l < bg_r && bg_t < bg_b {
+                                                true ->
+                                                    paint_box_blended_background(pixels, width, height, box, style, style.background, bg_l, bg_t, bg_r, bg_b),
+                                                false -> true
+                                            },
+                                        false -> {
+                                            let bg_ok: bool8 = match bg_l < bg_r && bg_t < bg_b {
+                                                true -> fill_clipped(pixels, width, height, bg_l, bg_t, bg_r, bg_b, box.clip, style.background),
+                                                false -> true
+                                            };
+                                            bg_ok && (!has_grad || paint_box_gradient(pixels, width, height, box, style, bg_l, bg_t, bg_r, bg_b))
+                                        }
                                     };
-                                    let grad_ok: bool8 = bg_ok && (!has_grad || paint_box_gradient(pixels, width, height, box, style, bg_l, bg_t, bg_r, bg_b));
                                     match grad_ok && has_inset_shadow {
                                         true -> {
                                             paint_box_shadows(pixels, width, height, box, style, outer, inner, true);
@@ -2339,7 +2536,8 @@ machine paint_box_inner_ext(
                                                                 box.clip.round,
                                                                 bg_color,
                                                                 bd_rgba,
-                                                                @prep
+                                                                @prep,
+                                                                style.background_blend_mode
                                                             ),
                                                         false -> {
                                                             let bo_color: Color = match has_border {
@@ -2442,7 +2640,8 @@ machine paint_box_inner_ext(
                                                                                 box.clip.round,
                                                                                 bg_color,
                                                                                 0,
-                                                                                @prep
+                                                                                @prep,
+                                                                                style.background_blend_mode
                                                                             ),
                                                                         false ->
                                                                             match (bg_rgba & 255u32) > 0u32 {
@@ -2486,18 +2685,46 @@ machine paint_box_inner_ext(
                                                                     }
                                                             },
                                                         false -> {
-                                                            let solid_ok: bool8 = fill_clipped(pixels, width, height, bg_l, bg_t, bg_r, bg_b, box.clip, bg_rgba);
-                                                            solid_ok && (!has_grad || paint_box_gradient(
-                                                                pixels,
-                                                                width,
-                                                                height,
-                                                                box,
-                                                                style,
-                                                                bg_l,
-                                                                bg_t,
-                                                                bg_r,
-                                                                bg_b
-                                                            ))
+                                                            let bg_blended: bool8 = has_grad && !(style.background_blend_mode in |declarations|::BlendMode::Normal);
+                                                            match bg_blended {
+                                                                true ->
+                                                                    paint_box_blended_background(
+                                                                        pixels,
+                                                                        width,
+                                                                        height,
+                                                                        box,
+                                                                        style,
+                                                                        bg_rgba,
+                                                                        bg_l,
+                                                                        bg_t,
+                                                                        bg_r,
+                                                                        bg_b
+                                                                    ),
+                                                                false -> {
+                                                                    let solid_ok: bool8 = fill_clipped(
+                                                                        pixels,
+                                                                        width,
+                                                                        height,
+                                                                        bg_l,
+                                                                        bg_t,
+                                                                        bg_r,
+                                                                        bg_b,
+                                                                        box.clip,
+                                                                        bg_rgba
+                                                                    );
+                                                                    solid_ok && (!has_grad || paint_box_gradient(
+                                                                        pixels,
+                                                                        width,
+                                                                        height,
+                                                                        box,
+                                                                        style,
+                                                                        bg_l,
+                                                                        bg_t,
+                                                                        bg_r,
+                                                                        bg_b
+                                                                    ))
+                                                                }
+                                                            }
                                                         }
                                                     }
                                             };
@@ -2638,19 +2865,18 @@ machine layers(
                             root_done && paint_box_inner(pixels, width, height, boxes[id], styles[id].style, true)
                         },
                         false -> {
-                            let bg_done: bool8 = fill(pixels, width, height, 0, 0, width, height, rgba);
                             let pos_id: u64 = match root_id != 0 && root_id < styles.length {
                                 true -> root_id,
                                 false -> id
                             };
-                            let grad_done: bool8 = bg_done && (!has_grad || paint_canvas_gradient(
-                                pixels,
-                                width,
-                                height,
-                                boxes[pos_id],
-                                styles[pos_id].style,
-                                styles[id].style
-                            ));
+                            let bg_blended: bool8 = has_grad && !(styles[id].style.background_blend_mode in |declarations|::BlendMode::Normal);
+                            let grad_done: bool8 = match bg_blended {
+                                true -> paint_canvas_blended_background(pixels, width, height, boxes[pos_id], styles[pos_id].style, styles[id].style),
+                                false -> {
+                                    let bg_done: bool8 = fill(pixels, width, height, 0, 0, width, height, rgba);
+                                    bg_done && (!has_grad || paint_canvas_gradient(pixels, width, height, boxes[pos_id], styles[pos_id].style, styles[id].style))
+                                }
+                            };
                             let root_done: bool8 = grad_done && (root_id == 0 || (root_id < styles.length && paint_box_inner(
                                 pixels,
                                 width,
@@ -3384,6 +3610,44 @@ machine paint_canvas_gradient(
     ok
 }
 
+machine paint_canvas_blended_background(
+    pixels: @mutable [u8],
+    width: u64,
+    height: u64,
+    root_box: |blocks|::Box,
+    root_style: |declarations|::Style,
+    grad_style: |declarations|::Style
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match {
+        width == 0 || width > 4096 || height == 0 || height > 4096 -> false,
+        root_box.x > 2147483647 || root_box.y > 2147483647 || root_box.width > 2147483647 || root_box.height > 2147483647 -> false,
+        _ -> {
+            let prep: |gradient_paint|::Prepared = prepare_box_gradient(root_box, root_style, grad_style, width, height);
+            match !prep.active {
+                true -> fill(pixels, width, height, 0, 0, width, height, grad_style.background),
+                false -> {
+                    mutable no_round: |blocks|::RoundedRect;
+                    blend_combined_gradient_rows(
+                        pixels,
+                        width,
+                        0,
+                        height,
+                        0,
+                        width,
+                        @prep,
+                        no_round,
+                        premultiply(grad_style.background),
+                        grad_style.background_blend_mode
+                    )
+                }
+            }
+        }
+    };
+    ok
+}
+
 public machine paint_canvas(
     styles: @[|computed|::Row],
     id: u64,
@@ -3431,10 +3695,9 @@ public machine paint_canvas_box(
         id >= styles.length || styles.length != boxes.length || width == 0 || width > 4096 || height == 0 || height > 4096 || pixels.length != width * height * 3 ->
             false,
         _ -> {
-            let bg_ok: bool8 = fill(pixels, width, height, 0, 0, width, height, styles[id].style.background);
-            match !bg_ok || !styles[id].style.background_image.active {
-                true -> bg_ok,
-                false -> {
+            let bg_blended: bool8 = styles[id].style.background_image.active && !(styles[id].style.background_blend_mode in |declarations|::BlendMode::Normal);
+            match bg_blended {
+                true -> {
                     let root_cand: u64 = match boxes[id].body && styles.length > 0 {
                         true -> find_root_box(styles, boxes, styles[0].next, styles.length),
                         false -> id
@@ -3443,7 +3706,24 @@ public machine paint_canvas_box(
                         true -> root_cand,
                         false -> id
                     };
-                    paint_canvas_gradient(pixels, width, height, boxes[pos_id], styles[pos_id].style, styles[id].style)
+                    paint_canvas_blended_background(pixels, width, height, boxes[pos_id], styles[pos_id].style, styles[id].style)
+                },
+                false -> {
+                    let bg_ok: bool8 = fill(pixels, width, height, 0, 0, width, height, styles[id].style.background);
+                    match !bg_ok || !styles[id].style.background_image.active {
+                        true -> bg_ok,
+                        false -> {
+                            let root_cand: u64 = match boxes[id].body && styles.length > 0 {
+                                true -> find_root_box(styles, boxes, styles[0].next, styles.length),
+                                false -> id
+                            };
+                            let pos_id: u64 = match root_cand != 0 && root_cand < styles.length {
+                                true -> root_cand,
+                                false -> id
+                            };
+                            paint_canvas_gradient(pixels, width, height, boxes[pos_id], styles[pos_id].style, styles[id].style)
+                        }
+                    }
                 }
             }
         }

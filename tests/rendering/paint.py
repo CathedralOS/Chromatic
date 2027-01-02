@@ -2954,6 +2954,138 @@ class BackgroundTests(unittest.TestCase):
             self.assertEqual(refused.returncode, 65, msg=bad)
             self.assertEqual(refused.stdout, b"", msg=bad)
 
+    def test_background_blend_mode(self):
+        """CSS Compositing and Blending Level 1: background-blend-mode (16 modes), isolation, canvas propagation, and fail-closed refusals."""
+        def px(img, x, y):
+            off = (y * WIDTH + x) * 3
+            return (img[off], img[off + 1], img[off + 2])
+
+        modes = [
+            ("normal", (100, 200, 240)),
+            ("multiply", (78, 78, 47)),
+            ("screen", (222, 222, 243)),
+            ("overlay", (188, 157, 94)),
+            ("darken", (100, 100, 50)),
+            ("lighten", (200, 200, 240)),
+            ("color-dodge", (255, 255, 255)),
+            ("color-burn", (115, 57, 37)),
+            ("hard-light", (157, 188, 231)),
+            ("soft-light", (191, 134, 106)),
+            ("difference", (100, 100, 190)),
+            ("exclusion", (143, 143, 196)),
+            ("hue", (45, 152, 195)),
+            ("saturation", (195, 102, 55)),
+            ("color", (50, 150, 190)),
+            ("luminosity", (250, 150, 100)),
+        ]
+        divs = []
+        for idx, (mode, _) in enumerate(modes):
+            x = (idx % 8) * 50
+            y = (idx // 8) * 50
+            divs.append(
+                f"<div style='position:absolute;left:{x}px;top:{y}px;width:40px;height:40px;"
+                "background-color:rgb(200,100,50);"
+                "background-image:linear-gradient(rgb(100,200,240),rgb(100,200,240));"
+                f"background-blend-mode:{mode}'></div>"
+            )
+        # Row 2 (y=120): isolation over colored parent (transparent + semi-transparent),
+        # background shorthand preservation, border-radius, background-clip:content-box,
+        # composition with mix-blend-mode and opacity, plus @supports & var().
+        divs.append(
+            "<div style='position:absolute;left:0px;top:120px;width:40px;height:40px;background:rgb(0,255,0)'>"
+            "<div style='width:40px;height:40px;background-image:linear-gradient(rgb(200,100,50),rgb(200,100,50));"
+            "background-blend-mode:multiply'></div></div>"
+        )
+        divs.append(
+            "<div style='position:absolute;left:50px;top:120px;width:40px;height:40px;background:rgb(0,255,0)'>"
+            "<div style='width:40px;height:40px;background-color:rgba(200,100,50,0.5);"
+            "background-image:linear-gradient(rgba(100,200,240,0.5),rgba(100,200,240,0.5));"
+            "background-blend-mode:multiply'></div></div>"
+        )
+        divs.append(
+            "<div style='position:absolute;left:100px;top:120px;width:40px;height:40px;"
+            "background-blend-mode:multiply;background:rgb(200,100,50) linear-gradient(rgb(100,200,240),rgb(100,200,240))'></div>"
+        )
+        divs.append(
+            "<div style='position:absolute;left:150px;top:120px;width:40px;height:40px;border-radius:10px;"
+            "background-color:rgb(200,100,50);background-image:linear-gradient(rgb(100,200,240),rgb(100,200,240));"
+            "background-blend-mode:difference'></div>"
+        )
+        divs.append(
+            "<div style='position:absolute;left:200px;top:120px;width:40px;height:40px;padding:10px;box-sizing:border-box;"
+            "border-radius:6px;background-clip:content-box;background-color:rgb(200,100,50);"
+            "background-image:linear-gradient(rgb(100,200,240),rgb(100,200,240));background-blend-mode:screen'></div>"
+        )
+        divs.append(
+            "<div style='position:absolute;left:250px;top:120px;width:40px;height:40px;background:rgb(200,200,200)'>"
+            "<div style='width:40px;height:40px;background-color:rgb(200,100,50);"
+            "background-image:linear-gradient(rgb(100,200,240),rgb(100,200,240));"
+            "background-blend-mode:multiply;mix-blend-mode:difference'></div></div>"
+        )
+        divs.append(
+            "<div style='position:absolute;left:300px;top:120px;width:40px;height:40px;"
+            "background-color:rgb(200,100,50);background-image:linear-gradient(rgb(100,200,240),rgb(100,200,240));"
+            "background-blend-mode:multiply;opacity:0.5'></div>"
+        )
+        divs.append(
+            "<div class='sup' style='position:absolute;left:350px;top:120px;width:40px;height:40px;"
+            "background-color:rgb(200,100,50);background-image:linear-gradient(rgb(100,200,240),rgb(100,200,240))'></div>"
+        )
+
+        scene = paint(
+            "<style>:root{--bbm:exclusion}body{margin:0;background:#fff}"
+            "@supports (background-blend-mode: exclusion){.sup{background-blend-mode:var(--bbm)}}</style>"
+            + "".join(divs)
+        )
+        for idx, (mode, expected) in enumerate(modes):
+            x = (idx % 8) * 50 + 20
+            y = (idx // 8) * 50 + 20
+            self.assertEqual(px(scene, x, y), expected, msg=mode)
+        self.assertEqual(px(scene, 20, 140), (200, 100, 50))
+        self.assertEqual(px(scene, 70, 140), (94, 157, 84))
+        self.assertEqual(px(scene, 120, 140), (78, 78, 47))
+        self.assertEqual(px(scene, 170, 140), (100, 100, 190))
+        self.assertEqual(px(scene, 151, 121), (255, 255, 255))
+        self.assertEqual(px(scene, 220, 140), (222, 222, 243))
+        self.assertEqual(px(scene, 205, 140), (255, 255, 255))
+        self.assertEqual(px(scene, 270, 140), (122, 122, 153))
+        self.assertEqual(px(scene, 320, 140), (166, 166, 151))
+        self.assertEqual(px(scene, 370, 140), (143, 143, 196))
+
+        # Root/body canvas propagation (opaque, semi-transparent isolated, transparent isolated, html)
+        body_opaque = paint(
+            "<style>body{margin:0;height:200px;background-color:rgb(200,100,50);"
+            "background-image:linear-gradient(rgb(100,200,240),rgb(100,200,240));background-blend-mode:multiply}</style>"
+        )
+        self.assertEqual(px(body_opaque, 40, 40), (78, 78, 47))
+        body_semi = paint(
+            "<style>body{margin:0;height:200px;background-color:rgba(200,100,50,0.5);"
+            "background-image:linear-gradient(rgba(100,200,240,0.5),rgba(100,200,240,0.5));background-blend-mode:multiply}</style>"
+        )
+        self.assertEqual(px(body_semi, 40, 40), (157, 157, 147))
+        body_transp = paint(
+            "<style>body{margin:0;height:200px;background-color:transparent;"
+            "background-image:linear-gradient(rgb(200,100,50),rgb(200,100,50));background-blend-mode:difference}</style>"
+        )
+        self.assertEqual(px(body_transp, 40, 40), (200, 100, 50))
+        html_screen = paint(
+            "<style>html{height:200px;background-color:rgb(200,100,50);"
+            "background-image:linear-gradient(rgb(100,200,240),rgb(100,200,240));background-blend-mode:screen}"
+            "body{margin:0}</style>"
+        )
+        self.assertEqual(px(html_screen, 40, 40), (222, 222, 243))
+
+        # Fail-closed invalid / unsupported background-blend-mode declarations -> exit 65
+        for bad in [
+            "<div style='width:40px;height:40px;background-blend-mode:none'></div>",
+            "<div style='width:40px;height:40px;background-blend-mode:plus-lighter'></div>",
+            "<div style='width:40px;height:40px;background-blend-mode:multiply screen'></div>",
+            "<div style='width:40px;height:40px;background-blend-mode:multiply, screen'></div>",
+        ]:
+            refused = invoke(DOCTYPE + bad)
+            self.assertEqual(refused.returncode, 65, msg=bad)
+            self.assertEqual(refused.stdout, b"", msg=bad)
+
 
 if __name__ == "__main__":
     unittest.main()
