@@ -1032,6 +1032,7 @@ machine read_object_prop_k(
                         |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::ArrayIterProto, obj_val) -> |builtins|::BUILTIN_ARR_ITER_PROTO,
                         |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::StringIterProto, obj_val) -> |builtins|::BUILTIN_STR_ITER_PROTO,
                         |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::GeneratorProto, obj_val) -> |builtins|::BUILTIN_GEN_PROTO,
+                        |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::PromiseProto, obj_val) -> |builtins|::BUILTIN_PROMISE_PROTO,
                         |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::SymbolProto, obj_val) -> |builtins|::BUILTIN_SYMBOL_PROTO,
                         _ -> 0
                     };
@@ -1952,7 +1953,7 @@ machine is_callable_for_iter(
         |primitive|::Value::Function { .. } -> true,
         |primitive|::Value::Builtin { kind as bk } ->
             !(|builtins|::builtin_to_call_kind(bk) in |builtins|::BuiltinKind::None) || bk == |primitive|::BUILTIN_FN_CALL || bk == |primitive|::BUILTIN_FN_APPLY
-                || |primitive|::is_builtin_gen_method(bk),
+                || |primitive|::is_builtin_gen_method(bk) || |primitive|::is_builtin_promise_call(bk),
         _ -> false
     };
     ok
@@ -2035,6 +2036,7 @@ machine call_needs_iter_arg(
 {
     let is_arr_from: bool8 = !is_new && (builtin in |builtins|::BuiltinKind::ArrFrom);
     let is_from_entries: bool8 = !is_new && (builtin in |builtins|::BuiltinKind::ObjFromEntries);
+    let is_agg_err: bool8 = builtin in |builtins|::BuiltinKind::GlobalAggregateError;
     let is_map_or_set_new: bool8 = is_new && callee_unwraps_to_map_or_set(heap, callee, 32);
     let is_map_or_set_super: bool8 = is_super && match callee {
         |primitive|::Value::Builtin { kind } -> kind == |primitive|::BUILTIN_MAP || kind == |primitive|::BUILTIN_SET,
@@ -2043,7 +2045,7 @@ machine call_needs_iter_arg(
     let need: bool8 = match {
         !needs_custom_iter(heap, src) -> false,
         is_arr_from -> has_custom_iterator_prop(heap, src),
-        is_from_entries || is_map_or_set_new || is_map_or_set_super -> true,
+        is_from_entries || is_agg_err || is_map_or_set_new || is_map_or_set_super -> true,
         _ -> false
     };
     need
@@ -3573,7 +3575,7 @@ machine is_callable_cb(
     let ok: bool8 = match val {
         |primitive|::Value::Function { .. } -> true,
         |primitive|::Value::Builtin { kind } ->
-            !(|builtins|::builtin_to_call_kind(kind) in |builtins|::BuiltinKind::None) || |primitive|::is_builtin_gen_method(kind),
+            !(|builtins|::builtin_to_call_kind(kind) in |builtins|::BuiltinKind::None) || |primitive|::is_builtin_gen_method(kind) || |primitive|::is_builtin_promise_call(kind),
         _ -> false
     };
     ok
@@ -4665,7 +4667,7 @@ machine is_constructible_builtin(
     reaches none
 {
     kind == |primitive|::BUILTIN_OBJECT || kind == |primitive|::BUILTIN_ARRAY || kind == |primitive|::BUILTIN_REGEXP || |primitive|::is_builtin_error_ctor(kind)
-        || kind == |primitive|::BUILTIN_MAP || kind == |primitive|::BUILTIN_SET
+        || kind == |primitive|::BUILTIN_MAP || kind == |primitive|::BUILTIN_SET || kind == |primitive|::BUILTIN_PROMISE
 }
 
 machine dispatch_call_step(
@@ -4910,7 +4912,12 @@ machine dispatch_call_step(
                                         |heap|::ProtoResult::Ready { proto } -> proto,
                                         |heap|::ProtoResult::Unsupported -> |heap|::builtin_ctor_proto(bk)
                                     };
-                                    match |builtins|::construct_error_with_proto(env, env_units, nt_proto, @call_args[arg_base..arg_base + argc]) {
+                                    let err_res: |builtins|::CallResult = match bk == |primitive|::BUILTIN_AGGREGATE_ERROR {
+                                        true ->
+                                            |builtins|::construct_aggregate_error_with_proto(env, env_units, nt_proto, @call_args[arg_base..arg_base + argc]),
+                                        false -> |builtins|::construct_error_with_proto(env, env_units, nt_proto, @call_args[arg_base..arg_base + argc])
+                                    };
+                                    match err_res {
                                         |builtins|::CallResult::Limit -> Step::Stop { result: Result::Limit },
                                         |builtins|::CallResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
                                         |builtins|::CallResult::Value { value as inst } ->
@@ -4919,6 +4926,26 @@ machine dispatch_call_step(
                                                 |bindings|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
                                                 |bindings|::Outcome::Limit -> Step::Stop { result: Result::Limit }
                                             }
+                                    }
+                                },
+                                bk == |primitive|::BUILTIN_PROMISE -> {
+                                    let owner: u64 = |bindings|::this_owner(env);
+                                    let nt_proto: |heap|::Proto = match |bindings|::read_super_nt_proto(env) {
+                                        |heap|::ProtoResult::Ready { proto } -> proto,
+                                        |heap|::ProtoResult::Unsupported -> |heap|::Proto::PromiseProto
+                                    };
+                                    Step::SuspendCall {
+                                        callee: callee,
+                                        has_receiver: false,
+                                        receiver: |primitive|::Value::Undefined,
+                                        is_construct: true,
+                                        is_super_call: true,
+                                        super_target_owner: owner,
+                                        has_nt_proto: true,
+                                        nt_proto: nt_proto,
+                                        arg_base: arg_base,
+                                        argc: argc,
+                                        offset: offset
                                     }
                                 },
                                 bk == |primitive|::BUILTIN_OBJECT -> {
@@ -4993,43 +5020,60 @@ machine dispatch_call_step(
                                 _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
                             },
                         false ->
-                            match is_constructible_builtin(bk) && !(builtin in |builtins|::BuiltinKind::None) {
-                                false -> Step::Stop { result: Result::Unsupported { offset: offset } },
-                                true -> {
-                                    $call_arg_count = arg_base;
-                                    let res: |builtins|::CallResult = match bk {
-                                        110 ->
-                                            |builtins|::construct_map_with_proto(
-                                                env,
-                                                @env_units[..],
-                                                |heap|::Proto::MapProto,
-                                                @call_args[arg_base..arg_base + argc]
-                                            ),
-                                        111 ->
-                                            |builtins|::construct_set_with_proto(
-                                                env,
-                                                @env_units[..],
-                                                |heap|::Proto::SetProto,
-                                                @call_args[arg_base..arg_base + argc]
-                                            ),
-                                        _ ->
-                                            |builtins|::invoke (
-                                                builtin,
-                                                |primitive|::Value::Undefined,
-                                                @call_args[arg_base..arg_base + argc],
-                                                env,
-                                                env_units,
-                                                units,
-                                                cursor,
-                                                base
-                                            )
-                                    };
-                                    match res {
-                                        |builtins|::CallResult::Value { value as val } -> Step::Return { value: val },
-                                        |builtins|::CallResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
-                                        |builtins|::CallResult::Limit -> Step::Stop { result: Result::Limit }
+                            match bk == |primitive|::BUILTIN_PROMISE {
+                                true ->
+                                    Step::SuspendCall {
+                                        callee: callee,
+                                        has_receiver: false,
+                                        receiver: |primitive|::Value::Undefined,
+                                        is_construct: true,
+                                        is_super_call: false,
+                                        super_target_owner: 0,
+                                        has_nt_proto: false,
+                                        nt_proto: |heap|::Proto::PromiseProto,
+                                        arg_base: arg_base,
+                                        argc: argc,
+                                        offset: offset
+                                    },
+                                false ->
+                                    match is_constructible_builtin(bk) && !(builtin in |builtins|::BuiltinKind::None) {
+                                        false -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                        true -> {
+                                            $call_arg_count = arg_base;
+                                            let res: |builtins|::CallResult = match bk {
+                                                110 ->
+                                                    |builtins|::construct_map_with_proto(
+                                                        env,
+                                                        @env_units[..],
+                                                        |heap|::Proto::MapProto,
+                                                        @call_args[arg_base..arg_base + argc]
+                                                    ),
+                                                111 ->
+                                                    |builtins|::construct_set_with_proto(
+                                                        env,
+                                                        @env_units[..],
+                                                        |heap|::Proto::SetProto,
+                                                        @call_args[arg_base..arg_base + argc]
+                                                    ),
+                                                _ ->
+                                                    |builtins|::invoke (
+                                                        builtin,
+                                                        |primitive|::Value::Undefined,
+                                                        @call_args[arg_base..arg_base + argc],
+                                                        env,
+                                                        env_units,
+                                                        units,
+                                                        cursor,
+                                                        base
+                                                    )
+                                            };
+                                            match res {
+                                                |builtins|::CallResult::Value { value as val } -> Step::Return { value: val },
+                                                |builtins|::CallResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                                |builtins|::CallResult::Limit -> Step::Stop { result: Result::Limit }
+                                            }
+                                        }
                                     }
-                                }
                             }
                     },
                 _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
@@ -5931,7 +5975,7 @@ public machine init_class_shell(
                                 && !|heap|::func_is_generator(@env.heap, sp_id),
                         |primitive|::Value::Builtin { kind } ->
                             kind == |primitive|::BUILTIN_OBJECT || |primitive|::is_builtin_error_ctor(kind) || kind == |primitive|::BUILTIN_MAP
-                                || kind == |primitive|::BUILTIN_SET,
+                                || kind == |primitive|::BUILTIN_SET || kind == |primitive|::BUILTIN_PROMISE,
                         _ -> false
                     }
             };
@@ -6322,6 +6366,12 @@ machine eval_instanceof(
                                     flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::EvalErrorProto, left)
                                 }
                             },
+                        97 ->
+                            Step::Return {
+                                value: |primitive|::Value::Boolean {
+                                    flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::AggregateErrorProto, left)
+                                }
+                            },
                         110 ->
                             Step::Return {
                                 value: |primitive|::Value::Boolean {
@@ -6332,6 +6382,12 @@ machine eval_instanceof(
                             Step::Return {
                                 value: |primitive|::Value::Boolean {
                                     flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::SetProto, left)
+                                }
+                            },
+                        166 ->
+                            Step::Return {
+                                value: |primitive|::Value::Boolean {
+                                    flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::PromiseProto, left)
                                 }
                             },
                         _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
@@ -6685,7 +6741,8 @@ machine resolve_method_call_k(
                     match |builtins|::read_builtin_prop(ns_kind, key) {
                         |primitive|::Value::Builtin { kind as fn_kind } -> {
                             let call_builtin: |builtins|::BuiltinKind = |builtins|::builtin_to_call_kind(fn_kind);
-                            let is_meta_call: bool8 = fn_kind == |primitive|::BUILTIN_FN_CALL || fn_kind == |primitive|::BUILTIN_FN_APPLY || |primitive|::is_builtin_gen_method(fn_kind);
+                            let is_meta_call: bool8 = fn_kind == |primitive|::BUILTIN_FN_CALL || fn_kind == |primitive|::BUILTIN_FN_APPLY || |primitive|::is_builtin_gen_method(fn_kind)
+                                || |primitive|::is_builtin_promise_call(fn_kind);
                             match !(call_builtin in |builtins|::BuiltinKind::None) || is_meta_call {
                                 true ->
                                     start_call_args(

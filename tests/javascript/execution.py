@@ -2875,6 +2875,92 @@ def controls():
     ]:
         yield source, ["invalid", offset]
     yield "function* g() { yield 1; } g(); g(); g(); g(); g(); g(); g(); g(); g();", ["limit", 0]
+    # ES6+ Promise, AggregateError, and FIFO microtask queue (ECMA-262 §27.2)
+    for source, value in [
+        ("new Promise((resolve) => resolve(42))", 42.0),
+        ("new Promise((resolve, reject) => { resolve(1); resolve(2); reject(3); })", 1.0),
+        ("Promise.resolve(7).then(x => x * 6)", 42.0),
+        ("Promise.resolve(1).then(x => x + 1).then(x => x * 10).then(x => x + 5)", 25.0),
+        ("Promise.resolve(5).then(null, null).then(123).then(x => x * 2)", 10.0),
+        ("Promise.resolve(1).then(v => Promise.resolve(v + 10)).then(v => v * 2)", 22.0),
+        ("Promise.resolve(-9).then(Math.abs)", 9.0),
+        ("Promise.resolve({ then(res) { res(123); } })", 123.0),
+        ("Promise.resolve({ then: 42 }).then(o => o.then)", 42.0),
+        ("Promise.resolve(7).finally(null)", 7.0),
+        ("Promise.all([]).then(a => a.length)", 0.0),
+        ("Promise.race([42, Promise.resolve(99)])", 42.0),
+        ("Promise.allSettled([]).then(a => a.length)", 0.0),
+    ]:
+        yield source, pack(">d", value).hex()
+    yield "let p = Promise.resolve(1); Promise.resolve(p) === p", "true"
+    for source, text in [
+        ("new Promise((resolve, reject) => { reject('err1'); reject('err2'); resolve('ok'); }).catch(e => 'caught:' + e)", "caught:err1"),
+        ("let order = []; new Promise((resolve) => { order.push('exec'); resolve('done'); }).then(v => { order.push(v); return order.join(','); }); order.push('sync'); Promise.resolve().then(() => order.join(','))", "exec,sync,done"),
+        ("let log = ''; let p = new Promise(r => { log += '1'; r(2); }); log += '3'; p.then(v => log + v)", "132"),
+        ("new Promise(() => { throw 'boom'; }).catch(e => 'caught:' + e)", "caught:boom"),
+        ("new Promise((res) => { res('kept'); throw 'ignored'; })", "kept"),
+        ("new Promise((res, rej) => { rej('first'); throw 'second'; }).catch(e => e)", "first"),
+        ("let r = ''; try { Promise(() => {}); } catch (e) { r = e.name; } r", "TypeError"),
+        ("let r = ''; try { new Promise(); } catch (e) { r = e.name; } r", "TypeError"),
+        ("let r = ''; try { new Promise(123); } catch (e) { r = e.name; } r", "TypeError"),
+        ("let r; let p = new Promise(res => { r = res; }); r(p); p.catch(e => e.name)", "TypeError"),
+        ("Promise.resolve('hi')", "hi"),
+        ("Promise.reject('bad').catch(e => 'got:' + e)", "got:bad"),
+        ("Promise.reject(99).then(x => 'ok:' + x, e => 'err:' + e)", "err:99"),
+        ("Promise.reject('x').then(v => 'no').then(null).catch(e => 'end:' + e)", "end:x"),
+        ("Promise.resolve(1).then(() => { throw 'mid'; }).then(() => 'skip').catch(e => 'rec:' + e).then(v => v + '!')", "rec:mid!"),
+        ("Promise.resolve(1).then(() => Promise.reject('nested')).catch(e => 'c:' + e)", "c:nested"),
+        ("Promise.resolve(42).then(String)", "42"),
+        ("Promise.resolve({ then(res, rej) { rej('tErr'); } }).catch(e => 'c:' + e)", "c:tErr"),
+        ("Promise.resolve({ then() { throw 'tThrow'; } }).catch(e => 'c:' + e)", "c:tThrow"),
+        ("Promise.resolve({ then(res, rej) { res('win'); res('lose'); rej('lose2'); throw 'lose3'; } })", "win"),
+        ("Promise.resolve({ then(res) { res({ then(r2) { r2('deep'); } }); } })", "deep"),
+        ("new Promise(res => res({ then(r) { r(this.v); }, v: 'boundThis' }))", "boundThis"),
+        ("let out = []; Promise.resolve().then(() => out.push('a1')).then(() => out.push('a2')); Promise.resolve().then(() => out.push('b1')).then(() => out.push('b2')).then(() => out.join(','))", "a1,b1,a2,b2"),
+        ("let out = []; Promise.resolve().then(() => { out.push(1); return Promise.resolve(4); }).then(v => out.push(v)); Promise.resolve().then(() => out.push(2)).then(() => out.push(3)).then(() => out.push(5)).then(() => out.push(6)).then(() => out.join(','))", "1,2,3,5,4,6"),
+        ("let out = []; let p = new Promise(r => r(Promise.resolve('p'))); p.then(v => out.push(v)); Promise.resolve().then(() => out.push(1)).then(() => out.push(2)).then(() => out.push(3)).then(() => out.join(','))", "1,2,p,3"),
+        ("let ran = false; Promise.resolve(10).finally(() => { ran = true; return 999; }).then(v => v + ':' + ran)", "10:true"),
+        ("let ran = false; Promise.reject('e1').finally(() => { ran = true; return 999; }).catch(e => e + ':' + ran)", "e1:true"),
+        ("Promise.resolve(10).finally(() => { throw 'finThrow'; }).catch(e => 'c:' + e)", "c:finThrow"),
+        ("Promise.reject('e1').finally(() => { throw 'finOverride'; }).catch(e => 'c:' + e)", "c:finOverride"),
+        ("let log = []; Promise.resolve('ok').finally(() => Promise.resolve().then(() => log.push('fin'))).then(v => { log.push(v); return log.join(','); })", "fin,ok"),
+        ("Promise.resolve('ok').finally(() => Promise.reject('asyncFinErr')).catch(e => 'c:' + e)", "c:asyncFinErr"),
+        ("Promise.reject('orig').finally(() => Promise.resolve('ignored')).catch(e => 'kept:' + e)", "kept:orig"),
+        ("Promise.reject('r').finally(123).catch(e => 'pass:' + e)", "pass:r"),
+        ("let log = []; Promise.resolve('v').finally(() => log.push('f')).then(v => log.push(v)); Promise.resolve().then(() => log.push(1)).then(() => log.push(2)).then(() => log.push(3)).then(() => log.push(4)).then(() => log.join(','))", "f,1,2,3,v,4"),
+        ("Promise.all([1, Promise.resolve(2), 3]).then(a => a.join(','))", "1,2,3"),
+        ("let r1; let p1 = new Promise(r => { r1 = r; }); let all = Promise.all([p1, Promise.resolve('b'), 'c']); r1('a'); all.then(a => a.join(','))", "a,b,c"),
+        ("Promise.all([Promise.resolve(1), Promise.reject('fail'), Promise.resolve(3)]).catch(e => 'err:' + e)", "err:fail"),
+        ("Promise.all(new Set([Promise.resolve(10), 20])).then(a => a.join(','))", "10,20"),
+        ("Promise.all('ab').then(a => a.join('-'))", "a-b"),
+        ("Promise.all(123).catch(e => e.name)", "TypeError"),
+        ("Promise.all(null).catch(e => e.name)", "TypeError"),
+        ("let r1, r2; let p1 = new Promise(r => { r1 = r; }); let p2 = new Promise(r => { r2 = r; }); let race = Promise.race([p1, p2]); r2('second'); r1('first'); race", "second"),
+        ("Promise.race([Promise.reject('fastErr'), Promise.resolve('slow')]).catch(e => 'c:' + e)", "c:fastErr"),
+        ("Promise.race(null).catch(e => e.name)", "TypeError"),
+        ("Promise.allSettled([Promise.resolve(1), Promise.reject('no'), 3]).then(a => a.map(x => x.status + ':' + (x.status === 'fulfilled' ? x.value : x.reason)).join('|'))", "fulfilled:1|rejected:no|fulfilled:3"),
+        ("Promise.allSettled(undefined).catch(e => e.name)", "TypeError"),
+        ("Promise.any([Promise.reject('e1'), Promise.resolve('win'), Promise.reject('e2')])", "win"),
+        ("Promise.any([Promise.reject('e1'), Promise.reject('e2')]).catch(e => e.name + ':' + (e instanceof AggregateError) + ':' + (e instanceof Error) + ':' + e.errors.join(','))", "AggregateError:true:true:e1,e2"),
+        ("Promise.any([]).catch(e => e.name + ':' + e.errors.length)", "AggregateError:0"),
+        ("Promise.any(42).catch(e => e.name)", "TypeError"),
+        ("let e = new AggregateError([1, 2], 'multi'); e.name + ':' + e.message + ':' + e.errors.join(',') + ':' + (e instanceof AggregateError) + ':' + (e instanceof Error)", "AggregateError:multi:1,2:true:true"),
+        ("let e = AggregateError(['a', 'b']); e.name + ':' + e.message + ':' + e.errors.join(',')", "AggregateError::a,b"),
+        ("let { promise, resolve } = Promise.withResolvers(); resolve('wr'); promise", "wr"),
+        ("let { promise, reject } = Promise.withResolvers(); reject('wrErr'); promise.catch(e => 'c:' + e)", "c:wrErr"),
+        ("let p = Promise.resolve(1); (p instanceof Promise) + ',' + Object.prototype.toString.call(p) + ',' + Promise.prototype[Symbol.toStringTag] + ',' + (Promise[Symbol.species] === Promise)", "true,[object Promise],Promise,true"),
+        ("let r = ''; try { Promise.prototype.then.call({}, () => {}); } catch (e) { r = e.name; } r", "TypeError"),
+        ("let r = ''; try { Promise.resolve.call(null, 1); } catch (e) { r = e.name; } r", "TypeError"),
+        ("class MyPromise extends Promise {} let mp = new MyPromise(r => r(55)); mp.then(v => v + ':' + (mp instanceof MyPromise) + ':' + (mp instanceof Promise))", "55:true:true"),
+        ("class MyPromise extends Promise { constructor(e) { super(e); this.tag = 'sub'; } } let mp = new MyPromise(r => r(7)); mp.then(v => v + ':' + mp.tag)", "7:sub"),
+        ("let { promise, resolve } = Promise.withResolvers(); let f = resolve.bind(null, 'boundVal'); f(); promise", "boundVal"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    yield "Promise.reject('unhandledTop')", ["throw", "s:" + "unhandledTop".encode("utf-16be").hex()]
+    # Fail-closed unsettled Promises and bounded PromisePool capacity
+    yield "new Promise(() => {})", ["unsupported", 0]
+    yield "Promise.race([])", ["unsupported", 0]
+    yield "for (let i = 0; i < 70; i++) { Promise.resolve(i); } 1", ["limit", 0]
 
 
 def summarize(cases, results, total):

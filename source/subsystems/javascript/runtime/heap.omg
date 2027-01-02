@@ -12,7 +12,7 @@ public const MAX_PROPS: u64 = 768;
 public const MAX_KEY_UNITS: u64 = 3072;
 public const MAX_REGEXPS: u64 = 32;
 public const MAX_REGEXP_UNITS: u64 = 1024;
-public const MAX_FUNCS: u64 = 64;
+public const MAX_FUNCS: u64 = 128;
 public const MAX_BOUND_ARGS: u64 = 128;
 public const MAX_PROTO_DEPTH: u64 = 32;
 public const MAX_COLLS: u64 = 32;
@@ -56,6 +56,7 @@ public const COLL_MAP: u8 = 1;
 public const COLL_SET: u8 = 2;
 public const COLL_ITER: u8 = 3;
 public const COLL_GENERATOR: u8 = 4;
+public const COLL_PROMISE: u8 = 5;
 
 public const ITER_MAP_KEYS: u8 = 0;
 public const ITER_MAP_VALUES: u8 = 1;
@@ -105,6 +106,7 @@ public data Proto [copy] {
     case SyntaxErrorProto;
     case URIErrorProto;
     case EvalErrorProto;
+    case AggregateErrorProto;
     case MapProto;
     case SetProto;
     case MapIterProto;
@@ -114,6 +116,7 @@ public data Proto [copy] {
     case ArrayIterProto;
     case StringIterProto;
     case GeneratorProto;
+    case PromiseProto;
     case Object(id: u64);
     case Function(pc: u64, env_id: u64, id: u64);
     case Builtin(kind: u8);
@@ -146,6 +149,9 @@ public data FuncMeta [copy] {
     bound_arg_start: u64;
     bound_arg_count: u64;
     field_count: u64;
+    native_kind: u8;
+    native_id: u64;
+    native_slot: u64;
 }
 
 public data ClassFieldDesc [copy] {
@@ -286,7 +292,7 @@ public data Heap {
     regexp_count: u64;
     regexp_units: [u16; 1024];
     regexp_unit_used: u64;
-    funcs: [FuncMeta; 64];
+    funcs: [FuncMeta; 128];
     bound_args: [|primitive|::Value; 128];
     bound_arg_used: u64;
     class_fields: [ClassFieldDesc; 256];
@@ -1476,6 +1482,45 @@ machine gen_proto_builtin_has(
     res
 }
 
+machine promise_proto_builtin_value(
+    key: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let res: ReadResult = match {
+        units_eq_ascii(key, "then", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_PROMISE_THEN }
+            },
+        units_eq_ascii(key, "catch", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_PROMISE_CATCH }
+            },
+        units_eq_ascii(key, "finally", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_PROMISE_FINALLY }
+            },
+        units_eq_ascii(key, "constructor", 0) -> ReadResult::Value {
+                value: |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_PROMISE }
+            },
+        _ -> object_proto_builtin_value(key)
+    };
+    res
+}
+
+machine promise_proto_builtin_has(
+    key: @[u16]
+) -> ReadResult
+    reaches none
+{
+    let res: ReadResult = match units_eq_ascii(key, "then", 0) || units_eq_ascii(key, "catch", 0) || units_eq_ascii(key, "finally", 0) || units_eq_ascii(
+            key,
+            "constructor",
+            0
+        ) {
+        true -> ReadResult::Value { value: |primitive|::Value::Boolean { flag: true } },
+        false -> object_proto_builtin_has(key)
+    };
+    res
+}
+
 machine proto_get_builtin(
     heap: @Heap,
     has_recv: bool8,
@@ -1534,6 +1579,7 @@ machine proto_get_builtin(
         Proto::SyntaxErrorProto -> error_proto_builtin_value(key, 38, 49, |primitive|::BUILTIN_SYNTAX_ERROR),
         Proto::URIErrorProto -> error_proto_builtin_value(key, 49, 57, |primitive|::BUILTIN_URI_ERROR),
         Proto::EvalErrorProto -> error_proto_builtin_value(key, 57, 66, |primitive|::BUILTIN_EVAL_ERROR),
+        Proto::AggregateErrorProto -> error_proto_builtin_value(key, 66, 80, |primitive|::BUILTIN_AGGREGATE_ERROR),
         Proto::MapProto -> map_proto_builtin_value(heap, has_recv, recv_id, key),
         Proto::SetProto -> set_proto_builtin_value(heap, has_recv, recv_id, key),
         Proto::MapIterProto -> iter_proto_builtin_value(key),
@@ -1557,6 +1603,7 @@ machine proto_get_builtin(
         Proto::ArrayIterProto -> iter_proto_builtin_value(key),
         Proto::StringIterProto -> iter_proto_builtin_value(key),
         Proto::GeneratorProto -> gen_proto_builtin_value(key),
+        Proto::PromiseProto -> promise_proto_builtin_value(key),
         Proto::Object { id as _ } -> ReadResult::Unsupported,
         Proto::Function { .. } -> ReadResult::Unsupported,
         Proto::Builtin { .. } -> ReadResult::Unsupported
@@ -1599,6 +1646,7 @@ machine proto_has_builtin(
         Proto::SyntaxErrorProto -> error_proto_builtin_has(key),
         Proto::URIErrorProto -> error_proto_builtin_has(key),
         Proto::EvalErrorProto -> error_proto_builtin_has(key),
+        Proto::AggregateErrorProto -> error_proto_builtin_has(key),
         Proto::MapProto -> map_proto_builtin_has(key),
         Proto::SetProto -> set_proto_builtin_has(key),
         Proto::MapIterProto -> iter_proto_builtin_has(key),
@@ -1620,6 +1668,7 @@ machine proto_has_builtin(
         Proto::ArrayIterProto -> iter_proto_builtin_has(key),
         Proto::StringIterProto -> iter_proto_builtin_has(key),
         Proto::GeneratorProto -> gen_proto_builtin_has(key),
+        Proto::PromiseProto -> promise_proto_builtin_has(key),
         Proto::Object { id as _ } -> ReadResult::Unsupported,
         Proto::Function { .. } -> ReadResult::Unsupported,
         Proto::Builtin { .. } -> ReadResult::Unsupported
@@ -1678,11 +1727,13 @@ public machine builtin_proto_has_symbol(
                 Proto::ArrayIterProto -> true,
                 Proto::StringIterProto -> true,
                 Proto::GeneratorProto -> true,
+                Proto::PromiseProto -> true,
                 Proto::SymbolProto -> true,
                 Proto::Builtin { kind } ->
                     kind == |primitive|::BUILTIN_MATH || kind == |primitive|::BUILTIN_JSON || kind == |primitive|::BUILTIN_MAP_PROTO || kind == |primitive|::BUILTIN_SET_PROTO
                         || kind == |primitive|::BUILTIN_MAP_ITER_PROTO || kind == |primitive|::BUILTIN_SET_ITER_PROTO || kind == |primitive|::BUILTIN_ARR_ITER_PROTO
-                        || kind == |primitive|::BUILTIN_STR_ITER_PROTO || kind == |primitive|::BUILTIN_GEN_PROTO || kind == |primitive|::BUILTIN_SYMBOL_PROTO,
+                        || kind == |primitive|::BUILTIN_STR_ITER_PROTO || kind == |primitive|::BUILTIN_GEN_PROTO || kind == |primitive|::BUILTIN_PROMISE_PROTO
+                        || kind == |primitive|::BUILTIN_SYMBOL_PROTO,
                 _ -> false
             },
         sym_id == SYM_ITERATOR ->
@@ -1849,6 +1900,7 @@ machine proto_get_walk_ex_k(
                                 104 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::SyntaxErrorProto, key)),
                                 105 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::URIErrorProto, key)),
                                 106 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::EvalErrorProto, key)),
+                                108 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::AggregateErrorProto, key)),
                                 112 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::MapProto, key)),
                                 113 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::SetProto, key)),
                                 114 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::MapIterProto, key)),
@@ -1858,6 +1910,7 @@ machine proto_get_walk_ex_k(
                                 155 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::ArrayIterProto, key)),
                                 156 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::StringIterProto, key)),
                                 162 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::GeneratorProto, key)),
+                                167 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::PromiseProto, key)),
                                 1 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::ObjectProto, key)),
                                 9 -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::ObjectProto, key)),
                                 _ -> read_to_prop_get(proto_get_builtin(heap, has_recv, recv_id, Proto::FunctionProto, key))
@@ -2030,6 +2083,7 @@ machine proto_has_walk_k(
                                 104 -> proto_has_builtin(Proto::SyntaxErrorProto, key),
                                 105 -> proto_has_builtin(Proto::URIErrorProto, key),
                                 106 -> proto_has_builtin(Proto::EvalErrorProto, key),
+                                108 -> proto_has_builtin(Proto::AggregateErrorProto, key),
                                 112 -> proto_has_builtin(Proto::MapProto, key),
                                 113 -> proto_has_builtin(Proto::SetProto, key),
                                 114 -> proto_has_builtin(Proto::MapIterProto, key),
@@ -2039,6 +2093,7 @@ machine proto_has_walk_k(
                                 155 -> proto_has_builtin(Proto::ArrayIterProto, key),
                                 156 -> proto_has_builtin(Proto::StringIterProto, key),
                                 162 -> proto_has_builtin(Proto::GeneratorProto, key),
+                                167 -> proto_has_builtin(Proto::PromiseProto, key),
                                 1 -> proto_has_builtin(Proto::ObjectProto, key),
                                 9 -> proto_has_builtin(Proto::ObjectProto, key),
                                 _ -> proto_has_builtin(Proto::FunctionProto, key)
@@ -2963,8 +3018,10 @@ public machine builtin_ctor_proto(
         94 -> Proto::SyntaxErrorProto,
         95 -> Proto::URIErrorProto,
         96 -> Proto::EvalErrorProto,
+        97 -> Proto::AggregateErrorProto,
         110 -> Proto::MapProto,
         111 -> Proto::SetProto,
+        166 -> Proto::PromiseProto,
         _ -> Proto::ObjectProto
     };
     proto
@@ -2989,6 +3046,7 @@ public machine proto_eq(
         Proto::SyntaxErrorProto -> b in Proto::SyntaxErrorProto,
         Proto::URIErrorProto -> b in Proto::URIErrorProto,
         Proto::EvalErrorProto -> b in Proto::EvalErrorProto,
+        Proto::AggregateErrorProto -> b in Proto::AggregateErrorProto,
         Proto::MapProto -> b in Proto::MapProto,
         Proto::SetProto -> b in Proto::SetProto,
         Proto::MapIterProto -> b in Proto::MapIterProto,
@@ -2998,6 +3056,7 @@ public machine proto_eq(
         Proto::ArrayIterProto -> b in Proto::ArrayIterProto,
         Proto::StringIterProto -> b in Proto::StringIterProto,
         Proto::GeneratorProto -> b in Proto::GeneratorProto,
+        Proto::PromiseProto -> b in Proto::PromiseProto,
         Proto::Object { id as aid } ->
             match b {
                 Proto::Object { id as bid } -> aid == bid,
@@ -3035,6 +3094,7 @@ public machine proto_to_value(
         Proto::SyntaxErrorProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_SYNTAX_ERROR_PROTO },
         Proto::URIErrorProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_URI_ERROR_PROTO },
         Proto::EvalErrorProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_EVAL_ERROR_PROTO },
+        Proto::AggregateErrorProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_AGGREGATE_ERROR_PROTO },
         Proto::MapProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_MAP_PROTO },
         Proto::SetProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_SET_PROTO },
         Proto::MapIterProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_MAP_ITER_PROTO },
@@ -3044,6 +3104,7 @@ public machine proto_to_value(
         Proto::ArrayIterProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_ARR_ITER_PROTO },
         Proto::StringIterProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_STR_ITER_PROTO },
         Proto::GeneratorProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_GEN_PROTO },
+        Proto::PromiseProto -> |primitive|::Value::Builtin { kind: |primitive|::BUILTIN_PROMISE_PROTO },
         Proto::Object { id } -> |primitive|::Value::Object { id: id },
         Proto::Function { pc, env_id, id } -> |primitive|::Value::Function { pc: pc, env_id: env_id, id: id },
         Proto::Builtin { kind } -> |primitive|::Value::Builtin { kind: kind }
@@ -3073,6 +3134,7 @@ public machine value_to_proto(
                 104 -> ProtoResult::Ready { proto: Proto::SyntaxErrorProto },
                 105 -> ProtoResult::Ready { proto: Proto::URIErrorProto },
                 106 -> ProtoResult::Ready { proto: Proto::EvalErrorProto },
+                108 -> ProtoResult::Ready { proto: Proto::AggregateErrorProto },
                 112 -> ProtoResult::Ready { proto: Proto::MapProto },
                 113 -> ProtoResult::Ready { proto: Proto::SetProto },
                 114 -> ProtoResult::Ready { proto: Proto::MapIterProto },
@@ -3082,6 +3144,7 @@ public machine value_to_proto(
                 155 -> ProtoResult::Ready { proto: Proto::ArrayIterProto },
                 156 -> ProtoResult::Ready { proto: Proto::StringIterProto },
                 162 -> ProtoResult::Ready { proto: Proto::GeneratorProto },
+                167 -> ProtoResult::Ready { proto: Proto::PromiseProto },
                 _ -> ProtoResult::Ready { proto: Proto::Builtin { kind: kind } }
             },
         _ -> ProtoResult::Unsupported
@@ -3123,6 +3186,7 @@ public machine value_get_proto(
                 104 -> ProtoResult::Ready { proto: Proto::ErrorProto },
                 105 -> ProtoResult::Ready { proto: Proto::ErrorProto },
                 106 -> ProtoResult::Ready { proto: Proto::ErrorProto },
+                108 -> ProtoResult::Ready { proto: Proto::ErrorProto },
                 112 -> ProtoResult::Ready { proto: Proto::ObjectProto },
                 113 -> ProtoResult::Ready { proto: Proto::ObjectProto },
                 114 -> ProtoResult::Ready { proto: Proto::ObjectProto },
@@ -3132,12 +3196,14 @@ public machine value_get_proto(
                 155 -> ProtoResult::Ready { proto: Proto::ObjectProto },
                 156 -> ProtoResult::Ready { proto: Proto::ObjectProto },
                 162 -> ProtoResult::Ready { proto: Proto::ObjectProto },
+                167 -> ProtoResult::Ready { proto: Proto::ObjectProto },
                 91 -> ProtoResult::Ready { proto: Proto::Builtin { kind: |primitive|::BUILTIN_ERROR } },
                 92 -> ProtoResult::Ready { proto: Proto::Builtin { kind: |primitive|::BUILTIN_ERROR } },
                 93 -> ProtoResult::Ready { proto: Proto::Builtin { kind: |primitive|::BUILTIN_ERROR } },
                 94 -> ProtoResult::Ready { proto: Proto::Builtin { kind: |primitive|::BUILTIN_ERROR } },
                 95 -> ProtoResult::Ready { proto: Proto::Builtin { kind: |primitive|::BUILTIN_ERROR } },
                 96 -> ProtoResult::Ready { proto: Proto::Builtin { kind: |primitive|::BUILTIN_ERROR } },
+                97 -> ProtoResult::Ready { proto: Proto::Builtin { kind: |primitive|::BUILTIN_ERROR } },
                 1 -> ProtoResult::Ready { proto: Proto::ObjectProto },
                 9 -> ProtoResult::Ready { proto: Proto::ObjectProto },
                 _ -> ProtoResult::Ready { proto: Proto::FunctionProto }
@@ -3166,6 +3232,7 @@ machine proto_next(
         Proto::SyntaxErrorProto -> Proto::ErrorProto,
         Proto::URIErrorProto -> Proto::ErrorProto,
         Proto::EvalErrorProto -> Proto::ErrorProto,
+        Proto::AggregateErrorProto -> Proto::ErrorProto,
         Proto::MapProto -> Proto::ObjectProto,
         Proto::SetProto -> Proto::ObjectProto,
         Proto::MapIterProto -> Proto::ObjectProto,
@@ -3175,6 +3242,7 @@ machine proto_next(
         Proto::ArrayIterProto -> Proto::ObjectProto,
         Proto::StringIterProto -> Proto::ObjectProto,
         Proto::GeneratorProto -> Proto::ObjectProto,
+        Proto::PromiseProto -> Proto::ObjectProto,
         Proto::Object { id } ->
             match id < heap.object_count && id < heap.object_protos.length {
                 true -> heap.object_protos[id],
@@ -3198,6 +3266,7 @@ machine proto_next(
                 104 -> Proto::ErrorProto,
                 105 -> Proto::ErrorProto,
                 106 -> Proto::ErrorProto,
+                108 -> Proto::ErrorProto,
                 112 -> Proto::ObjectProto,
                 113 -> Proto::ObjectProto,
                 114 -> Proto::ObjectProto,
@@ -3207,12 +3276,14 @@ machine proto_next(
                 155 -> Proto::ObjectProto,
                 156 -> Proto::ObjectProto,
                 162 -> Proto::ObjectProto,
+                167 -> Proto::ObjectProto,
                 91 -> Proto::Builtin { kind: |primitive|::BUILTIN_ERROR },
                 92 -> Proto::Builtin { kind: |primitive|::BUILTIN_ERROR },
                 93 -> Proto::Builtin { kind: |primitive|::BUILTIN_ERROR },
                 94 -> Proto::Builtin { kind: |primitive|::BUILTIN_ERROR },
                 95 -> Proto::Builtin { kind: |primitive|::BUILTIN_ERROR },
                 96 -> Proto::Builtin { kind: |primitive|::BUILTIN_ERROR },
+                97 -> Proto::Builtin { kind: |primitive|::BUILTIN_ERROR },
                 1 -> Proto::ObjectProto,
                 9 -> Proto::ObjectProto,
                 _ -> Proto::FunctionProto
@@ -3384,8 +3455,75 @@ machine blank_func_meta(
         bound_this: |primitive|::Value::Undefined,
         bound_arg_start: 0,
         bound_arg_count: 0,
-        field_count: 0
+        field_count: 0,
+        native_kind: 0,
+        native_id: 0,
+        native_slot: 0
     }
+}
+
+public machine init_native_func(
+    heap: @mutable Heap,
+    fn_id: u64,
+    native_kind: u8,
+    native_id: u64,
+    native_slot: u64
+) -> Outcome
+    reaches none
+{
+    let outcome: Outcome = match fn_id >= MAX_FUNCS {
+        true -> Outcome::Limit,
+        false -> {
+            mutable meta: FuncMeta = blank_func_meta();
+            meta.initialized = true;
+            meta.is_arrow = true;
+            meta.native_kind = native_kind;
+            meta.native_id = native_id;
+            meta.native_slot = native_slot;
+            heap.funcs[fn_id] = meta;
+            Outcome::Ready
+        }
+    };
+    outcome
+}
+
+public machine func_native_kind(
+    heap: @Heap,
+    fn_id: u64
+) -> u8
+    reaches none
+{
+    let k: u8 = match fn_id < MAX_FUNCS && heap.funcs[fn_id].initialized {
+        true -> heap.funcs[fn_id].native_kind,
+        false -> 0
+    };
+    k
+}
+
+public machine func_native_id(
+    heap: @Heap,
+    fn_id: u64
+) -> u64
+    reaches none
+{
+    let nid: u64 = match fn_id < MAX_FUNCS && heap.funcs[fn_id].initialized {
+        true -> heap.funcs[fn_id].native_id,
+        false -> 0
+    };
+    nid
+}
+
+public machine func_native_slot(
+    heap: @Heap,
+    fn_id: u64
+) -> u64
+    reaches none
+{
+    let slot: u64 = match fn_id < MAX_FUNCS && heap.funcs[fn_id].initialized {
+        true -> heap.funcs[fn_id].native_slot,
+        false -> 0
+    };
+    slot
 }
 
 public machine init_func_meta_gen(
@@ -4255,6 +4393,30 @@ public machine alloc_generator_object(
             heap.object_coll_id[oid] = gen_slot;
             heap.object_count = oid + 1;
             ReadResult::Value { value: |primitive|::Value::Object { id: oid } }
+        }
+    };
+    res
+}
+
+public machine alloc_promise_object(
+    heap: @mutable Heap,
+    proto: Proto,
+    promise_slot: u64
+) -> AllocResult
+    reaches none
+{
+    let oid: u64 = heap.object_count;
+    let res: AllocResult = match oid >= MAX_OBJECTS || oid >= heap.object_protos.length || oid >= heap.object_extensible.length || oid >= heap.object_is_error.length
+            || oid >= heap.object_coll_kind.length || oid >= heap.object_coll_id.length {
+        true -> AllocResult::Limit,
+        false -> {
+            heap.object_protos[oid] = proto;
+            heap.object_extensible[oid] = true;
+            heap.object_is_error[oid] = false;
+            heap.object_coll_kind[oid] = COLL_PROMISE;
+            heap.object_coll_id[oid] = promise_slot;
+            heap.object_count = oid + 1;
+            AllocResult::Ready { id: oid }
         }
     };
     res
