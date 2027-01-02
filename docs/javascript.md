@@ -1358,10 +1358,26 @@ support nested ES6 array and object destructuring binding patterns:
     matched instance/static `get`/`set` pairs), undeclared `#name` references
     (via a bounded lexical private-name stack), `super.#x`, `delete o.#x`
     (including parenthesized `delete (o.#x)`), strict-mode `delete ident`,
-    and `#name` outside the LHS of `in` (`Invalid`). Optional chaining
-    (`this?.#x`), async/generator private methods (`async #m()`, `*#m()`),
-    and heap capacity overflow (`MAX_PRIV_DESCS = 128`, `MAX_PRIV_SLOTS = 256`,
-    `MAX_PRIV_BRANDS = 128`) fail closed as `Unsupported` or `Limit`.
+    and `#name` outside the LHS of `in` (`Invalid`). Async private methods
+    (`async #m()`) and heap capacity overflow (`MAX_PRIV_DESCS = 128`,
+    `MAX_PRIV_SLOTS = 256`, `MAX_PRIV_BRANDS = 128`) fail closed as
+    `Unsupported` or `Limit`.
+  - **ES6 generators**: `function*` declarations and expressions, object and
+    class generator methods (`*m()`, `static *m()`, `*[expr]()`, `*#m()`),
+    `yield` and `yield*` expressions (including `[no LineTerminator here]`
+    before `*` and generator-context early errors forbidding `yield` as a
+    binding or in generator parameter defaults), and the generator runtime
+    VM (`%GeneratorPrototype%` `.next`, `.return`, `.throw`, `[Symbol.iterator]`
+    returning `this`, `[Symbol.toStringTag]` `"Generator"` / `"GeneratorFunction"`).
+    Generators eagerly evaluate default/destructuring parameters, suspend and
+    restore expression stacks, call arguments, lexical scopes, `try`/`catch`/
+    `finally` handlers, `switch` frames, active `for..in`/`for..of` iterators,
+    and destructuring frames across `yield`, propagate `.next(v)`, `.return(v)`,
+    and `.throw(e)` through `finally` and `yield*` delegation, integrate with
+    `for..of`/spread/destructuring/`Array.from`/`Set`/`Map`/`Object.fromEntries`,
+    throw `TypeError` on `new genFn()`, re-entrant resumption, invalid receiver,
+    and non-iterable `yield*`, and fail closed with `Limit` beyond the bounded
+    generator pool (`MAX_GENERATORS = 8`).
 
 ## Verification
 
