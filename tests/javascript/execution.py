@@ -3342,8 +3342,70 @@ def controls():
         ("a: class C {}", 3),
         ("a: while (false) { class C { static { break a; } } }", 44),
         ("a: while (false) { class C { static { continue a; } } }", 47),
+        ("using x = null;", 0),
+        ("{ using x; }", 9),
+        ("{ using x = null, y; }", 19),
+        ("switch (0) { case 0: using x = null; }", 21),
+        ("for (using x in [1]) {}", 13),
+        ("{ using {} = null; }", 8),
+        ("{ using [] = null; }", 8),
+        ("{ using x = null, [] = null; }", 18),
+        ("if (true) using x = null;", 10),
+        ("label: using x = null;", 7),
+        ("function f() { await using x = null; }", 15),
+        ("async function f() { await using x; }", 34),
+        ("async function f() { for (await using x in [1]) {} }", 40),
+        ("{ \\u0075sing x = null; }", 13),
+        ("async function f() { \\u0061wait using x = null; }", 21),
+        ("async function f() { await \\u0075sing x = null; }", 38),
     ]:
         yield source, ["invalid", offset]
+    # Explicit Resource Management built-ins (Symbol.dispose, Symbol.asyncDispose,
+    # SuppressedError) and fail-closed runtime status for using / await using.
+    for source, text in [
+        ("typeof Symbol.dispose", "symbol"),
+        ("typeof Symbol.asyncDispose", "symbol"),
+        ("String(Symbol.dispose)", "Symbol(Symbol.dispose)"),
+        ("String(Symbol.asyncDispose)", "Symbol(Symbol.asyncDispose)"),
+        ("Symbol.dispose.description", "Symbol.dispose"),
+        ("Symbol.asyncDispose.description", "Symbol.asyncDispose"),
+        ("typeof SuppressedError", "function"),
+        ("SuppressedError.name", "SuppressedError"),
+        ("SuppressedError.prototype.name", "SuppressedError"),
+        ("SuppressedError.prototype.message", ""),
+        ("var e = new SuppressedError(1, 2, 'm'); Object.getOwnPropertyNames(e).join(',')", "message,error,suppressed"),
+        ("var e = new SuppressedError(1, 2); Object.getOwnPropertyNames(e).join(',')", "error,suppressed"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    for source, number in [
+        ("SuppressedError.length", 3),
+        ("var using = 40; using + 2", 42),
+        ("var out = 0; var using = 0; for (using of [1, 2, 3]) { out += using; } out", 6),
+        ("var o = { [Symbol.dispose]() { return 7; }, [Symbol.asyncDispose]() { return 9; } }; o[Symbol.dispose]() + o[Symbol.asyncDispose]()", 16),
+    ]:
+        yield source, pack(">d", number).hex()
+    for source in [
+        "Symbol.dispose !== Symbol.asyncDispose && Symbol.dispose !== Symbol.iterator",
+        "Object.getPrototypeOf(SuppressedError) === Error",
+        "Object.getPrototypeOf(SuppressedError.prototype) === Error.prototype",
+        "SuppressedError.prototype.constructor === SuppressedError",
+        "var e = new SuppressedError(1, 2, 'boom'); (e instanceof SuppressedError) && (e instanceof Error) && e.name === 'SuppressedError' && e.message === 'boom' && e.error === 1 && e.suppressed === 2 && e.toString() === 'SuppressedError: boom'",
+        "var e = SuppressedError('a', 'b'); (e instanceof SuppressedError) && e.error === 'a' && e.suppressed === 'b' && e.message === '' && !Object.prototype.hasOwnProperty.call(e, 'message') && e.toString() === 'SuppressedError'",
+        "var e = new SuppressedError(1, 2, undefined); !Object.prototype.hasOwnProperty.call(e, 'message')",
+        "var e = new SuppressedError(1, 2, 'm'); Object.keys(e).length === 0",
+        "class SubSuppressed extends SuppressedError {} var e = new SubSuppressed(10, 20, 'sub'); (e instanceof SubSuppressed) && (e instanceof SuppressedError) && (e instanceof Error) && e.error === 10 && e.suppressed === 20 && e.message === 'sub'",
+    ]:
+        yield source, "true"
+    yield "var e = new SuppressedError(1, 2, 'm', { cause: 99 }); 'cause' in e", "false"
+    yield "Symbol.keyFor(Symbol.dispose)", "undefined"
+    yield "Symbol.keyFor(Symbol.asyncDispose)", "undefined"
+    for source, offset in [
+        ("{ using x = null; }", 8),
+        ("async function f() { await using x = null; } f();", 33),
+        ("for (using x of [1]) {}", 11),
+        ("async function f() { for (await using x of [1]) {} } f();", 38),
+    ]:
+        yield source, ["unsupported", offset]
 
 
 def summarize(cases, results, total):
