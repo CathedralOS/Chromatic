@@ -1,0 +1,393 @@
+use subsystems/javascript/source_text.omg as text;
+use subsystems/javascript/escapes.omg;
+use subsystems/javascript/identifiers.omg as ident;
+
+// Bounded ECMA-262 RegExp GroupName parser and named-group / \k<name> tables.
+// Per ECMA-262 22.2.1, RegExpIdentifierName always allows \uXXXX, \u{...}, and
+// surrogate pairs \uD800..\uDBFF followed by \uDC00..\uDFFF even without /u.
+
+public const MAX_NAME_BYTES: u64 = 64;
+public const MAX_NAMED_GROUPS: u64 = 32;
+public const MAX_KREFS: u64 = 32;
+
+public data NameBuf [copy] {
+    len: u8;
+    bytes: [u8; 64];
+}
+
+public data NameTable {
+    count: u64;
+    names: [NameBuf; 32];
+}
+
+public data KRefEntry [copy] {
+    name: NameBuf;
+    offset: u64;
+}
+
+public data KRefTable {
+    count: u64;
+    refs: [KRefEntry; 32];
+    has_bad_k: bool8;
+    bad_k_offset: u64;
+}
+
+public data ParseResult [copy] {
+    case Ok(end: u64, name: NameBuf);
+    case Invalid(offset: u64);
+    case Unsupported;
+}
+
+public data AddResult [copy] {
+    case Ok;
+    case Duplicate;
+    case Limit;
+}
+
+public data VerifyResult [copy] {
+    case Ok;
+    case Invalid(offset: u64);
+}
+
+data AppendResult [copy] {
+    case Ok(buf: NameBuf);
+    case Limit;
+}
+
+machine append_utf8(
+    buf: NameBuf,
+    scalar: u32
+) -> AppendResult
+    requires scalar <= 0x10ffff
+    reaches none
+{
+    let cur: u64 = buf.len as u64;
+    let res: AppendResult = match {
+        scalar < 0x80 ->
+            match cur + 1 > MAX_NAME_BYTES {
+                true -> AppendResult::Limit,
+                false -> {
+                    mutable next_buf: NameBuf = buf;
+                    next_buf.bytes[cur] = scalar as u8;
+                    next_buf.len = (cur + 1) as u8;
+                    AppendResult::Ok { buf: next_buf }
+                }
+            },
+        scalar < 0x800 ->
+            match cur + 2 > MAX_NAME_BYTES {
+                true -> AppendResult::Limit,
+                false -> {
+                    mutable next_buf: NameBuf = buf;
+                    next_buf.bytes[cur] = (0xc0u32 | (scalar >> 6u32)) as u8;
+                    next_buf.bytes[cur + 1] = (0x80u32 | (scalar & 0x3fu32)) as u8;
+                    next_buf.len = (cur + 2) as u8;
+                    AppendResult::Ok { buf: next_buf }
+                }
+            },
+        scalar < 0x10000 ->
+            match cur + 3 > MAX_NAME_BYTES {
+                true -> AppendResult::Limit,
+                false -> {
+                    mutable next_buf: NameBuf = buf;
+                    next_buf.bytes[cur] = (0xe0u32 | (scalar >> 12u32)) as u8;
+                    next_buf.bytes[cur + 1] = (0x80u32 | ((scalar >> 6u32) & 0x3fu32)) as u8;
+                    next_buf.bytes[cur + 2] = (0x80u32 | (scalar & 0x3fu32)) as u8;
+                    next_buf.len = (cur + 3) as u8;
+                    AppendResult::Ok { buf: next_buf }
+                }
+            },
+        _ ->
+            match cur + 4 > MAX_NAME_BYTES {
+                true -> AppendResult::Limit,
+                false -> {
+                    mutable next_buf: NameBuf = buf;
+                    next_buf.bytes[cur] = (0xf0u32 | (scalar >> 18u32)) as u8;
+                    next_buf.bytes[cur + 1] = (0x80u32 | ((scalar >> 12u32) & 0x3fu32)) as u8;
+                    next_buf.bytes[cur + 2] = (0x80u32 | ((scalar >> 6u32) & 0x3fu32)) as u8;
+                    next_buf.bytes[cur + 3] = (0x80u32 | (scalar & 0x3fu32)) as u8;
+                    next_buf.len = (cur + 4) as u8;
+                    AppendResult::Ok { buf: next_buf }
+                }
+            }
+    };
+    res
+}
+
+data DecodedEscape [copy] {
+    valid: bool8;
+    value: u32;
+    next: u64;
+}
+
+machine read_group_escape(
+    input: @[u8],
+    slash: u64
+) -> DecodedEscape
+    requires slash < input.length
+    ensures slash <= result.next, result.next <= input.length
+    reaches none
+{
+    let first: |escapes|::Escape = |escapes|::unicode(input, slash);
+    let out: DecodedEscape = match !first.valid || first.next <= slash || first.next > input.length {
+        true -> DecodedEscape { valid: false, value: 0, next: slash },
+        false ->
+            match first.value >= 0xd800 && first.value <= 0xdbff && first.next - slash == 6 && input.length - first.next >= 6 && input[first.next] == 92
+                    && input[first.next + 1] == 117 && input[first.next + 2] != 123 {
+                false -> DecodedEscape { valid: true, value: first.value, next: first.next },
+                true -> {
+                    let second: |escapes|::Escape = |escapes|::unicode(input, first.next);
+                    match second.valid && second.value >= 0xdc00 && second.value <= 0xdfff && second.next > first.next && second.next <= input.length {
+                        true ->
+                            DecodedEscape {
+                                valid: true,
+                                value: 0x10000u32 + (first.value - 0xd800u32) * 1024u32 + (second.value - 0xdc00u32),
+                                next: second.next
+                            },
+                        false -> DecodedEscape { valid: true, value: first.value, next: first.next }
+                    }
+                }
+            }
+    };
+    out
+}
+
+machine scan_name<const Decode: |text|::Decode, const Properties: |ident|::Lookup>(
+    input: @[u8],
+    pos: u64,
+    first_char: bool8,
+    buf: NameBuf
+) -> ParseResult
+    requires pos <= input.length
+    terminates by input.length - pos
+    reaches none
+{
+    let res: ParseResult = match pos == input.length {
+        true -> ParseResult::Invalid { offset: pos },
+        false ->
+            match {
+                input[pos] == 62 ->
+                    match first_char {
+                        true -> ParseResult::Invalid { offset: pos },
+                        false -> ParseResult::Ok { end: pos + 1, name: buf }
+                    },
+                input[pos] == 92 -> {
+                    let esc: DecodedEscape = read_group_escape(input, pos);
+                    match !esc.valid || esc.next <= pos || esc.value > 0x10ffff {
+                        true -> ParseResult::Invalid { offset: pos },
+                        false -> {
+                            let cls: |ident|::Class = |ident|::classify::<Properties>(esc.value);
+                            let allowed: bool8 = (cls in |ident|::Class::Start) || (!first_char && (cls in |ident|::Class::ContinueOnly));
+                            match {
+                                cls in |ident|::Class::Unknown -> ParseResult::Unsupported,
+                                !allowed -> ParseResult::Invalid { offset: pos },
+                                _ ->
+                                    match append_utf8(buf, esc.value) {
+                                        AppendResult::Limit -> ParseResult::Unsupported,
+                                        AppendResult::Ok { buf as next_buf } -> scan_name::<Decode,
+                                        Properties>(input, esc.next, false, next_buf)
+                                    }
+                            }
+                        }
+                    }
+                },
+                _ -> {
+                    let pt: |text|::Point = |text|::read::<Decode>(input, pos);
+                    match pt.status {
+                        |text|::Status::Invalid -> ParseResult::Invalid { offset: pos },
+                        |text|::Status::Unsupported -> ParseResult::Unsupported,
+                        |text|::Status::Ready ->
+                            match pt.next <= pos || pt.value > 0x10ffff {
+                                true -> ParseResult::Invalid { offset: pos },
+                                false -> {
+                                    let cls: |ident|::Class = |ident|::classify::<Properties>(pt.value);
+                                    let allowed: bool8 = (cls in |ident|::Class::Start) || (!first_char && (cls in |ident|::Class::ContinueOnly));
+                                    match {
+                                        cls in |ident|::Class::Unknown -> ParseResult::Unsupported,
+                                        !allowed -> ParseResult::Invalid { offset: pos },
+                                        _ ->
+                                            match append_utf8(buf, pt.value) {
+                                                AppendResult::Limit -> ParseResult::Unsupported,
+                                                AppendResult::Ok { buf as next_buf } -> scan_name::<Decode,
+                                                Properties>(input, pt.next, false, next_buf)
+                                            }
+                                    }
+                                }
+                            }
+                    }
+                }
+            }
+    };
+    res
+}
+
+public machine read_group_name<const Decode: |text|::Decode, const Properties: |ident|::Lookup>(
+    input: @[u8],
+    open_angle: u64
+) -> ParseResult
+    requires open_angle <= input.length
+    reaches none
+{
+    let res: ParseResult = match open_angle >= input.length || input[open_angle] != 60 {
+        true -> ParseResult::Invalid { offset: open_angle },
+        false -> {
+            mutable empty: NameBuf;
+            scan_name::<Decode, Properties>(input, open_angle + 1, true, empty)
+        }
+    };
+    res
+}
+
+machine bytes_eq(
+    left: @[u8; 64],
+    right: @[u8; 64],
+    len: u64,
+    idx: u64
+) -> bool8
+    requires len <= 64, idx <= len
+    terminates by len - idx
+    reaches none
+{
+    let same: bool8 = match idx == len {
+        true -> true,
+        false ->
+            match left[idx] == right[idx] {
+                true -> bytes_eq(left, right, len, idx + 1),
+                false -> false
+            }
+    };
+    same
+}
+
+machine names_equal(
+    left: @NameBuf,
+    right: @NameBuf
+) -> bool8
+    reaches none
+{
+    let len_l: u64 = left.len as u64;
+    let len_r: u64 = right.len as u64;
+    transition len_l == len_r && len_l <= MAX_NAME_BYTES {
+        true -> bytes_eq(@left.bytes, @right.bytes, len_l, 0),
+        false -> false
+    }
+}
+
+machine table_has_loop(
+    table: @NameTable,
+    target: @NameBuf,
+    idx: u64
+) -> bool8
+    requires table.count <= MAX_NAMED_GROUPS, idx <= table.count
+    terminates by table.count - idx
+    reaches none
+{
+    let found: bool8 = match idx == table.count {
+        true -> false,
+        false ->
+            match names_equal(@table.names[idx], target) {
+                true -> true,
+                false -> table_has_loop(table, target, idx + 1)
+            }
+    };
+    found
+}
+
+public machine table_contains(
+    table: @NameTable,
+    target: @NameBuf
+) -> bool8
+    reaches none
+{
+    transition table.count <= MAX_NAMED_GROUPS {
+        true -> table_has_loop(table, target, 0),
+        false -> false
+    }
+}
+
+public machine table_add(
+    table: @mutable NameTable,
+    name: NameBuf
+) -> AddResult
+    reaches none
+{
+    let res: AddResult = match {
+        table.count > MAX_NAMED_GROUPS -> AddResult::Limit,
+        table_has_loop(table, @name, 0) -> AddResult::Duplicate,
+        table.count >= MAX_NAMED_GROUPS -> AddResult::Limit,
+        _ -> {
+            table.names[table.count] = name;
+            table.count = table.count + 1;
+            AddResult::Ok
+        }
+    };
+    res
+}
+
+public machine krefs_add(
+    krefs: @mutable KRefTable,
+    name: NameBuf,
+    offset: u64
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match krefs.count >= MAX_KREFS {
+        true -> false,
+        false -> {
+            krefs.refs[krefs.count] = KRefEntry { name: name, offset: offset };
+            krefs.count = krefs.count + 1;
+            true
+        }
+    };
+    ok
+}
+
+public machine krefs_mark_bad(
+    krefs: @mutable KRefTable,
+    offset: u64
+)
+    reaches none
+{
+    match !krefs.has_bad_k {
+        true -> {
+            krefs.has_bad_k = true;
+            krefs.bad_k_offset = offset;
+        },
+        false -> {}
+    };
+}
+
+machine verify_krefs_loop(
+    table: @NameTable,
+    krefs: @KRefTable,
+    idx: u64
+) -> VerifyResult
+    requires krefs.count <= MAX_KREFS, idx <= krefs.count
+    terminates by krefs.count - idx
+    reaches none
+{
+    let res: VerifyResult = match idx == krefs.count {
+        true -> VerifyResult::Ok,
+        false ->
+            match table_contains(table, @krefs.refs[idx].name) {
+                true -> verify_krefs_loop(table, krefs, idx + 1),
+                false -> VerifyResult::Invalid { offset: krefs.refs[idx].offset }
+            }
+    };
+    res
+}
+
+public machine verify_krefs(
+    table: @NameTable,
+    krefs: @KRefTable,
+    unicode: bool8
+) -> VerifyResult
+    reaches none
+{
+    let res: VerifyResult = match {
+        !unicode && table.count == 0 -> VerifyResult::Ok,
+        krefs.has_bad_k -> VerifyResult::Invalid { offset: krefs.bad_k_offset },
+        krefs.count > MAX_KREFS -> VerifyResult::Invalid { offset: 0 },
+        _ -> verify_krefs_loop(table, krefs, 0)
+    };
+    res
+}

@@ -1,9 +1,11 @@
 use subsystems/javascript/source_text.omg as text;
+use subsystems/javascript/identifiers.omg as ident;
 use subsystems/javascript/parser/regexp/flags.omg as options;
 use subsystems/javascript/parser/regexp/classes.omg;
 use subsystems/javascript/parser/regexp/characters.omg;
 use subsystems/javascript/parser/regexp/properties.omg;
 use subsystems/javascript/parser/regexp/groups.omg as header;
+use subsystems/javascript/parser/regexp/names.omg as group_names;
 use subsystems/javascript/parser/regexp/repetitions.omg;
 
 // Pattern syntax under the mode selected by the literal flags.
@@ -15,10 +17,12 @@ public data Status [copy] {
     case Unsupported;
 }
 
-machine terms<const Resolve: |properties|::Resolver, const Decode: |text|::Decode>(
+machine terms<const Resolve: |properties|::Resolver, const Decode: |text|::Decode, const Properties: |ident|::Lookup>(
     input: @[u8],
     selected: |options|::Mode,
     assertions: @mutable [u64],
+    named: @mutable |group_names|::NameTable,
+    krefs: @mutable |group_names|::KRefTable,
     depth: u64,
     i: u64,
     groups: u64,
@@ -29,48 +33,75 @@ machine terms<const Resolve: |properties|::Resolver, const Decode: |text|::Decod
     reaches none
 {
     let bad: Status = Status::Invalid { offset: i };
+    let unicode: bool8 = !(selected in |options|::Mode::Legacy);
     let result: Status = match {
         i == input.length ->
             match groups == 0 {
-                true -> Status::Valid,
-                false -> bad
+                false -> bad,
+                true ->
+                    match |group_names|::verify_krefs(named, krefs, unicode) {
+                        |group_names|::VerifyResult::Ok -> Status::Valid,
+                        |group_names|::VerifyResult::Invalid { offset } -> Status::Invalid { offset: offset }
+                    }
             },
         input[i] == 92 ->
             match {
                 i + 1 == input.length -> bad,
-                input[i + 1] == 98 || input[i + 1] == 66 -> terms::<Resolve, Decode>(input, selected, assertions, depth, i + 2, groups, false),
-                _ ->
+                input[i + 1] == 98 || input[i + 1] == 66 -> terms::<Resolve,
+                Decode, Properties>(input, selected, assertions, named, krefs, depth, i + 2, groups, false), input[i + 1] == 107 ->
+                    match |group_names|::read_group_name::<Decode,
+                Properties>(input, i + 2) { |group_names|::ParseResult::Ok { end, name } -> match end > i && end <= input.length && |group_names|::krefs_add(krefs, name, i) { true -> terms::<Resolve, Decode, Properties>(input, selected, assertions, named, krefs, depth, end, groups, true), false -> Status::Unsupported }, |group_names|::ParseResult::Unsupported -> Status::Unsupported, |group_names|::ParseResult::Invalid { offset } -> match unicode { true -> Status::Invalid { offset: offset }, false -> { |group_names|::krefs_mark_bad(krefs, i); terms::<Resolve, Decode, Properties>(input, selected, assertions, named, krefs, depth, i + 2, groups, true) } } }, _ ->
                     match |characters|::read::<Resolve>(input, i, selected, false) {
                         |characters|::Result::Invalid { offset } -> Status::Invalid { offset: offset },
                         |characters|::Result::Unsupported -> Status::Unsupported,
                         |characters|::Result::Atom { end, value as _, multiple as _ } ->
                             match end > i && end <= input.length {
-                                true -> terms::<Resolve, Decode>(input, selected, assertions, depth, end, groups, true),
-                                false -> Status::Unsupported
+                                true -> terms::<Resolve,
+                                Decode, Properties>(input, selected, assertions, named, krefs, depth, end, groups, true), false -> Status::Unsupported
                             }
                     }
             },
         input[i] == 40 ->
             match |header|::read(input, i + 1, selected in |options|::Mode::Legacy) {
-                |header|::Header::Named -> Status::Unsupported,
+                |header|::Header::Named ->
+                    match input.length - i >= 2 {
+                        false -> bad,
+                        true ->
+                            match |group_names|::read_group_name::<Decode,
+                        Properties>(input, i + 2) {
+                            |group_names|::ParseResult::Invalid { offset } -> Status::Invalid { offset: offset },
+                            |group_names|::ParseResult::Unsupported -> Status::Unsupported,
+                            |group_names|::ParseResult::Ok { end, name } -> match end > i && end <= input.length {
+                                false -> Status::Unsupported,
+                                true ->
+                                    match |group_names|::table_add(named, name) {
+                                        |group_names|::AddResult::Ok -> terms::<Resolve,
+                                        Decode, Properties>(input, selected, assertions, named, krefs, depth, end, groups + 1, false), |group_names|::AddResult::Duplicate ->
+                                            Status::Invalid { offset: i + 2 },
+                                        |group_names|::AddResult::Limit -> Status::Unsupported
+                                    }
+                            }
+                        }
+                    },
                 |header|::Header::Invalid { offset } -> Status::Invalid { offset: offset },
                 |header|::Header::Body { start, quantifiable } ->
                     match {
                         start <= i || start > input.length -> Status::Unsupported,
-                        quantifiable -> terms::<Resolve, Decode>(input, selected, assertions, depth, start, groups + 1, false),
-                        depth == assertions.length -> Status::Unsupported,
+                        quantifiable -> terms::<Resolve,
+                        Decode, Properties>(input, selected, assertions, named, krefs, depth, start, groups + 1, false), depth == assertions.length ->
+                            Status::Unsupported,
                         _ -> {
                             assertions[depth] = groups + 1;
-                            terms::<Resolve, Decode>(input, selected, assertions, depth + 1, start, groups + 1, false)
+                            terms::<Resolve, Decode, Properties>(input, selected, assertions, named, krefs, depth + 1, start, groups + 1, false)
                         }
                     }
             },
         input[i] == 41 ->
             match {
                 groups == 0 -> bad,
-                depth > 0 && assertions[depth - 1] == groups ->
-                    terms::<Resolve, Decode>(input, selected, assertions, depth - 1, i + 1, groups - 1, false),
-                _ -> terms::<Resolve, Decode>(input, selected, assertions, depth, i + 1, groups - 1, true)
+                depth > 0 && assertions[depth - 1] == groups -> terms::<Resolve,
+                Decode, Properties>(input, selected, assertions, named, krefs, depth - 1, i + 1, groups - 1, false), _ -> terms::<Resolve,
+                Decode, Properties>(input, selected, assertions, named, krefs, depth, i + 1, groups - 1, true)
             },
         // An optional lazy suffix belongs to the preceding quantifier.
         input[i] == 42 || input[i] == 43 || input[i] == 63 || input[i] == 123 -> {
@@ -83,37 +114,32 @@ machine terms<const Resolve: |properties|::Resolver, const Decode: |text|::Decod
                 // brace only under the Annex B extended atom grammar.
                 |repetitions|::Result::Deferred ->
                     match selected in |options|::Mode::Legacy {
-                        true -> terms::<Resolve, Decode>(input, selected, assertions, depth, i + 1, groups, true),
-                        false -> bad
+                        true -> terms::<Resolve,
+                        Decode, Properties>(input, selected, assertions, named, krefs, depth, i + 1, groups, true), false -> bad
                     },
                 |repetitions|::Result::Reversed -> bad,
                 |repetitions|::Result::Counted { width } ->
                     match {
                         !atom -> bad,
                         width == 0 || width > input.length - i -> Status::Unsupported,
-                        i + width < input.length && input[i + width] == 63 -> terms::<Resolve, Decode>(input, selected, assertions, depth, i + width + 1, groups, false),
-                        _ -> terms::<Resolve, Decode>(input, selected, assertions, depth, i + width, groups, false)
+                        i + width < input.length && input[i + width] == 63 -> terms::<Resolve,
+                        Decode, Properties>(input, selected, assertions, named, krefs, depth, i + width + 1, groups, false), _ -> terms::<Resolve,
+                        Decode, Properties>(input, selected, assertions, named, krefs, depth, i + width, groups, false)
                     }
             }
         },
-        input[i] == 94 || input[i] == 36 || input[i] == 124 -> terms::<Resolve, Decode>(input, selected, assertions, depth, i + 1, groups, false),
-        input[i] == 91 ->
-            match |classes|::read::<Resolve, Decode>(input, i + 1, selected) {
-                |classes|::Result::Unsupported -> Status::Unsupported,
-                |classes|::Result::Invalid { offset } -> Status::Invalid { offset: offset },
-                |classes|::Result::Closed { end } ->
-                    match end > i && end <= input.length {
-                        true -> terms::<Resolve, Decode>(input, selected, assertions, depth, end, groups, true),
-                        false -> Status::Unsupported
-                    }
-            },
-        (input[i] == 93 || input[i] == 125) && !(selected in |options|::Mode::Legacy) -> bad,
-        _ -> terms::<Resolve, Decode>(input, selected, assertions, depth, i + 1, groups, true)
+        input[i] == 94 || input[i] == 36 || input[i] == 124 -> terms::<Resolve,
+        Decode, Properties>(input, selected, assertions, named, krefs, depth, i + 1, groups, false), input[i] == 91 ->
+            match |classes|::read::<Resolve,
+        Decode>(input, i + 1, selected) { |classes|::Result::Unsupported -> Status::Unsupported, |classes|::Result::Invalid { offset } -> Status::Invalid { offset: offset }, |classes|::Result::Closed { end } -> match end > i && end <= input.length { true -> terms::<Resolve, Decode, Properties>(input, selected, assertions, named, krefs, depth, end, groups, true), false -> Status::Unsupported } }, (input[i] == 93 || input[i] == 125) && !(selected in |options|::Mode::Legacy) ->
+            bad,
+        _ -> terms::<Resolve,
+        Decode, Properties>(input, selected, assertions, named, krefs, depth, i + 1, groups, true)
     };
     result
 }
 
-public machine check_with<const Resolve: |properties|::Resolver, const Decode: |text|::Decode>(
+public machine check_with_props<const Resolve: |properties|::Resolver, const Decode: |text|::Decode, const Properties: |ident|::Lookup>(
     input: @[u8],
     flags: @[u8]
 ) -> Status
@@ -122,7 +148,18 @@ public machine check_with<const Resolve: |properties|::Resolver, const Decode: |
     // Keep only the group numbers that must close as assertions.
     // Ordinary nested groups and sequential assertions use no extra slots.
     mutable assertions: [u64; 64];
-    terms::<Resolve, Decode>(input, |options|::select(flags, 0), @mutable assertions[..], 0, 0, 0, false)
+    mutable named: |group_names|::NameTable;
+    mutable krefs: |group_names|::KRefTable;
+    terms::<Resolve, Decode, Properties>(input, |options|::select(flags, 0), @mutable assertions[..], @mutable named, @mutable krefs, 0, 0, 0, false)
+}
+
+public machine check_with<const Resolve: |properties|::Resolver, const Decode: |text|::Decode>(
+    input: @[u8],
+    flags: @[u8]
+) -> Status
+    reaches none
+{
+    check_with_props::<Resolve, Decode, |ident|::defer_scalar>(input, flags)
 }
 
 public machine check<const Resolve: |properties|::Resolver>(

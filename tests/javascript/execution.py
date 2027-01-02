@@ -1597,6 +1597,21 @@ def controls():
         (r'"a, b, c".split(/,\s*/, 2).join("|")', "a|b"),
         ('"abc".split(/(?:)/).join("|")', "a|b|c"),
         ('"ab".split(/(x)?/).map(x => x === undefined ? "U" : x).join("|")', "a|U|b"),
+        # ES2018 RegExp named capture groups: (?<name>...), \k<name>, match.groups, $<name>
+        (r'let m = /(?<y>\d{4})-(?<m>\d{2})-(?<d>\d{2})/.exec("2027-01-02"); `${m[0]}|${m[1]}|${m.groups.y}|${m.groups.m}|${m.groups.d}`', "2027-01-02|2027|2027|01|02"),
+        (r'let m = "2027-01-02".match(/(?<y>\d{4})-(?<m>\d{2})/); `${m.groups.y}/${m.groups.m}|${m.index}`', "2027/01|0"),
+        (r'let m = /(?<a>x)?(?<b>y)/.exec("y"); `${m.groups.a}|${m.groups.b}`', "undefined|y"),
+        (r'let m = /(?<$a_1>\w+)-\k<$a_1>/.exec("foo-foo"); `${m[0]}|${m.groups.$a_1}`', "foo-foo|foo"),
+        (r'let m = /\k<a>(?<a>x)/.exec("x"); `${m[0]}|${m.groups.a}`', "x|x"),
+        (r'let m = /(?<\u0061>x)\k<\u{61}>/.exec("xx"); `${m[0]}|${m.groups.a}`', "xx|x"),
+        (r'let { first, second } = /(?<first>\w+) (?<second>\w+)/.exec("hello world").groups; `${second},${first}`', "world,hello"),
+        (r'"2027-01-02".replace(/(?<y>\d{4})-(?<m>\d{2})-(?<d>\d{2})/, "$<m>/$<d>/$<y>")', "01/02/2027"),
+        (r'"a1 b2".replaceAll(/(?<l>[a-z])(?<n>\d)/g, "$<n>$<l>")', "1a 2b"),
+        (r'"a".replace(/(?<a>a)/, "[$<missing>]")', "[]"),
+        (r'"b".replace(/(?<a>a)?(?<b>b)/, "[$<a>][$<b>]")', "[][b]"),
+        (r'"a".replace(/(a)/, "$<a>")', "$<a>"),
+        (r'"a".replace(/(?<a>a)/, "$<unterminated")', "$<unterminated"),
+        (r'let r = new RegExp("(?<tag>[a-z]+)=\\k<tag>"); r.exec("ab=ab").groups.tag', "ab"),
     ]:
         yield source, "s:" + text.encode("utf-16be").hex()
     for source, expected in [
@@ -1616,6 +1631,13 @@ def controls():
         ('/^(?=.*[a-z])(?=.*[0-9]).{4,}$/.test("abcd")', "false"),
         ('/foo(?=bar)/.exec("foobaz")', "null"),
         (r'"abc".match(/\d+/g)', "null"),
+        (r'Object.getPrototypeOf(/(?<a>x)/.exec("x").groups) === null', "true"),
+        (r'/(a)/.exec("a").groups === undefined', "true"),
+        (r'/(?<w>[a-z]+)-\k<w>/i.test("AbC-aBc")', "true"),
+        (r'/(?<w>[a-z]+)-\k<w>/.test("abc-def")', "false"),
+        (r'/\k<a>(?<a>x)/.test("x")', "true"),
+        (r'/\k/.test("k") && /\k<a>/.test("k<a>")', "true"),
+        (r'/[\k]/.test("k")', "true"),
     ]:
         yield source, expected
     for source, number in [
@@ -1638,7 +1660,10 @@ def controls():
         ('RegExp("[z-a]")', 6),
         ('RegExp("a{3,2}")', 6),
         ('RegExp("(?<=a)b")', 6),
-        ('RegExp("(?<x>a)")', 6),
+        ('RegExp("(?<a>a)(?<a>b)")', 6),
+        (r'RegExp("(?<a>a)\\k<b>")', 6),
+        (r'RegExp("\\k<a>", "u")', 6),
+        ('RegExp("(?<>a)")', 6),
         (r'RegExp("\\p{ASCII}", "u")', 6),
         ('"abc".replaceAll(/a/, "b")', 16),
         ('"abc".replace(/a/, x => x)', 13),
