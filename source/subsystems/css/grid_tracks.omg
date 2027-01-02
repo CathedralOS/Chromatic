@@ -3,6 +3,13 @@ use subsystems/css/size.omg;
 use subsystems/infra/ascii.omg;
 
 public const MAX_EXPLICIT_TRACKS: u64 = 16;
+public const MAX_AUTO_REPEAT_TRACKS: u64 = 4;
+public const MAX_AREA_NAME: u64 = 24;
+public const MAX_TEMPLATE_AREAS: u64 = 16;
+
+public const AUTO_REPEAT_NONE: u8 = 0;
+public const AUTO_REPEAT_FILL: u8 = 1;
+public const AUTO_REPEAT_FIT: u8 = 2;
 
 public const TRACK_AUTO: u8 = 0;
 public const TRACK_FIXED: u8 = 1;
@@ -18,6 +25,7 @@ public const TRACK_VMAX: u8 = 9;
 public const LINE_AUTO: u8 = 0;
 public const LINE_NUM: u8 = 1;
 public const LINE_SPAN: u8 = 2;
+public const LINE_AREA: u8 = 3;
 
 const MAX_PX_UNITS: u64 = 33554428 * 64;
 const MAX_LINE_MAG: u64 = 128;
@@ -33,14 +41,42 @@ public data GridTrack [copy] {
     min_val: u32;
 }
 
+// Explicit track list plus at most one CSS Grid 1 §7.2.3.2 auto-repeat
+// (`repeat(auto-fill|auto-fit, ...)`), spliced at `auto_repeat_pos`.
 public data GridTrackList [copy] {
     count: u8;
     tracks: [GridTrack; 16];
+    auto_repeat_mode: u8;
+    auto_repeat_pos: u8;
+    auto_repeat_count: u8;
+    auto_repeat_tracks: [GridTrack; 4];
+}
+
+// Case-sensitive CSS `<custom-ident>` for named grid areas and lines.
+public data AreaName [copy] {
+    len: u8;
+    bytes: [u8; 24];
+}
+
+public data GridAreaDef [copy] {
+    name: AreaName;
+    row_start: u8;
+    row_end: u8;
+    col_start: u8;
+    col_end: u8;
+}
+
+public data GridTemplateAreas [copy] {
+    rows: u8;
+    cols: u8;
+    count: u8;
+    areas: [GridAreaDef; 16];
 }
 
 public data GridLine [copy] {
     kind: u8;
     value: i32;
+    name: AreaName;
 }
 
 public data GridAutoFlow [copy] {
@@ -54,6 +90,12 @@ public data SpecifiedTrackList [copy] {
     case Unset;
     case Inherit;
     case Explicit(list: GridTrackList);
+}
+
+public data SpecifiedTemplateAreas [copy] {
+    case Unset;
+    case Inherit;
+    case Explicit(areas: GridTemplateAreas);
 }
 
 public data SpecifiedTrack [copy] {
@@ -72,6 +114,12 @@ public data TrackListParsed [copy] {
     ok: bool8;
     important: bool8;
     value: SpecifiedTrackList;
+}
+
+public data TemplateAreasParsed [copy] {
+    ok: bool8;
+    important: bool8;
+    value: SpecifiedTemplateAreas;
 }
 
 public data TrackParsed [copy] {
@@ -127,6 +175,22 @@ data FrScan [copy] {
     dot: bool8;
 }
 
+public machine empty_area_name(
+) -> AreaName
+    reaches none
+{
+    mutable name: AreaName;
+    name
+}
+
+public machine empty_template_areas(
+) -> GridTemplateAreas
+    reaches none
+{
+    mutable areas: GridTemplateAreas;
+    areas
+}
+
 public machine auto_track(
 ) -> GridTrack
     reaches none
@@ -144,7 +208,7 @@ public machine auto_line(
 ) -> GridLine
     reaches none
 {
-    GridLine { kind: LINE_AUTO, value: 0 }
+    GridLine { kind: LINE_AUTO, value: 0, name: empty_area_name() }
 }
 
 public machine empty_track_list(
@@ -153,6 +217,92 @@ public machine empty_track_list(
 {
     mutable list: GridTrackList;
     list
+}
+
+public machine is_fixed_breadth(
+    kind: u8
+) -> bool8
+    reaches none
+{
+    kind != TRACK_AUTO && kind != TRACK_FR
+}
+
+public machine is_fixed_size_track(
+    track: GridTrack
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match track.has_min {
+        false -> is_fixed_breadth(track.kind),
+        true -> is_fixed_breadth(track.min_kind) || is_fixed_breadth(track.kind)
+    };
+    ok
+}
+
+machine area_name_eq_loop(
+    a: @AreaName,
+    b: @AreaName,
+    len: u64,
+    cursor: u64
+) -> bool8
+    requires len <= MAX_AREA_NAME, cursor <= len
+    terminates by len - cursor
+    reaches none
+{
+    transition {
+        cursor == len -> true,
+        a.bytes[cursor] != b.bytes[cursor] -> false,
+        _ -> area_name_eq_loop(a, b, len, cursor + 1)
+    }
+}
+
+public machine area_name_eq(
+    a: @AreaName,
+    b: @AreaName
+) -> bool8
+    reaches none
+{
+    let la: u64 = a.len as u64;
+    let lb: u64 = b.len as u64;
+    transition {
+        la != lb || la > MAX_AREA_NAME -> false,
+        _ -> area_name_eq_loop(a, b, la, 0)
+    }
+}
+
+machine suffix_match_loop(
+    full: @AreaName,
+    suffix: @[u8],
+    offset: u64,
+    cursor: u64
+) -> bool8
+    requires offset <= MAX_AREA_NAME, suffix.length <= MAX_AREA_NAME, offset + suffix.length <= MAX_AREA_NAME, cursor <= suffix.length
+    terminates by suffix.length - cursor
+    reaches none
+{
+    transition {
+        cursor == suffix.length -> true,
+        full.bytes[offset + cursor] != suffix[cursor] -> false,
+        _ -> suffix_match_loop(full, suffix, offset, cursor + 1)
+    }
+}
+
+// Check whether `full` equals `base` concatenated with `suffix` (e.g. "-start" or "-end").
+public machine area_name_with_suffix(
+    full: @AreaName,
+    base: @AreaName,
+    suffix: @[u8]
+) -> bool8
+    reaches none
+{
+    let lf: u64 = full.len as u64;
+    let lb: u64 = base.len as u64;
+    let ok: bool8 = match {
+        lf > MAX_AREA_NAME || lb > MAX_AREA_NAME || suffix.length > MAX_AREA_NAME -> false,
+        lb + suffix.length != lf -> false,
+        _ -> area_name_eq_loop(full, base, lb, 0) && suffix_match_loop(full, suffix, lb, 0)
+    };
+    ok
 }
 
 machine ascii_eq_lower(
@@ -595,6 +745,46 @@ machine parse_inner_tracks(
     ok
 }
 
+machine all_tracks_fixed_size(
+    tracks: @[GridTrack],
+    count: u64,
+    index: u64
+) -> bool8
+    requires count <= tracks.length, index <= count
+    terminates by count - index
+    reaches none
+{
+    let ok: bool8 = match {
+        index == count -> true,
+        !is_fixed_size_track(tracks[index]) -> false,
+        _ -> all_tracks_fixed_size(tracks, count, index + 1)
+    };
+    ok
+}
+
+machine copy_auto_repeat_tracks(
+    dst: @mutable GridTrackList,
+    src: @GridTrackList,
+    count: u64,
+    index: u64
+)
+    requires count <= MAX_AUTO_REPEAT_TRACKS, count <= MAX_EXPLICIT_TRACKS, index <= count
+    terminates by count - index
+    reaches none
+{
+    let more: bool8 = index < count;
+    match more {
+        true -> {
+            dst.auto_repeat_tracks[index] = src.tracks[index];
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_auto_repeat_tracks(dst, src, count, index + 1),
+        false -> {}
+    }
+}
+
 machine parse_repeat_into(
     token: @[u8],
     list: @mutable GridTrackList
@@ -614,19 +804,56 @@ machine parse_repeat_into(
                     match c_start >= c_end {
                         true -> false,
                         false -> {
-                            let reps: u64 = parse_pos_int(@inner[c_start..c_end], MAX_EXPLICIT_TRACKS);
-                            match reps == 0 || reps > MAX_EXPLICIT_TRACKS {
-                                true -> false,
+                            let rep_tok: @[u8] = @inner[c_start..c_end];
+                            let auto_mode: u8 = match {
+                                ascii_eq_lower(rep_tok, "auto-fill", 0) -> AUTO_REPEAT_FILL,
+                                ascii_eq_lower(rep_tok, "auto-fit", 0) -> AUTO_REPEAT_FIT,
+                                _ -> AUTO_REPEAT_NONE
+                            };
+                            match auto_mode != AUTO_REPEAT_NONE {
+                                true ->
+                                    match list.auto_repeat_mode != AUTO_REPEAT_NONE {
+                                        true -> false,
+                                        false -> {
+                                            mutable sub: GridTrackList;
+                                            match parse_inner_tracks(@inner[comma + 1..], 0, @mutable sub) {
+                                                false -> false,
+                                                true -> {
+                                                    let sub_len: u64 = sub.count as u64;
+                                                    match sub_len == 0 || sub_len > MAX_AUTO_REPEAT_TRACKS || !all_tracks_fixed_size(
+                                                            @sub.tracks[..],
+                                                            sub_len,
+                                                            0
+                                                        ) {
+                                                        true -> false,
+                                                        false -> {
+                                                            list.auto_repeat_mode = auto_mode;
+                                                            list.auto_repeat_pos = list.count;
+                                                            list.auto_repeat_count = sub_len as u8;
+                                                            copy_auto_repeat_tracks(list, @sub, sub_len, 0);
+                                                            true
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
                                 false -> {
-                                    mutable sub: GridTrackList;
-                                    match parse_inner_tracks(@inner[comma + 1..], 0, @mutable sub) {
-                                        false -> false,
-                                        true -> {
-                                            let sub_len: u64 = sub.count as u64;
-                                            let cur_len: u64 = list.count as u64;
-                                            match sub_len == 0 || sub_len > MAX_EXPLICIT_TRACKS || cur_len > MAX_EXPLICIT_TRACKS || reps * sub_len > MAX_EXPLICIT_TRACKS - cur_len {
-                                                true -> false,
-                                                false -> append_track_copies(list, @sub, sub_len, reps, 0, 64)
+                                    let reps: u64 = parse_pos_int(rep_tok, MAX_EXPLICIT_TRACKS);
+                                    match reps == 0 || reps > MAX_EXPLICIT_TRACKS {
+                                        true -> false,
+                                        false -> {
+                                            mutable sub: GridTrackList;
+                                            match parse_inner_tracks(@inner[comma + 1..], 0, @mutable sub) {
+                                                false -> false,
+                                                true -> {
+                                                    let sub_len: u64 = sub.count as u64;
+                                                    let cur_len: u64 = list.count as u64;
+                                                    match sub_len == 0 || sub_len > MAX_EXPLICIT_TRACKS || cur_len > MAX_EXPLICIT_TRACKS || reps * sub_len > MAX_EXPLICIT_TRACKS - cur_len {
+                                                        true -> false,
+                                                        false -> append_track_copies(list, @sub, sub_len, reps, 0, 64)
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -641,6 +868,33 @@ machine parse_repeat_into(
     ok
 }
 
+machine finish_track_list(
+    list: @GridTrackList,
+    important: bool8
+) -> TrackListParsed
+    reaches none
+{
+    let count: u64 = list.count as u64;
+    let has_auto: bool8 = list.auto_repeat_mode != AUTO_REPEAT_NONE;
+    let valid: bool8 = match {
+        count > MAX_EXPLICIT_TRACKS -> false,
+        !has_auto -> count > 0,
+        _ -> all_tracks_fixed_size(@list.tracks[..], count, 0)
+    };
+    transition valid {
+        true -> TrackListParsed {
+                ok: true,
+                important: important,
+                value: SpecifiedTrackList::Explicit { list: $list }
+            },
+        false -> TrackListParsed {
+                ok: false,
+                important: false,
+                value: SpecifiedTrackList::Unset
+            }
+    }
+}
+
 machine scan_track_list(
     input: @[u8],
     pos: u64,
@@ -652,26 +906,10 @@ machine scan_track_list(
 {
     let start: u64 = |syntax|::skip(input, pos);
     let result: TrackListParsed = match {
-        start == input.length ->
-            match list.count > 0 {
-                true -> TrackListParsed {
-                        ok: true,
-                        important: false,
-                        value: SpecifiedTrackList::Explicit { list: $list }
-                    },
-                false -> TrackListParsed {
-                        ok: false,
-                        important: false,
-                        value: SpecifiedTrackList::Unset
-                    }
-            },
+        start == input.length -> finish_track_list(@$list, false),
         input[start] == 33 ->
-            match list.count > 0 && is_priority(input, start) {
-                true -> TrackListParsed {
-                        ok: true,
-                        important: true,
-                        value: SpecifiedTrackList::Explicit { list: $list }
-                    },
+            match is_priority(input, start) {
+                true -> finish_track_list(@$list, true),
                 false -> TrackListParsed {
                         ok: false,
                         important: false,
@@ -817,7 +1055,112 @@ public machine parse_single_track_value(
     result
 }
 
-// Parse one grid-line expression (without !important): auto | <nonzero-int> | span <pos-int> | <pos-int> span.
+machine is_area_name_byte(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte == 95 || byte == 45 || byte >= 128
+}
+
+machine is_ident_start_byte(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95 || byte >= 128
+}
+
+machine check_ident_bytes(
+    input: @[u8],
+    cursor: u64
+) -> bool8
+    requires cursor <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let ok: bool8 = match {
+        cursor == input.length -> true,
+        !is_area_name_byte(input[cursor]) -> false,
+        _ -> check_ident_bytes(input, cursor + 1)
+    };
+    ok
+}
+
+machine copy_area_name_bytes(
+    src: @[u8],
+    dst: @mutable AreaName,
+    cursor: u64
+)
+    requires src.length <= MAX_AREA_NAME, cursor <= src.length
+    terminates by src.length - cursor
+    reaches none
+{
+    let more: bool8 = cursor < src.length;
+    match more {
+        true -> {
+            dst.bytes[cursor] = src[cursor];
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_area_name_bytes(src, dst, cursor + 1),
+        false -> {}
+    }
+}
+
+data AreaNameResult [copy] {
+    ok: bool8;
+    name: AreaName;
+}
+
+// Parse a CSS `<custom-ident>` for grid line / area names (CSS Grid 1 §8.3).
+machine parse_area_ident(
+    token: @[u8]
+) -> AreaNameResult
+    reaches none
+{
+    let bad: AreaNameResult = AreaNameResult { ok: false, name: empty_area_name() };
+    let res: AreaNameResult = match {
+        token.length == 0 || token.length > MAX_AREA_NAME -> bad,
+        ascii_eq_lower(token, "auto", 0) || ascii_eq_lower(token, "span", 0) || ascii_eq_lower(token, "initial", 0) || ascii_eq_lower(token, "inherit", 0) || ascii_eq_lower(token, "unset", 0) || ascii_eq_lower(token, "default", 0) || ascii_eq_lower(token, "revert", 0) || ascii_eq_lower(token, "revert-layer", 0) ->
+            bad,
+        !check_ident_bytes(token, 0) -> bad,
+        is_ident_start_byte(token[0]) -> {
+            mutable out: AreaName;
+            out.len = token.length as u8;
+            copy_area_name_bytes(token, @mutable out, 0);
+            AreaNameResult { ok: true, name: out }
+        },
+        token[0] == 45 && token.length >= 2 && (is_ident_start_byte(token[1]) || token[1] == 45) -> {
+            mutable out: AreaName;
+            out.len = token.length as u8;
+            copy_area_name_bytes(token, @mutable out, 0);
+            AreaNameResult { ok: true, name: out }
+        },
+        _ -> bad
+    };
+    res
+}
+
+machine area_or_auto(
+    spec: SpecifiedGridLine
+) -> SpecifiedGridLine
+    reaches none
+{
+    let out: SpecifiedGridLine = match spec {
+        SpecifiedGridLine::Explicit { line } ->
+            match line.kind == LINE_AREA {
+                true -> spec,
+                false -> SpecifiedGridLine::Explicit { line: auto_line() }
+            },
+        _ -> SpecifiedGridLine::Explicit { line: auto_line() }
+    };
+    out
+}
+
+// Parse one grid-line expression (without !important):
+// auto | <nonzero-int> | span <pos-int> | <pos-int> span | <custom-ident>.
 machine parse_line_expr(
     input: @[u8]
 ) -> SpecifiedGridLine
@@ -837,8 +1180,18 @@ machine parse_line_expr(
                         _ -> {
                             let n: IntResult = parse_nonzero_int(t1);
                             match n.ok {
-                                true -> SpecifiedGridLine::Explicit { line: GridLine { kind: LINE_NUM, value: n.value } },
-                                false -> SpecifiedGridLine::Unset
+                                true -> SpecifiedGridLine::Explicit {
+                                        line: GridLine { kind: LINE_NUM, value: n.value, name: empty_area_name() }
+                                    },
+                                false -> {
+                                    let ident: AreaNameResult = parse_area_ident(t1);
+                                    match ident.ok {
+                                        true -> SpecifiedGridLine::Explicit {
+                                                line: GridLine { kind: LINE_AREA, value: 0, name: ident.name }
+                                            },
+                                        false -> SpecifiedGridLine::Unset
+                                    }
+                                }
                             }
                         }
                     },
@@ -854,14 +1207,18 @@ machine parse_line_expr(
                                     let mag: u64 = parse_pos_int(t2, MAX_LINE_MAG);
                                     match mag == 0 {
                                         true -> SpecifiedGridLine::Unset,
-                                        false -> SpecifiedGridLine::Explicit { line: GridLine { kind: LINE_SPAN, value: mag as i32 } }
+                                        false -> SpecifiedGridLine::Explicit {
+                                                line: GridLine { kind: LINE_SPAN, value: mag as i32, name: empty_area_name() }
+                                            }
                                     }
                                 },
                                 ascii_eq_lower(t2, "span", 0) -> {
                                     let mag: u64 = parse_pos_int(t1, MAX_LINE_MAG);
                                     match mag == 0 {
                                         true -> SpecifiedGridLine::Unset,
-                                        false -> SpecifiedGridLine::Explicit { line: GridLine { kind: LINE_SPAN, value: mag as i32 } }
+                                        false -> SpecifiedGridLine::Explicit {
+                                                line: GridLine { kind: LINE_SPAN, value: mag as i32, name: empty_area_name() }
+                                            }
                                     }
                                 },
                                 _ -> SpecifiedGridLine::Unset
@@ -1024,12 +1381,11 @@ public machine parse_grid_line_shorthand(
                                     let first: SpecifiedGridLine = parse_line_expr(trimmed);
                                     match first in SpecifiedGridLine::Unset {
                                         true -> bad,
-                                        false ->
-                                            LinePairParsed {
+                                        false -> LinePairParsed {
                                                 ok: true,
                                                 important: split.important,
                                                 start: first,
-                                                end: SpecifiedGridLine::Explicit { line: auto_line() }
+                                                end: area_or_auto(first)
                                             }
                                     }
                                 }
@@ -1112,15 +1468,17 @@ public machine parse_grid_area_shorthand(
                                     let p1: SpecifiedGridLine = parse_line_expr(trimmed);
                                     match p1 in SpecifiedGridLine::Unset {
                                         true -> bad,
-                                        false ->
+                                        false -> {
+                                            let propagated: SpecifiedGridLine = area_or_auto(p1);
                                             AreaParsed {
                                                 ok: true,
                                                 important: split.important,
                                                 row_start: p1,
-                                                col_start: auto_spec,
-                                                row_end: auto_spec,
-                                                col_end: auto_spec
+                                                col_start: propagated,
+                                                row_end: propagated,
+                                                col_end: propagated
                                             }
+                                        }
                                     }
                                 }
                             },
@@ -1140,8 +1498,8 @@ public machine parse_grid_area_shorthand(
                                                 important: split.important,
                                                 row_start: p1,
                                                 col_start: p2,
-                                                row_end: auto_spec,
-                                                col_end: auto_spec
+                                                row_end: area_or_auto(p1),
+                                                col_end: area_or_auto(p2)
                                             }
                                     }
                                 },
@@ -1165,7 +1523,7 @@ public machine parse_grid_area_shorthand(
                                                         row_start: p1,
                                                         col_start: p2,
                                                         row_end: p3,
-                                                        col_end: auto_spec
+                                                        col_end: area_or_auto(p2)
                                                     }
                                             }
                                         },
@@ -1200,6 +1558,371 @@ public machine parse_grid_area_shorthand(
         }
     };
     result
+}
+
+// --- CSS Grid 1 §7.3 `grid-template-areas` parser & rectangle validator ---
+
+machine scan_quoted_string_end(
+    input: @[u8],
+    quote: u8,
+    cursor: u64
+) -> u64
+    requires cursor <= input.length
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    transition {
+        cursor == input.length -> input.length,
+        input[cursor] == 10 || input[cursor] == 13 || input[cursor] == 12 || input[cursor] == 92 -> input.length,
+        input[cursor] == quote -> cursor,
+        _ -> scan_quoted_string_end(input, quote, cursor + 1)
+    }
+}
+
+machine skip_dots(
+    input: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= input.length
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    transition {
+        cursor == input.length || input[cursor] != 46 -> cursor,
+        _ -> skip_dots(input, cursor + 1)
+    }
+}
+
+machine scan_cell_name_end(
+    input: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= input.length
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let stop: u64 = match {
+        cursor == input.length || !is_area_name_byte(input[cursor]) -> cursor,
+        _ -> scan_cell_name_end(input, cursor + 1)
+    };
+    stop
+}
+
+machine find_area_index(
+    areas: @GridTemplateAreas,
+    name: @AreaName,
+    count: u64,
+    index: u64
+) -> u64
+    requires count <= MAX_TEMPLATE_AREAS, index <= count
+    terminates by count - index
+    reaches none
+{
+    let pos: u64 = match {
+        index == count -> count,
+        area_name_eq(@areas.areas[index].name, name) -> index,
+        _ -> find_area_index(areas, name, count, index + 1)
+    };
+    pos
+}
+
+data RowParseResult [copy] {
+    ok: bool8;
+    cols: u64;
+}
+
+machine parse_area_row_tokens(
+    row_text: @[u8],
+    cursor: u64,
+    row_idx: u64,
+    col_idx: u64,
+    cells: @mutable [u8; 256],
+    areas: @mutable GridTemplateAreas
+) -> RowParseResult
+    requires cursor <= row_text.length, row_idx < MAX_EXPLICIT_TRACKS, col_idx <= MAX_EXPLICIT_TRACKS
+    terminates by row_text.length - cursor
+    reaches none
+{
+    let bad: RowParseResult = RowParseResult { ok: false, cols: 0 };
+    let res: RowParseResult = match {
+        cursor == row_text.length -> RowParseResult { ok: col_idx > 0, cols: col_idx },
+        |ascii|::space(row_text[cursor]) -> parse_area_row_tokens(row_text, cursor + 1, row_idx, col_idx, cells, areas),
+        col_idx >= MAX_EXPLICIT_TRACKS -> bad,
+        row_text[cursor] == 46 -> {
+            let next: u64 = skip_dots(row_text, cursor + 1);
+            cells[row_idx * MAX_EXPLICIT_TRACKS + col_idx] = 0;
+            parse_area_row_tokens(row_text, next, row_idx, col_idx + 1, cells, areas)
+        },
+        is_area_name_byte(row_text[cursor]) -> {
+            let stop: u64 = scan_cell_name_end(row_text, cursor + 1);
+            let tok: @[u8] = @row_text[cursor..stop];
+            match tok.length == 0 || tok.length > MAX_AREA_NAME {
+                true -> bad,
+                false -> {
+                    mutable nm: AreaName;
+                    nm.len = tok.length as u8;
+                    copy_area_name_bytes(tok, @mutable nm, 0);
+                    let acount: u64 = areas.count as u64;
+                    match acount > MAX_TEMPLATE_AREAS {
+                        true -> bad,
+                        false -> {
+                            let existing: u64 = find_area_index(@$areas, @nm, acount, 0);
+                            match existing < acount {
+                                true -> {
+                                    let r0: u8 = areas.areas[existing].row_start;
+                                    let r1: u8 = areas.areas[existing].row_end;
+                                    let c0: u8 = areas.areas[existing].col_start;
+                                    let c1: u8 = areas.areas[existing].col_end;
+                                    let ru: u8 = row_idx as u8;
+                                    let cu: u8 = col_idx as u8;
+                                    match ru < r0 {
+                                        true -> {
+                                            areas.areas[existing].row_start = ru;
+                                        },
+                                        false -> {}
+                                    };
+                                    match ru + 1 > r1 {
+                                        true -> {
+                                            areas.areas[existing].row_end = ru + 1;
+                                        },
+                                        false -> {}
+                                    };
+                                    match cu < c0 {
+                                        true -> {
+                                            areas.areas[existing].col_start = cu;
+                                        },
+                                        false -> {}
+                                    };
+                                    match cu + 1 > c1 {
+                                        true -> {
+                                            areas.areas[existing].col_end = cu + 1;
+                                        },
+                                        false -> {}
+                                    };
+                                    cells[row_idx * MAX_EXPLICIT_TRACKS + col_idx] = (existing + 1) as u8;
+                                    parse_area_row_tokens(row_text, stop, row_idx, col_idx + 1, cells, areas)
+                                },
+                                false ->
+                                    match acount >= MAX_TEMPLATE_AREAS {
+                                        true -> bad,
+                                        false -> {
+                                            areas.areas[acount] = GridAreaDef {
+                                                name: nm,
+                                                row_start: row_idx as u8,
+                                                row_end: (row_idx + 1) as u8,
+                                                col_start: col_idx as u8,
+                                                col_end: (col_idx + 1) as u8
+                                            };
+                                            areas.count = (acount + 1) as u8;
+                                            cells[row_idx * MAX_EXPLICIT_TRACKS + col_idx] = (acount + 1) as u8;
+                                            parse_area_row_tokens(row_text, stop, row_idx, col_idx + 1, cells, areas)
+                                        }
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        _ -> bad
+    };
+    res
+}
+
+machine verify_rect_cols(
+    cells: @[u8; 256],
+    row: u64,
+    col: u64,
+    col_end: u64,
+    tag: u8
+) -> bool8
+    requires row < MAX_EXPLICIT_TRACKS, col <= col_end, col_end <= MAX_EXPLICIT_TRACKS
+    terminates by col_end - col
+    reaches none
+{
+    transition {
+        col == col_end -> true,
+        cells[row * MAX_EXPLICIT_TRACKS + col] != tag -> false,
+        _ -> verify_rect_cols(cells, row, col + 1, col_end, tag)
+    }
+}
+
+machine verify_rect_rows(
+    cells: @[u8; 256],
+    row: u64,
+    row_end: u64,
+    col_start: u64,
+    col_end: u64,
+    tag: u8
+) -> bool8
+    requires row <= row_end, row_end <= MAX_EXPLICIT_TRACKS, col_start <= col_end, col_end <= MAX_EXPLICIT_TRACKS
+    terminates by row_end - row
+    reaches none
+{
+    let ok: bool8 = match {
+        row == row_end -> true,
+        !verify_rect_cols(cells, row, col_start, col_end, tag) -> false,
+        _ -> verify_rect_rows(cells, row + 1, row_end, col_start, col_end, tag)
+    };
+    ok
+}
+
+machine verify_all_area_rects(
+    cells: @[u8; 256],
+    areas: @GridTemplateAreas,
+    count: u64,
+    index: u64
+) -> bool8
+    requires count <= MAX_TEMPLATE_AREAS, index <= count
+    terminates by count - index
+    reaches none
+{
+    let ok: bool8 = match index == count {
+        true -> true,
+        false -> {
+            let def: GridAreaDef = areas.areas[index];
+            let r0: u64 = def.row_start as u64;
+            let r1: u64 = def.row_end as u64;
+            let c0: u64 = def.col_start as u64;
+            let c1: u64 = def.col_end as u64;
+            match r0 >= r1 || r1 > MAX_EXPLICIT_TRACKS || c0 >= c1 || c1 > MAX_EXPLICIT_TRACKS {
+                true -> false,
+                false ->
+                    match verify_rect_rows(cells, r0, r1, c0, c1, (index + 1) as u8) {
+                        true -> verify_all_area_rects(cells, areas, count, index + 1),
+                        false -> false
+                    }
+            }
+        }
+    };
+    ok
+}
+
+machine scan_template_area_strings(
+    input: @[u8],
+    pos: u64,
+    row_idx: u64,
+    expected_cols: u64,
+    cells: @mutable [u8; 256],
+    areas: @mutable GridTemplateAreas
+) -> TemplateAreasParsed
+    requires pos <= input.length, row_idx <= MAX_EXPLICIT_TRACKS, expected_cols <= MAX_EXPLICIT_TRACKS
+    terminates by input.length - pos
+    reaches none
+{
+    let bad: TemplateAreasParsed = TemplateAreasParsed {
+        ok: false,
+        important: false,
+        value: SpecifiedTemplateAreas::Unset
+    };
+    let start: u64 = |syntax|::skip(input, pos);
+    let res: TemplateAreasParsed = match {
+        start == input.length -> {
+            let acount: u64 = areas.count as u64;
+            match row_idx == 0 || expected_cols == 0 || acount > MAX_TEMPLATE_AREAS {
+                true -> bad,
+                false ->
+                    match verify_all_area_rects(@$cells, @$areas, acount, 0) {
+                        false -> bad,
+                        true -> {
+                            areas.rows = row_idx as u8;
+                            areas.cols = expected_cols as u8;
+                            TemplateAreasParsed {
+                                ok: true,
+                                important: false,
+                                value: SpecifiedTemplateAreas::Explicit { areas: $areas }
+                            }
+                        }
+                    }
+            }
+        },
+        input[start] == 33 -> {
+            let acount: u64 = areas.count as u64;
+            match row_idx == 0 || expected_cols == 0 || acount > MAX_TEMPLATE_AREAS || !is_priority(input, start) {
+                true -> bad,
+                false ->
+                    match verify_all_area_rects(@$cells, @$areas, acount, 0) {
+                        false -> bad,
+                        true -> {
+                            areas.rows = row_idx as u8;
+                            areas.cols = expected_cols as u8;
+                            TemplateAreasParsed {
+                                ok: true,
+                                important: true,
+                                value: SpecifiedTemplateAreas::Explicit { areas: $areas }
+                            }
+                        }
+                    }
+            }
+        },
+        (input[start] == 34 || input[start] == 39) && row_idx < MAX_EXPLICIT_TRACKS -> {
+            let quote: u8 = input[start];
+            let close: u64 = scan_quoted_string_end(input, quote, start + 1);
+            match close >= input.length {
+                true -> bad,
+                false -> {
+                    let row_res: RowParseResult = parse_area_row_tokens(@input[start + 1..close], 0, row_idx, 0, cells, areas);
+                    match !row_res.ok || row_res.cols > MAX_EXPLICIT_TRACKS || (row_idx > 0 && row_res.cols != expected_cols) {
+                        true -> bad,
+                        false -> scan_template_area_strings(input, close + 1, row_idx + 1, row_res.cols, cells, areas)
+                    }
+                }
+            }
+        },
+        _ -> bad
+    };
+    res
+}
+
+// Parse `grid-template-areas` value: none | initial | unset | inherit | <string>+ [!important].
+public machine parse_template_areas(
+    input: @[u8]
+) -> TemplateAreasParsed
+    reaches none
+{
+    let bad: TemplateAreasParsed = TemplateAreasParsed {
+        ok: false,
+        important: false,
+        value: SpecifiedTemplateAreas::Unset
+    };
+    let start: u64 = |syntax|::skip(input, 0);
+    let res: TemplateAreasParsed = match start >= input.length {
+        true -> bad,
+        false ->
+            match input[start] == 34 || input[start] == 39 {
+                true -> {
+                    mutable cells: [u8; 256];
+                    mutable areas: GridTemplateAreas;
+                    scan_template_area_strings(input, start, 0, 0, @mutable cells, @mutable areas)
+                },
+                false -> {
+                    let stop: u64 = |syntax|::value_end(input, start);
+                    let rest: u64 = |syntax|::skip(input, stop);
+                    let first: @[u8] = @input[start..stop];
+                    let imp: bool8 = rest < input.length && is_priority(input, rest);
+                    let single_only: bool8 = rest == input.length || imp;
+                    match {
+                        single_only && (ascii_eq_lower(first, "none", 0) || ascii_eq_lower(first, "initial", 0) || ascii_eq_lower(first, "unset", 0)) ->
+                            TemplateAreasParsed {
+                                ok: true,
+                                important: imp,
+                                value: SpecifiedTemplateAreas::Explicit { areas: empty_template_areas() }
+                            },
+                        single_only && ascii_eq_lower(first, "inherit", 0) ->
+                            TemplateAreasParsed {
+                                ok: true,
+                                important: imp,
+                                value: SpecifiedTemplateAreas::Inherit
+                            },
+                        _ -> bad
+                    }
+                }
+            }
+    };
+    res
 }
 
 machine resolve_font_val(
@@ -1278,6 +2001,31 @@ machine resolve_list_loop(
     }
 }
 
+machine resolve_auto_repeat_loop(
+    src: @GridTrackList,
+    dst: @mutable GridTrackList,
+    count: u64,
+    font_size: u32,
+    root_font_size: u32,
+    index: u64
+)
+    requires count <= MAX_AUTO_REPEAT_TRACKS, index <= count
+    terminates by count - index
+    reaches none
+{
+    let more: bool8 = index < count;
+    match more {
+        true -> {
+            dst.auto_repeat_tracks[index] = resolve_track_font(src.auto_repeat_tracks[index], font_size, root_font_size);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> resolve_auto_repeat_loop(src, dst, count, font_size, root_font_size, index + 1),
+        false -> {}
+    }
+}
+
 public machine resolve_track_list_font(
     list: GridTrackList,
     font_size: u32,
@@ -1290,9 +2038,18 @@ public machine resolve_track_list_font(
         true -> MAX_EXPLICIT_TRACKS,
         false -> list.count as u64
     };
+    let rep_count: u64 = match (list.auto_repeat_count as u64) > MAX_AUTO_REPEAT_TRACKS {
+        true -> MAX_AUTO_REPEAT_TRACKS,
+        false -> list.auto_repeat_count as u64
+    };
     out.count = count as u8;
+    out.auto_repeat_mode = list.auto_repeat_mode;
+    out.auto_repeat_pos = list.auto_repeat_pos;
+    out.auto_repeat_count = rep_count as u8;
     mutable src_copy: GridTrackList = list;
     src_copy.count = count as u8;
+    src_copy.auto_repeat_count = rep_count as u8;
     resolve_list_loop(@src_copy, @mutable out, count, font_size, root_font_size, 0);
+    resolve_auto_repeat_loop(@src_copy, @mutable out, rep_count, font_size, root_font_size, 0);
     out
 }

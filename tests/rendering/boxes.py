@@ -512,7 +512,10 @@ class BlockTests(unittest.TestCase):
                        DOCTYPE + "<link rel=stylesheet disabled type=text/plain>",
                        DOCTYPE + "<link rel=stylesheet>", DOCTYPE + "<link>", "<div>", "<!doctype svg>", DOCTYPE + "visible text",
                        DOCTYPE + "<span>", DOCTYPE + "<div hidden>",
-                       DOCTYPE + "<style>@layer base{div{}}</style>",
+                       DOCTYPE + "<style>@keyframes k{}</style>",
+                       DOCTYPE + "<div style='display:grid;grid-template-columns:repeat(auto-fill,1fr)'>",
+                       DOCTYPE + "<div style='display:grid;grid-template-areas:\"a a\" \"a b\"'>",
+                       DOCTYPE + "<div style='display:grid;grid-template-areas:\"a b\"'><div style='grid-area:missing'></div></div>",
                        DOCTYPE + "<style>@media (prefers-color-scheme:dark){div{}}</style>",
                        DOCTYPE + "<div style='aspect-ratio:-1'>",
                        DOCTYPE + "<div style='aspect-ratio:16px / 9px'>",
@@ -774,6 +777,73 @@ class BlockTests(unittest.TestCase):
             ["div", 6826, 23040, 12374, 1920],
             ["div", 0, 25600, 6186, 2560],
             ["div", 6826, 25600, 12374, 3840],
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(boxes(source, psi=psi)[2:], expected_divs)
+
+    def test_css_grid_areas_and_auto_repeat(self):
+        source = DOCTYPE + """
+            <style>
+              html, body { margin: 0; padding: 0; font-size: 16px; }
+              #g1 { display: grid; width: 400px; grid-template-columns: 100px 1fr 80px;
+                    grid-template-rows: 40px 100px 30px; gap: 10px;
+                    grid-template-areas: "hdr hdr hdr" "nav main aside" "ftr ftr ."; }
+              #g1 .h { grid-area: hdr; } #g1 .n { grid-area: nav; } #g1 .m { grid-area: main; }
+              #g1 .a { grid-area: aside; } #g1 .f { grid-area: ftr; }
+              #g2 { display: grid; width: 300px; grid-template-areas: "a b" "a c"; grid-auto-rows: 40px; }
+              #g2 .a { grid-area: a; } #g2 .b { grid-area: b; } #g2 .c { grid-area: c; }
+              #g3 { display: grid; width: 300px; grid-template-columns: 100px 100px 100px; grid-template-rows: 50px 50px;
+                    grid-template-areas: "a b c" "a d d"; }
+              #g3 .x { grid-row: a; grid-column: b-start / c-end; }
+              #g3 .y { grid-row-start: d-start; grid-column: d; }
+              #g4 { display: grid; width: 350px; gap: 10px;
+                    grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); grid-auto-rows: 30px; }
+              #g5 { display: grid; width: 350px; gap: 10px;
+                    grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); grid-auto-rows: 30px; }
+              #g6 { display: grid; width: 350px; gap: 10px; justify-content: space-between;
+                    grid-template-columns: repeat(auto-fit, 80px); grid-auto-rows: 30px; }
+              #g7 { display: grid; width: 300px; gap: 10px;
+                    grid-template-columns: 40px repeat(auto-fill, 60px) 50px; grid-auto-rows: 30px; }
+              #g8 { display: grid; width: 320px; gap: 10px;
+                    grid-template-columns: repeat(auto-fit, 80px); grid-auto-rows: 30px; }
+              #g8 .i1 { grid-column: 1; } #g8 .i2 { grid-column: 3; }
+              #g9 { display: grid; width: 100px; height: 150px; gap: 10px;
+                    grid-template-columns: 100px; grid-template-rows: repeat(auto-fit, minmax(40px, 1fr)); }
+            </style>
+            <div id=g1><div class=h></div><div class=n></div><div class=m></div><div class=a></div><div class=f></div></div>
+            <div id=g2><div class=a></div><div class=b></div><div class=c></div></div>
+            <div id=g3><div class=x></div><div class=y></div></div>
+            <div id=g4><div></div><div></div></div>
+            <div id=g5><div></div><div></div></div>
+            <div id=g6><div></div><div></div></div>
+            <div id=g7><div></div><div></div><div></div><div></div><div></div></div>
+            <div id=g8><div class=i1></div><div class=i2></div></div>
+            <div id=g9><div></div></div>"""
+        # Expected border-box coordinates in 1/64 CSS px (verified exact against Chrome 158):
+        def row(x, y, w, h):
+            return ["div", x * 64, y * 64, w * 64, h * 64]
+        expected_divs = [
+            # g1 (y=0, h=190): holy grail
+            row(0, 0, 400, 190), row(0, 0, 400, 40), row(0, 50, 100, 100),
+            row(110, 50, 200, 100), row(320, 50, 80, 100), row(0, 160, 310, 30),
+            # g2 (y=190, h=80): implicit explicit grid from areas
+            row(0, 190, 300, 80), row(0, 190, 150, 80), row(150, 190, 150, 40), row(150, 230, 150, 40),
+            # g3 (y=270, h=100): named -start/-end lines
+            row(0, 270, 300, 100), row(100, 270, 200, 100), row(100, 320, 200, 50),
+            # g4 (y=370, h=30): auto-fill minmax(100px, 1fr) -> 3 tracks @ 110px
+            row(0, 370, 350, 30), row(0, 370, 110, 30), row(120, 370, 110, 30),
+            # g5 (y=400, h=30): auto-fit minmax(100px, 1fr) -> 2 active tracks @ 170px
+            row(0, 400, 350, 30), row(0, 400, 170, 30), row(180, 400, 170, 30),
+            # g6 (y=430, h=30): auto-fit 80px + space-between -> x=0, x=270
+            row(0, 430, 350, 30), row(0, 430, 80, 30), row(270, 430, 80, 30),
+            # g7 (y=460, h=70): 40px repeat(auto-fill, 60px) 50px -> 4 cols (40,60,60,50)
+            row(0, 460, 300, 70), row(0, 460, 40, 30), row(50, 460, 60, 30),
+            row(120, 460, 60, 30), row(190, 460, 50, 30), row(0, 500, 40, 30),
+            # g8 (y=530, h=30): auto-fit middle track collapse -> x=0, x=90
+            row(0, 530, 320, 30), row(0, 530, 80, 30), row(90, 530, 80, 30),
+            # g9 (y=560, h=150): auto-fit rows -> 1 active row stretches to 150px
+            row(0, 560, 100, 150), row(0, 560, 100, 150),
         ]
         for psi in (False, True):
             with self.subTest(psi=psi):

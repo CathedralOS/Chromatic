@@ -522,6 +522,43 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(px(350, 130), b"\xcc\x66\x00")
         self.assertEqual(px(500, 20), WHITE)
 
+    def test_css_grid_areas_and_auto_repeat_paint(self):
+        pixels = paint("""
+            <style>
+              html, body { margin: 0; background: #ffffff; }
+              .page { display: grid; width: 400px; grid-template-columns: 100px 1fr 80px;
+                      grid-template-rows: 40px 80px 30px; gap: 10px; background: #eeeeee;
+                      grid-template-areas: "hdr hdr hdr" "nav main aside" "ftr ftr ."; }
+              .hdr { grid-area: hdr; background: #113366; }
+              .nav { grid-area: nav; background: #227744; }
+              .main { grid-area: main; background: #cc5522; }
+              .aside { grid-area: aside; background: #663399; }
+              .ftr { grid-area: ftr; background: #333333; }
+              .cards { display: grid; width: 350px; gap: 10px; background: #dddddd;
+                       grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); grid-auto-rows: 40px; }
+              .c1 { background: #aa1122; }
+              .c2 { background: #1166aa; }
+            </style>
+            <div class=page>
+              <div class=hdr></div><div class=nav></div><div class=main></div>
+              <div class=aside></div><div class=ftr></div>
+            </div>
+            <div class=cards><div class=c1></div><div class=c2></div></div>""")
+        px = lambda x, y: pixels[(y * WIDTH + x) * 3:(y * WIDTH + x) * 3 + 3]
+        # Holy grail areas: hdr (0..400, 0..40), nav (0..100, 50..130), main (110..310, 50..130),
+        # aside (320..400, 50..130), ftr (0..310, 140..170), empty '.' cell (320..400, 140..170).
+        self.assertEqual(px(200, 20), b"\x11\x33\x66")
+        self.assertEqual(px(50, 90), b"\x22\x77\x44")
+        self.assertEqual(px(210, 90), b"\xcc\x55\x22")
+        self.assertEqual(px(360, 90), b"\x66\x33\x99")
+        self.assertEqual(px(150, 155), b"\x33\x33\x33")
+        self.assertEqual(px(360, 155), b"\xee\xee\xee")
+        # Cards row starts at y=170: 2 items in auto-fit expand to 170px each (0..170 and 180..350), gap 170..180.
+        self.assertEqual(px(85, 190), b"\xaa\x11\x22")
+        self.assertEqual(px(175, 190), b"\xdd\xdd\xdd")
+        self.assertEqual(px(265, 190), b"\x11\x66\xaa")
+        self.assertEqual(px(360, 190), WHITE)
+
     def test_linear_gradient_rendering(self):
         pixels = paint(
             "<style>:root{--g:linear-gradient(to right, currentcolor, blue);}</style>"
@@ -751,7 +788,13 @@ class BackgroundTests(unittest.TestCase):
                        DOCTYPE + "<div style='display:inline-grid'>",
                        DOCTYPE + "<div style='display:grid;grid-template-columns:minmax(1fr,100px)'>",
                        DOCTYPE + "<div style='display:grid;grid-template-columns:repeat(0,1fr)'>",
-                       DOCTYPE + "<div style='display:grid;grid-template-columns:repeat(auto-fill,100px)'>",
+                       DOCTYPE + "<div style='display:grid;grid-template-columns:repeat(auto-fill,1fr)'>",
+                       DOCTYPE + "<div style='display:grid;grid-template-columns:repeat(auto-fit,auto)'>",
+                       DOCTYPE + "<div style='display:grid;grid-template-columns:repeat(auto-fill,50px) repeat(auto-fit,50px)'>",
+                       DOCTYPE + "<div style='display:grid;grid-template-columns:1fr repeat(auto-fill,50px)'>",
+                       DOCTYPE + "<div style='display:grid;grid-template-areas:\"a a\" \"a b\"'>",
+                       DOCTYPE + "<div style='display:grid;grid-template-areas:\"a b\" \"c\"'>",
+                       DOCTYPE + "<div style='display:grid;grid-template-areas:\"a b\"'><div style='grid-area:missing'></div></div>",
                        DOCTYPE + "<div style='display:grid;grid-template-columns:[a] 100px [b]'>",
                        DOCTYPE + "<div style='display:grid'><div style='grid-column:0'></div></div>",
                        DOCTYPE + "<div style='display:grid'><div style='grid-row:span 0'></div></div>",
