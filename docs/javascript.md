@@ -1222,10 +1222,39 @@ support nested ES6 array and object destructuring binding patterns:
   and ES6 `class extends Map`/`Set` subclassing (default and explicit `super(...)`
   constructors) are supported.
 - Bounded heap capacities (`32` collections, `512` live/tombstone entries, `32`
-  collection iterators) fail closed with `Limit`; `WeakMap`, `WeakSet`,
-  `Map.groupBy`, ES2025 `Set` set-theory methods, custom `[Symbol.iterator]`
-  protocols, and incompatible receivers (such as `Map.prototype.size` or
-  `Map.prototype.get.call({}, k)`) fail closed as `Unsupported`.
+  collection iterators) fail closed with `Limit`; `Map.groupBy`, ES2025 `Set`
+  set-theory methods, custom `[Symbol.iterator]` overrides on `Map`/`Set`
+  prototypes, and incompatible `Map`/`Set` receivers (such as
+  `Map.prototype.size` or `Map.prototype.get.call({}, k)`) fail closed as
+  `Unsupported`.
+
+### WeakMap and WeakSet collections
+
+- `WeakMap` and `WeakSet` constructors require `new` (calling `WeakMap()` or
+  `WeakSet()` without `new` throws `TypeError`) and accept no argument, `null`,
+  `undefined`, or a supported iterable (arrays, `Map`/`Set`/collection iterators,
+  or objects with `[Symbol.iterator]`; non-iterable arguments such as `{}` throw
+  `TypeError`).
+- Keys (`WeakMap`) and values (`WeakSet`) follow ES2023 `CanBeHeldWeakly`:
+  objects, arrays, functions, `RegExp` instances, builtin objects, and
+  non-registered symbols (`Symbol(...)`) are accepted; primitive values and
+  registry symbols (`Symbol.for(...)`) throw `TypeError` on `set`/`add` (and
+  in constructor iterables) while `get` returns `undefined` and `has`/`delete`
+  return `false`.
+- Prototype methods enforce receiver brand checks (non-objects and mismatched
+  receivers such as `WeakMap.prototype.get.call(new WeakSet(), k)` throw
+  `TypeError`):
+  - `WeakMap.prototype`: `.get(key)`, `.set(key, value)` (returns `this`),
+    `.has(key)`, `.delete(key)`, and `[Symbol.toStringTag] === "WeakMap"`.
+  - `WeakSet.prototype`: `.add(value)` (returns `this`), `.has(value)`,
+    `.delete(value)`, and `[Symbol.toStringTag] === "WeakSet"`.
+- `WeakMap` and `WeakSet` instances are non-iterable (no `[Symbol.iterator]`),
+  support `Object.prototype.toString` (`"[object WeakMap]"` / `"[object WeakSet]"`),
+  `instanceof`, and ES6 `class extends WeakMap`/`WeakSet` subclassing. They share
+  the bounded collection pool (`Limit` on overflow). Overriding
+  `WeakMap.prototype.set` / `WeakSet.prototype.add` during construction,
+  `IteratorClose` on infinite iterables, and ES2026 `getOrInsert*` methods are
+  not implemented and fail closed.
 
 ### Property descriptors, Object integrity, and `Object.prototype.toString`
 

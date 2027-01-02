@@ -1030,6 +1030,8 @@ machine read_object_prop_k(
                     let tag_kind: u8 = match {
                         |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::MapProto, obj_val) -> |builtins|::BUILTIN_MAP_PROTO,
                         |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::SetProto, obj_val) -> |builtins|::BUILTIN_SET_PROTO,
+                        |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::WeakMapProto, obj_val) -> |builtins|::BUILTIN_WEAK_MAP_PROTO,
+                        |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::WeakSetProto, obj_val) -> |builtins|::BUILTIN_WEAK_SET_PROTO,
                         |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::MapIterProto, obj_val) -> |builtins|::BUILTIN_MAP_ITER_PROTO,
                         |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::SetIterProto, obj_val) -> |builtins|::BUILTIN_SET_ITER_PROTO,
                         |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::ArrayIterProto, obj_val) -> |builtins|::BUILTIN_ARR_ITER_PROTO,
@@ -2028,6 +2030,32 @@ machine callee_unwraps_to_map_or_set(
     ok
 }
 
+machine callee_unwraps_to_weak_coll(
+    heap: @|heap|::Heap,
+    callee: |primitive|::Value,
+    depth: u64
+) -> bool8
+    terminates by depth
+    reaches none
+{
+    let ok: bool8 = match depth == 0 {
+        true -> false,
+        false ->
+            match callee {
+                |primitive|::Value::Builtin { kind } -> kind == |primitive|::BUILTIN_WEAK_MAP || kind == |primitive|::BUILTIN_WEAK_SET,
+                |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } -> {
+                    let meta: |heap|::FuncMeta = |heap|::func_meta(heap, fn_id);
+                    match meta.initialized && meta.is_default_ctor && meta.is_derived_ctor && meta.has_super_ctor {
+                        true -> callee_unwraps_to_weak_coll(heap, meta.super_ctor, depth - 1),
+                        false -> false
+                    }
+                },
+                _ -> false
+            }
+    };
+    ok
+}
+
 machine call_needs_iter_arg(
     heap: @|heap|::Heap,
     callee: |primitive|::Value,
@@ -2046,9 +2074,14 @@ machine call_needs_iter_arg(
         |primitive|::Value::Builtin { kind } -> kind == |primitive|::BUILTIN_MAP || kind == |primitive|::BUILTIN_SET,
         _ -> false
     };
+    let is_weak_coll_new: bool8 = is_new && callee_unwraps_to_weak_coll(heap, callee, 32);
+    let is_weak_coll_super: bool8 = is_super && match callee {
+        |primitive|::Value::Builtin { kind } -> kind == |primitive|::BUILTIN_WEAK_MAP || kind == |primitive|::BUILTIN_WEAK_SET,
+        _ -> false
+    };
     let need: bool8 = match {
         !needs_custom_iter(heap, src) -> false,
-        is_arr_from -> has_custom_iterator_prop(heap, src),
+        is_arr_from || is_weak_coll_new || is_weak_coll_super -> has_custom_iterator_prop(heap, src),
         is_from_entries || is_agg_err || is_map_or_set_new || is_map_or_set_super -> true,
         _ -> false
     };
@@ -4688,7 +4721,8 @@ machine is_constructible_builtin(
     reaches none
 {
     kind == |primitive|::BUILTIN_OBJECT || kind == |primitive|::BUILTIN_ARRAY || kind == |primitive|::BUILTIN_REGEXP || |primitive|::is_builtin_error_ctor(kind)
-        || kind == |primitive|::BUILTIN_MAP || kind == |primitive|::BUILTIN_SET || kind == |primitive|::BUILTIN_PROMISE
+        || kind == |primitive|::BUILTIN_MAP || kind == |primitive|::BUILTIN_SET || kind == |primitive|::BUILTIN_WEAK_MAP || kind == |primitive|::BUILTIN_WEAK_SET
+        || kind == |primitive|::BUILTIN_PROMISE
 }
 
 machine dispatch_call_step(
@@ -5040,6 +5074,44 @@ machine dispatch_call_step(
                                             }
                                     }
                                 },
+                                bk == |primitive|::BUILTIN_WEAK_MAP -> {
+                                    $call_arg_count = arg_base;
+                                    let owner: u64 = |bindings|::this_owner(env);
+                                    let nt_proto: |heap|::Proto = match |bindings|::read_super_nt_proto(env) {
+                                        |heap|::ProtoResult::Ready { proto } -> proto,
+                                        |heap|::ProtoResult::Unsupported -> |heap|::Proto::WeakMapProto
+                                    };
+                                    match |builtins|::construct_weak_map_with_proto(env, @env_units[..], nt_proto, @call_args[arg_base..arg_base + argc]) {
+                                        |builtins|::WeakResult::Limit -> Step::Stop { result: Result::Limit },
+                                        |builtins|::WeakResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                        |builtins|::WeakResult::TypeError -> throw_type_error(env),
+                                        |builtins|::WeakResult::Value { value as inst } ->
+                                            match |bindings|::complete_super_this(env, owner, inst) {
+                                                |bindings|::Outcome::Ready -> Step::Return { value: inst },
+                                                |bindings|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                                |bindings|::Outcome::Limit -> Step::Stop { result: Result::Limit }
+                                            }
+                                    }
+                                },
+                                bk == |primitive|::BUILTIN_WEAK_SET -> {
+                                    $call_arg_count = arg_base;
+                                    let owner: u64 = |bindings|::this_owner(env);
+                                    let nt_proto: |heap|::Proto = match |bindings|::read_super_nt_proto(env) {
+                                        |heap|::ProtoResult::Ready { proto } -> proto,
+                                        |heap|::ProtoResult::Unsupported -> |heap|::Proto::WeakSetProto
+                                    };
+                                    match |builtins|::construct_weak_set_with_proto(env, @env_units[..], nt_proto, @call_args[arg_base..arg_base + argc]) {
+                                        |builtins|::WeakResult::Limit -> Step::Stop { result: Result::Limit },
+                                        |builtins|::WeakResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                        |builtins|::WeakResult::TypeError -> throw_type_error(env),
+                                        |builtins|::WeakResult::Value { value as inst } ->
+                                            match |bindings|::complete_super_this(env, owner, inst) {
+                                                |bindings|::Outcome::Ready -> Step::Return { value: inst },
+                                                |bindings|::Outcome::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                                |bindings|::Outcome::Limit -> Step::Stop { result: Result::Limit }
+                                            }
+                                    }
+                                },
                                 _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
                             },
                         false ->
@@ -5063,37 +5135,65 @@ machine dispatch_call_step(
                                         false -> Step::Stop { result: Result::Unsupported { offset: offset } },
                                         true -> {
                                             $call_arg_count = arg_base;
-                                            let res: |builtins|::CallResult = match bk {
-                                                110 ->
-                                                    |builtins|::construct_map_with_proto(
-                                                        env,
-                                                        @env_units[..],
-                                                        |heap|::Proto::MapProto,
-                                                        @call_args[arg_base..arg_base + argc]
-                                                    ),
-                                                111 ->
-                                                    |builtins|::construct_set_with_proto(
-                                                        env,
-                                                        @env_units[..],
-                                                        |heap|::Proto::SetProto,
-                                                        @call_args[arg_base..arg_base + argc]
-                                                    ),
-                                                _ ->
-                                                    |builtins|::invoke (
-                                                        builtin,
-                                                        |primitive|::Value::Undefined,
-                                                        @call_args[arg_base..arg_base + argc],
-                                                        env,
-                                                        env_units,
-                                                        units,
-                                                        cursor,
-                                                        base
-                                                    )
-                                            };
-                                            match res {
-                                                |builtins|::CallResult::Value { value as val } -> Step::Return { value: val },
-                                                |builtins|::CallResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
-                                                |builtins|::CallResult::Limit -> Step::Stop { result: Result::Limit }
+                                            match bk {
+                                                182 ->
+                                                    match |builtins|::construct_weak_map_with_proto(
+                                                            env,
+                                                            @env_units[..],
+                                                            |heap|::Proto::WeakMapProto,
+                                                            @call_args[arg_base..arg_base + argc]
+                                                        ) {
+                                                        |builtins|::WeakResult::Value { value as val } -> Step::Return { value: val },
+                                                        |builtins|::WeakResult::TypeError -> throw_type_error(env),
+                                                        |builtins|::WeakResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                                        |builtins|::WeakResult::Limit -> Step::Stop { result: Result::Limit }
+                                                    },
+                                                183 ->
+                                                    match |builtins|::construct_weak_set_with_proto(
+                                                            env,
+                                                            @env_units[..],
+                                                            |heap|::Proto::WeakSetProto,
+                                                            @call_args[arg_base..arg_base + argc]
+                                                        ) {
+                                                        |builtins|::WeakResult::Value { value as val } -> Step::Return { value: val },
+                                                        |builtins|::WeakResult::TypeError -> throw_type_error(env),
+                                                        |builtins|::WeakResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                                        |builtins|::WeakResult::Limit -> Step::Stop { result: Result::Limit }
+                                                    },
+                                                _ -> {
+                                                    let res: |builtins|::CallResult = match bk {
+                                                        110 ->
+                                                            |builtins|::construct_map_with_proto(
+                                                                env,
+                                                                @env_units[..],
+                                                                |heap|::Proto::MapProto,
+                                                                @call_args[arg_base..arg_base + argc]
+                                                            ),
+                                                        111 ->
+                                                            |builtins|::construct_set_with_proto(
+                                                                env,
+                                                                @env_units[..],
+                                                                |heap|::Proto::SetProto,
+                                                                @call_args[arg_base..arg_base + argc]
+                                                            ),
+                                                        _ ->
+                                                            |builtins|::invoke (
+                                                                builtin,
+                                                                |primitive|::Value::Undefined,
+                                                                @call_args[arg_base..arg_base + argc],
+                                                                env,
+                                                                env_units,
+                                                                units,
+                                                                cursor,
+                                                                base
+                                                            )
+                                                    };
+                                                    match res {
+                                                        |builtins|::CallResult::Value { value as val } -> Step::Return { value: val },
+                                                        |builtins|::CallResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                                                        |builtins|::CallResult::Limit -> Step::Stop { result: Result::Limit }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -5101,6 +5201,19 @@ machine dispatch_call_step(
                     },
                 _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
             },
+        (builtin in |builtins|::BuiltinKind::GlobalWeakMap) || (builtin in |builtins|::BuiltinKind::GlobalWeakSet) -> {
+            $call_arg_count = arg_base;
+            throw_type_error(env)
+        },
+        |builtins|::is_weak_method(builtin) -> {
+            $call_arg_count = arg_base;
+            match |builtins|::invoke_weak_method(builtin, receiver, @call_args[arg_base..arg_base + argc], env, @env_units[..], units, cursor, base) {
+                |builtins|::WeakResult::Value { value as res } -> Step::Return { value: res },
+                |builtins|::WeakResult::TypeError -> throw_type_error(env),
+                |builtins|::WeakResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                |builtins|::WeakResult::Limit -> Step::Stop { result: Result::Limit }
+            }
+        },
         builtin in |builtins|::BuiltinKind::None ->
             Step::SuspendCall {
                 callee: callee,
@@ -6008,7 +6121,8 @@ public machine init_class_shell(
                                 && !|heap|::func_is_generator(@env.heap, sp_id) && !|heap|::func_is_async(@env.heap, sp_id),
                         |primitive|::Value::Builtin { kind } ->
                             kind == |primitive|::BUILTIN_OBJECT || |primitive|::is_builtin_error_ctor(kind) || kind == |primitive|::BUILTIN_MAP
-                                || kind == |primitive|::BUILTIN_SET || kind == |primitive|::BUILTIN_PROMISE,
+                                || kind == |primitive|::BUILTIN_SET || kind == |primitive|::BUILTIN_WEAK_MAP || kind == |primitive|::BUILTIN_WEAK_SET
+                                || kind == |primitive|::BUILTIN_PROMISE,
                         _ -> false
                     }
             };
@@ -6427,6 +6541,18 @@ machine eval_instanceof(
                             Step::Return {
                                 value: |primitive|::Value::Boolean {
                                     flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::PromiseProto, left)
+                                }
+                            },
+                        182 ->
+                            Step::Return {
+                                value: |primitive|::Value::Boolean {
+                                    flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::WeakMapProto, left)
+                                }
+                            },
+                        183 ->
+                            Step::Return {
+                                value: |primitive|::Value::Boolean {
+                                    flag: |heap|::is_prototype_in_chain(@env.heap, |heap|::Proto::WeakSetProto, left)
                                 }
                             },
                         _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
