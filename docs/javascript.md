@@ -1435,6 +1435,15 @@ support nested ES6 array and object destructuring binding patterns:
     generators with `AsyncIteratorClose` on `break` (including across `try`/`finally`). Async generators remain
     bounded by `MAX_GENERATORS = 8` and fail closed with `Result::Limit` when the request queue or generator
     slot pool is exhausted.
+  - **Braceless single-statement control-flow bodies (`if`/`else`/`while`/`do-while`/`for`/`for-in`/`for-of`/`for await...of`)**:
+    supports arbitrary nested single-statement bodies (up to 64 nested synthetic single-statement frames),
+    ECMA-262 dangling-`else` binding, flat `else if` chains, `do <stmt> while (<cond>)` with automatic
+    semicolon insertion after the condition, ASI termination before `}` / EOF / newline / `else` / `while`,
+    and `try`/`catch`/`finally` and `switch` inside single-statement loop bodies. Early SyntaxErrors reject
+    disallowed declarations in single-statement positions (`const`, `class`, `async function`, `async function*`,
+    `function*`, `function` in loop bodies or strict `if`/`else`, lexical `let` declarations and `let[`
+    lookahead) while preserving sloppy-mode `let` expression statements and Annex B.3.4 sloppy `if`/`else`
+    function declarations.
 
 ## Verification
 

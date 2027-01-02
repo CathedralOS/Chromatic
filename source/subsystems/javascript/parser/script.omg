@@ -519,11 +519,12 @@ machine peek_arrow_head<const Read: |lex|::NameReader, const Check: |names|::Loo
     requires token.next <= input.length
     reaches none
 {
-    let can_start: bool8 = (phase in |grammar|::Phase::Statement) || (phase in |grammar|::Phase::Group) || (phase in |grammar|::Phase::TemplateExpr)
-        || (phase in |grammar|::Phase::Initializer) || (phase in |grammar|::Phase::Arguments) || (phase in |grammar|::Phase::ArrayElement) || (phase in |grammar|::Phase::Throw)
-        || (phase in |grammar|::Phase::CaseExpr) || (phase in |grammar|::Phase::Return) || (phase in |grammar|::Phase::ForInit) || (phase in |grammar|::Phase::ForTest)
-        || (phase in |grammar|::Phase::ForUpdate) || (phase in |grammar|::Phase::ForInRhs) || (phase in |grammar|::Phase::ForOfRhs) || (phase in |grammar|::Phase::ArrowExprBody)
-        || (phase in |grammar|::Phase::Constructor) || (phase in |grammar|::Phase::Yield) || (phase in |grammar|::Phase::YieldStar);
+    let can_start: bool8 = (phase in |grammar|::Phase::Statement) || (phase in |grammar|::Phase::Body) || (phase in |grammar|::Phase::Alternative)
+        || (phase in |grammar|::Phase::WhileBody) || (phase in |grammar|::Phase::ForBody) || (phase in |grammar|::Phase::Do) || (phase in |grammar|::Phase::Group)
+        || (phase in |grammar|::Phase::TemplateExpr) || (phase in |grammar|::Phase::Initializer) || (phase in |grammar|::Phase::Arguments) || (phase in |grammar|::Phase::ArrayElement)
+        || (phase in |grammar|::Phase::Throw) || (phase in |grammar|::Phase::CaseExpr) || (phase in |grammar|::Phase::Return) || (phase in |grammar|::Phase::ForInit)
+        || (phase in |grammar|::Phase::ForTest) || (phase in |grammar|::Phase::ForUpdate) || (phase in |grammar|::Phase::ForInRhs) || (phase in |grammar|::Phase::ForOfRhs)
+        || (phase in |grammar|::Phase::ArrowExprBody) || (phase in |grammar|::Phase::Constructor) || (phase in |grammar|::Phase::Yield) || (phase in |grammar|::Phase::YieldStar);
     let head: |grammar|::ArrowHead = match {
         !can_start -> |grammar|::ArrowHead::None,
         token.kind in |lex|::Kind::Identifier -> {
@@ -593,6 +594,18 @@ machine peek_is_brace<const Read: |lex|::NameReader, const Check: |names|::Looka
 {
     let after: |lex|::Token = |lex|::scan_with::<Read, Check>(input, cursor, |trivia|::Goal::Script, |punct|::Goal::RegExp, strict);
     (after.kind in |lex|::Kind::Punctuation) && @input[after.start..after.next] == "{"
+}
+
+machine peek_is_star<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
+    input: @[u8],
+    cursor: u64,
+    strict: bool8
+) -> bool8
+    requires cursor <= input.length
+    reaches none
+{
+    let after: |lex|::Token = |lex|::scan_with::<Read, Check>(input, cursor, |trivia|::Goal::Script, |punct|::Goal::Div, strict);
+    (after.kind in |lex|::Kind::Punctuation) && @input[after.start..after.next] == "*"
 }
 
 machine is_template_cont(
@@ -751,6 +764,221 @@ machine unwind_concise_arrows(
     result
 }
 
+machine is_single_body_phase(
+    phase: |grammar|::Phase
+) -> bool8
+    reaches none
+{
+    (phase in |grammar|::Phase::Body) || (phase in |grammar|::Phase::Alternative) || (phase in |grammar|::Phase::WhileBody) || (phase in |grammar|::Phase::ForBody)
+        || (phase in |grammar|::Phase::Do)
+}
+
+machine is_stmt_completable(
+    phase: |grammar|::Phase,
+    in_function: bool8,
+    in_loop: bool8,
+    in_switch: bool8
+) -> bool8
+    reaches none
+{
+    let is_non_const_bound: bool8 = match phase {
+        |grammar|::Phase::Bound { kind } -> !(kind in |grammar|::DeclKind::Const),
+        _ -> false
+    };
+    is_expr_complete(phase) || (phase in |grammar|::Phase::DoEnd) || (phase in |grammar|::Phase::Yield) || is_non_const_bound || ((phase in |grammar|::Phase::Break)
+        && (in_loop || in_switch)) || ((phase in |grammar|::Phase::Continue) && in_loop) || ((phase in |grammar|::Phase::Return) && in_function)
+}
+
+data SingleUnwind [copy] {
+    phase: |grammar|::Phase;
+    nesting: |delimiters|::Cursor;
+}
+
+machine unwind_single_stmts(
+    phase: |grammar|::Phase,
+    look_raw: @[u8],
+    look_is_ident: bool8,
+    stack: @|delimiters|::Stack,
+    scopes: @mutable |scopes|::Stack,
+    nesting: |delimiters|::Cursor,
+    writer: @mutable |list|::Writer,
+    spans: @mutable [|list|::Span],
+    can_consume_optional: bool8,
+    remaining: u64
+) -> SingleUnwind
+    terminates by remaining
+    reaches none
+{
+    let result: SingleUnwind = match remaining > 0 && (phase in |grammar|::Phase::Statement) {
+        false -> SingleUnwind { phase: phase, nesting: nesting },
+        true ->
+            match {
+                nesting.eligible ->
+                    match can_consume_optional && !(look_is_ident && look_raw == "else") {
+                        false -> SingleUnwind { phase: phase, nesting: nesting },
+                        true -> {
+                            match writer.enabled {
+                                true -> {
+                                    |list|::resolve_awaiting_else_none(writer, spans);
+                                },
+                                false -> {}
+                            };
+                            unwind_single_stmts(
+                                phase,
+                                look_raw,
+                                look_is_ident,
+                                stack,
+                                scopes,
+                                |delimiters|::clear_eligible(nesting),
+                                writer,
+                                spans,
+                                can_consume_optional,
+                                remaining - 1
+                            )
+                        }
+                    },
+                nesting.after_catch ->
+                    match can_consume_optional && !(look_is_ident && look_raw == "finally") {
+                        false -> SingleUnwind { phase: phase, nesting: nesting },
+                        true -> {
+                            match writer.enabled {
+                                true -> {
+                                    |list|::resolve_awaiting_finally_none(writer, spans);
+                                },
+                                false -> {}
+                            };
+                            unwind_single_stmts(
+                                phase,
+                                look_raw,
+                                look_is_ident,
+                                stack,
+                                scopes,
+                                |delimiters|::clear_after_catch(nesting),
+                                writer,
+                                spans,
+                                can_consume_optional,
+                                remaining - 1
+                            )
+                        }
+                    },
+                |delimiters|::at_single_stmt(stack, nesting) -> {
+                    let is_do: bool8 = |delimiters|::top_single_is_do(stack, nesting);
+                    let is_for: bool8 = |delimiters|::top_single_is_for(stack, nesting);
+                    |scopes|::exit(scopes);
+                    match is_for {
+                        true -> {
+                            |scopes|::exit(scopes);
+                        },
+                        false -> {}
+                    };
+                    match writer.enabled {
+                        true -> {
+                            |list|::close_single_stmt(writer, spans, nesting.blocks, is_do);
+                        },
+                        false -> {}
+                    };
+                    let popped: |delimiters|::Cursor = |delimiters|::pop_single_stmt(stack, nesting);
+                    match is_do || popped.limit {
+                        true ->
+                            SingleUnwind {
+                                phase: match is_do {
+                                    true -> |grammar|::Phase::DoWhile,
+                                    false -> phase
+                                },
+                                nesting: popped
+                            },
+                        false ->
+                            unwind_single_stmts(
+                                |grammar|::Phase::Statement,
+                                look_raw,
+                                look_is_ident,
+                                stack,
+                                scopes,
+                                popped,
+                                writer,
+                                spans,
+                                can_consume_optional,
+                                remaining - 1
+                            )
+                    }
+                },
+                _ -> SingleUnwind { phase: phase, nesting: nesting }
+            }
+    };
+    result
+}
+
+machine compute_single_asi(
+    insert: bool8,
+    field_init_asi: bool8,
+    field_no_init_asi: bool8,
+    in_single_u: bool8,
+    can_asi_u: bool8,
+    active_previous: |grammar|::Phase,
+    look: |lex|::Token,
+    look_raw: @[u8],
+    in_function: bool8,
+    in_loop: bool8,
+    in_switch: bool8
+) -> bool8
+    reaches none
+{
+    let end_asi: bool8 = !insert && !field_init_asi && !field_no_init_asi && in_single_u && can_asi_u && (look_raw == "}" || (look.kind in |lex|::Kind::End))
+        && is_stmt_completable(active_previous, in_function, in_loop, in_switch);
+    let let_asi: bool8 = !insert && !field_init_asi && !field_no_init_asi && in_single_u && (active_previous in |grammar|::Phase::LeadingLet)
+        && look.line && look_raw != "[" && !(look.kind in |lex|::Kind::End) && look_raw != ";" && look_raw != "}" && (look_raw == "{" || ((look.kind in |lex|::Kind::Identifier)
+        && look_raw != "in" && look_raw != "instanceof"));
+    end_asi || let_asi
+}
+
+// 0 = normal, 1 = open braceless single-statement body, 2 = forbidden declaration in single-statement position.
+machine single_body_decision<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
+    input: @[u8],
+    pre_phase: |grammar|::Phase,
+    token: |lex|::Token,
+    raw: @[u8],
+    effective_strict: bool8,
+    arrow_head: |grammar|::ArrowHead
+) -> u8
+    requires token.next <= input.length
+    reaches none
+{
+    let pre_ident: bool8 = token.kind in |lex|::Kind::Identifier;
+    let starts: bool8 = is_single_body_phase(pre_phase) && raw != "{" && raw != ";" && !(token.kind in |lex|::Kind::End) && raw != "}" && !(pre_ident
+        && raw == "else") && !((pre_phase in |grammar|::Phase::Alternative) && pre_ident && raw == "if");
+    let decision: u8 = match starts {
+        false -> 0,
+        true -> {
+            let is_loop_body: bool8 = (pre_phase in |grammar|::Phase::Do) || (pre_phase in |grammar|::Phase::WhileBody) || (pre_phase in |grammar|::Phase::ForBody);
+            let forbidden: bool8 = (pre_ident && (raw == "const" || raw == "class" || (effective_strict && raw == "let") || (raw == "function"
+                && (is_loop_body || effective_strict || peek_is_star::<Read, Check>(input, token.next, effective_strict))))) || (arrow_head in |grammar|::ArrowHead::AsyncFunction)
+                || (arrow_head in |grammar|::ArrowHead::AsyncGen);
+            match forbidden {
+                true -> 2,
+                false -> 1
+            }
+        }
+    };
+    decision
+}
+
+machine rescan_token<const Read: |lex|::NameReader, const Check: |names|::Lookahead>(
+    input: @[u8],
+    cursor: u64,
+    rescan: bool8,
+    strict: bool8,
+    look: |lex|::Token
+) -> |lex|::Token
+    requires cursor <= input.length, cursor <= look.start, look.start <= look.next, look.next <= input.length
+    ensures cursor <= result.next, result.start <= result.next, result.next <= input.length
+    reaches none
+{
+    transition rescan {
+        true -> |lex|::scan_with::<Read,
+        Check>(input, cursor, |trivia|::Goal::Script, |punct|::Goal::RegExp, strict), false -> look
+    }
+}
+
 machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, const Resolve: |properties|::Resolver, const Decode: |text|::Decode, const Properties: |names|::Lookup>(
     input: @[u8],
     i: u64,
@@ -869,8 +1097,23 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
     let in_function: bool8 = |delimiters|::in_function(stack, active_nesting);
     let in_loop: bool8 = |delimiters|::in_loop(stack, active_nesting);
     let in_switch: bool8 = |delimiters|::in_switch(stack, active_nesting);
+    let in_single_u: bool8 = |delimiters|::at_single_stmt(stack, active_nesting);
+    let extra_single_asi: bool8 = compute_single_asi(
+        insert,
+        field_init_asi,
+        field_no_init_asi,
+        in_single_u,
+        |delimiters|::can_asi(stack, active_nesting),
+        active_previous,
+        look,
+        look_raw,
+        in_function,
+        in_loop,
+        in_switch
+    );
+    let total_insert: bool8 = insert || extra_single_asi;
     let phase: |grammar|::Phase = match {
-        insert -> |grammar|::Phase::Statement,
+        total_insert -> |grammar|::Phase::Statement,
         field_init_asi || field_no_init_asi -> |grammar|::Phase::ClassBody,
         _ -> active_previous
     };
@@ -886,26 +1129,11 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
         _ -> false
     };
     let in_object: bool8 = (enclosure in |grammar|::Enclosure::Object) || (enclosure in |grammar|::Enclosure::PatObject) || in_pat_default_obj;
-    let in_switch_body: bool8 = |delimiters|::in_switch_body(stack, active_nesting);
-    let switch_has_default: bool8 = |delimiters|::switch_has_default(stack, active_nesting);
-    let closing_do: bool8 = !in_object && |delimiters|::closing_do(stack, active_nesting);
-    let closing_try: bool8 = !in_object && |delimiters|::closing_try(stack, active_nesting);
-    let closing_fn: bool8 = !in_object && |delimiters|::closing_function(stack, active_nesting);
-    let closing_fn_expr: bool8 = !in_object && |delimiters|::closing_function_expr(stack, active_nesting);
-    let closing_class_method: bool8 = !in_object && |delimiters|::closing_class_method(stack, active_nesting);
-    let closing_obj_method: bool8 = !in_object && |delimiters|::closing_obj_method(stack, active_nesting);
-    let closing_class_expr: bool8 = !in_object && |delimiters|::closing_class_expr(stack, active_nesting);
     let pending_accessor: u8 = |delimiters|::pending_accessor(stack, active_nesting);
     let class_has_ctor: bool8 = |delimiters|::class_has_ctor(stack, active_nesting);
     let allow_super_call: bool8 = |delimiters|::allow_super_call(stack, active_nesting);
     let allow_super_prop: bool8 = |delimiters|::allow_super_prop(stack, active_nesting);
-    let forbid_arguments: bool8 = |delimiters|::forbid_arguments(stack, active_nesting, phase);
-    let allow_yield_expr: bool8 = |delimiters|::allow_yield_expr(stack, active_nesting, phase);
-    let forbid_yield: bool8 = |delimiters|::forbid_yield(stack, active_nesting, phase);
-    let allow_await_expr: bool8 = |delimiters|::allow_await_expr(stack, active_nesting, phase);
-    let forbid_await: bool8 = |delimiters|::forbid_await(stack, active_nesting, phase);
-    let closing_arrow_expr: bool8 = !in_object && |delimiters|::closing_arrow_expr(stack, active_nesting);
-    let scope: |directives|::Prologue = match insert {
+    let scope: |directives|::Prologue = match total_insert {
         true -> update(input, i, active_previous, |grammar|::Phase::Statement, false, before),
         false -> before
     };
@@ -918,10 +1146,7 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
     };
     // The first token after a strict directive may itself contain
     // a legacy escape or a leading-zero number. Rescan before use.
-    let token: |lex|::Token = match became_strict_asi {
-        true -> |lex|::scan_with::<Read,
-        Check>(input, i, |trivia|::Goal::Script, |punct|::Goal::RegExp, effective_strict), false -> look
-    };
+    let token: |lex|::Token = rescan_token::<Read, Check>(input, i, became_strict_asi, effective_strict, look);
     let raw: @[u8] = @input[token.start..token.next];
     // Close only the chain at the current tuple of depths, before
     // the enclosing call, group, function or key is popped. ASI also starts a new chain.
@@ -935,7 +1160,7 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
         || (phase in |grammar|::Phase::ClassMethodOpen) || (phase in |grammar|::Phase::ClassStatic) || (phase in |grammar|::Phase::ClassModifier)
         || (phase in |grammar|::Phase::ObjectMethodOpen);
     let case_colon: bool8 = (enclosure in |grammar|::Enclosure::CaseExpr) && raw == ":" && !|operators|::has_question(operators, depth, used, funcs);
-    let boundary: bool8 = !in_func_header && (insert || field_init_asi || case_colon || (token.kind in |lex|::Kind::End) || is_template_cont(token.kind)
+    let boundary: bool8 = !in_func_header && (total_insert || field_init_asi || case_colon || (token.kind in |lex|::Kind::End) || is_template_cont(token.kind)
         || raw == ";" || raw == "}" || raw == "," || raw == ")" || raw == "]");
     let finished: |operators|::FinishResult = match boundary {
         true ->
@@ -999,266 +1224,400 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
             },
         token.kind in |lex|::Kind::Unsupported -> unsupported,
         finished in |operators|::FinishResult::Unsupported -> unsupported,
-        (finished in |operators|::FinishResult::Invalid) || (raw == "}" && blocks == 0 && !in_object) || ((token.kind in |lex|::Kind::End) && blocks != 0) ->
-            Result {
+        finished in |operators|::FinishResult::Invalid -> Result {
                 status: Status::Invalid,
                 next: token.start,
                 strict: scope.strict
             },
-        _ ->
-            match |grammar|::step::<Resolve,
-        Decode, Properties>(
-            phase,
-            token,
-            raw,
-            effective_strict,
-            enclosure,
-            in_function,
-            in_loop,
-            in_switch,
-            in_switch_body,
-            switch_has_default,
-            closing_do,
-            closing_try,
-            closing_fn_expr,
-            closing_arrow_expr,
-            closing_class_method,
-            closing_obj_method,
-            closing_class_expr,
-            pending_accessor,
-            class_has_ctor,
-            allow_super_call,
-            allow_super_prop,
-            forbid_arguments,
-            allow_yield_expr,
-            forbid_yield,
-            allow_await_expr,
-            forbid_await,
-            arrow_head,
-            arrow_is_block,
-            operators,
-            depth,
-            used,
-            funcs
-        ) {
-            |grammar|::Action::Unsupported -> unsupported,
-            |grammar|::Action::InvalidAt { offset } -> match token.start <= offset && offset < token.next {
-                true -> Result { status: Status::Invalid, next: offset, strict: scope.strict },
-                false -> unsupported
-            },
-            |grammar|::Action::Invalid -> Result {
-                status: Status::Invalid,
-                next: token.start,
-                strict: scope.strict
-            },
-            |grammar|::Action::Advance { phase as next } -> {
-                let validates_assign_pat: bool8 = ((phase in |grammar|::Phase::ArrayEnd) || (phase in |grammar|::Phase::ObjectEnd)) && (((next in |grammar|::Phase::Initializer)
-                    && raw == "=") || (next in |grammar|::Phase::ForInRhs) || (next in |grammar|::Phase::ForOfRhs));
-                let pat_outcome: |assign_pattern|::Outcome = match validates_assign_pat {
-                    false -> |assign_pattern|::Outcome::Valid,
-                    true ->
-                        match active_nesting.last_lit_start <= active_nesting.last_lit_stop && active_nesting.last_lit_stop <= input.length {
-                            true -> |assign_pattern|::validate::<Read,
-                            Check>(input, active_nesting.last_lit_start, active_nesting.last_lit_stop, effective_strict, forbid_arguments, forbid_yield, forbid_await), false ->
-                                |assign_pattern|::Outcome::Unsupported { offset: token.start }
-                        }
-                };
-                match pat_outcome {
-                    |assign_pattern|::Outcome::Invalid { offset } ->
-                        match offset <= input.length {
-                            true -> Result { status: Status::Invalid, next: offset, strict: scope.strict },
-                            false -> Result {
-                                    status: Status::Invalid,
-                                    next: token.start,
-                                    strict: scope.strict
-                                }
+        _ -> {
+            let flushed_single_asi: bool8 = total_insert && in_single_u;
+            match flushed_single_asi && writer.enabled {
+                true -> {
+                    |list|::finish_asi_stmt(writer, spans, i, active_previous);
+                },
+                false -> {}
+            };
+            let writer_previous: |grammar|::Phase = match flushed_single_asi {
+                true -> |grammar|::Phase::Statement,
+                false -> active_previous
+            };
+            let pre_u: SingleUnwind = unwind_single_stmts(
+                phase,
+                raw,
+                token.kind in |lex|::Kind::Identifier,
+                stack,
+                scopes,
+                active_nesting,
+                writer,
+                spans,
+                true,
+                64
+            );
+            let pre_nesting: |delimiters|::Cursor = pre_u.nesting;
+            let pre_phase: |grammar|::Phase = pre_u.phase;
+            let pre_blocks: u64 = pre_nesting.blocks;
+            let single_dec: u8 = single_body_decision::<Read, Check>(input, pre_phase, token, raw, effective_strict, arrow_head);
+            let start_single_body: bool8 = single_dec == 1;
+            let forbidden_single_decl: bool8 = single_dec == 2;
+            match {
+                pre_nesting.limit -> unsupported,
+                (raw == "}" && pre_blocks == 0 && !in_object) || ((token.kind in |lex|::Kind::End) && pre_blocks != 0) || forbidden_single_decl ->
+                    Result {
+                        status: Status::Invalid,
+                        next: token.start,
+                        strict: scope.strict
+                    },
+                _ -> {
+                    match start_single_body {
+                        true -> {
+                            match writer.enabled {
+                                true -> {
+                                    |list|::open_single_stmt(writer, spans, pre_blocks, pre_phase);
+                                },
+                                false -> {}
+                            };
+                            |scopes|::enter(scopes);
                         },
-                    |assign_pattern|::Outcome::Unsupported { offset } ->
-                        match offset <= input.length {
-                            true -> Result {
-                                    status: Status::Unsupported,
-                                    next: offset,
-                                    strict: scope.strict
-                                },
-                            false -> unsupported
-                        },
-                    |assign_pattern|::Outcome::Valid -> {
-                        // Evaluate directive updates BEFORE exiting a function scope on '}',
-                        // so a trailing "use strict" without semicolon still checks params/name.
-                        let body_state: |directives|::Prologue = update(input, i, phase, next, raw == "}" && closing_fn, scope);
-                        let body_strict: bool8 = body_state.strict || |delimiters|::in_class_strict(active_nesting);
-                        let became_strict_step: bool8 = (body_state.strict && !scope.strict) || (body_state.explicit && !scope.explicit);
-                        let step_strict_check: |scopes|::Outcome = match became_strict_step {
-                            true -> |scopes|::become_strict(scopes),
-                            false -> |scopes|::Outcome::Ok
-                        };
-                        match {
-                            body_state.phase in |directives|::Phase::Invalid ->
-                                match body_state.phase {
-                                    |directives|::Phase::Invalid { offset } ->
-                                        match offset <= input.length {
-                                            true -> Result {
-                                                    status: Status::Invalid,
-                                                    next: offset,
-                                                    strict: body_state.strict
-                                                },
-                                            false -> unsupported
-                                        },
-                                    _ -> unsupported
-                                },
-                            step_strict_check in |scopes|::Outcome::Duplicate ->
-                                Result {
-                                    status: Status::Invalid,
-                                    next: token.start,
-                                    strict: body_state.strict
-                                },
-                            _ -> {
-                                let pat_key_raw: @[u8] = @input[pat_key_start..pat_key_stop];
-                                let scope_check: |scopes|::Outcome = record_scope_step(
-                                    scopes,
+                        false -> {}
+                    };
+                    let step_nesting: |delimiters|::Cursor = match start_single_body {
+                        true -> |delimiters|::open_single_stmt(stack, pre_nesting, pre_phase),
+                        false -> pre_nesting
+                    };
+                    let step_phase: |grammar|::Phase = match start_single_body {
+                        true -> |grammar|::Phase::Statement,
+                        false -> pre_phase
+                    };
+                    let step_blocks: u64 = step_nesting.blocks;
+                    let step_binding_list: bool8 = step_nesting.declaration && !(step_phase in |grammar|::Phase::Statement);
+                    let step_enclosure: |grammar|::Enclosure = match step_nesting.used <= stack.frames.length {
+                        true -> |delimiters|::enclosure(stack, step_nesting, step_binding_list),
+                        false -> |grammar|::Enclosure::Statement
+                    };
+                    let step_pat_default_obj: bool8 = match step_enclosure {
+                        |grammar|::Enclosure::PatDefault { in_object as io,.. } -> io,
+                        _ -> false
+                    };
+                    let step_in_object: bool8 = (step_enclosure in |grammar|::Enclosure::Object) || (step_enclosure in |grammar|::Enclosure::PatObject)
+                        || step_pat_default_obj;
+                    let step_in_loop: bool8 = |delimiters|::in_loop(stack, step_nesting);
+                    let step_in_switch_body: bool8 = |delimiters|::in_switch_body(stack, step_nesting);
+                    let step_switch_has_default: bool8 = |delimiters|::switch_has_default(stack, step_nesting);
+                    let step_closing_do: bool8 = !step_in_object && |delimiters|::closing_do(stack, step_nesting);
+                    let step_closing_try: bool8 = !step_in_object && |delimiters|::closing_try(stack, step_nesting);
+                    let step_closing_fn: bool8 = !step_in_object && |delimiters|::closing_function(stack, step_nesting);
+                    let step_closing_fn_expr: bool8 = !step_in_object && |delimiters|::closing_function_expr(stack, step_nesting);
+                    let step_closing_class_method: bool8 = !step_in_object && |delimiters|::closing_class_method(stack, step_nesting);
+                    let step_closing_obj_method: bool8 = !step_in_object && |delimiters|::closing_obj_method(stack, step_nesting);
+                    let step_closing_class_expr: bool8 = !step_in_object && |delimiters|::closing_class_expr(stack, step_nesting);
+                    let step_closing_arrow_expr: bool8 = !step_in_object && |delimiters|::closing_arrow_expr(stack, step_nesting);
+                    let step_forbid_arguments: bool8 = |delimiters|::forbid_arguments(stack, step_nesting, step_phase);
+                    let step_allow_yield_expr: bool8 = |delimiters|::allow_yield_expr(stack, step_nesting, step_phase);
+                    let step_forbid_yield: bool8 = |delimiters|::forbid_yield(stack, step_nesting, step_phase);
+                    let step_allow_await_expr: bool8 = |delimiters|::allow_await_expr(stack, step_nesting, step_phase);
+                    let step_forbid_await: bool8 = |delimiters|::forbid_await(stack, step_nesting, step_phase);
+                    match step_nesting.limit || step_nesting.used > stack.frames.length || step_nesting.frame_base > step_nesting.used {
+                        true -> unsupported,
+                        false ->
+                            match |grammar|::step::<Resolve,
+                        Decode, Properties>(
+                            step_phase,
+                            token,
+                            raw,
+                            effective_strict,
+                            step_enclosure,
+                            in_function,
+                            step_in_loop,
+                            in_switch,
+                            step_in_switch_body,
+                            step_switch_has_default,
+                            step_closing_do,
+                            step_closing_try,
+                            step_closing_fn_expr,
+                            step_closing_arrow_expr,
+                            step_closing_class_method,
+                            step_closing_obj_method,
+                            step_closing_class_expr,
+                            pending_accessor,
+                            class_has_ctor,
+                            allow_super_call,
+                            allow_super_prop,
+                            step_forbid_arguments,
+                            step_allow_yield_expr,
+                            step_forbid_yield,
+                            step_allow_await_expr,
+                            step_forbid_await,
+                            arrow_head,
+                            arrow_is_block,
+                            operators,
+                            depth,
+                            used,
+                            funcs
+                        ) {
+                            |grammar|::Action::Unsupported -> unsupported,
+                            |grammar|::Action::InvalidAt { offset } -> match token.start <= offset && offset < token.next {
+                                true -> Result { status: Status::Invalid, next: offset, strict: scope.strict },
+                                false -> unsupported
+                            },
+                            |grammar|::Action::Invalid -> Result {
+                                status: Status::Invalid,
+                                next: token.start,
+                                strict: scope.strict
+                            },
+                            |grammar|::Action::Advance { phase as next } -> {
+                                let forbidden_single_let: bool8 = (step_phase in |grammar|::Phase::LeadingLet) && |delimiters|::at_single_stmt(
                                     stack,
-                                    active_nesting,
-                                    phase,
-                                    raw,
-                                    pat_key_raw,
-                                    next,
-                                    body_strict,
-                                    in_object
-                                );
-                                match scope_check {
-                                    |scopes|::Outcome::Duplicate -> Result {
+                                    step_nesting
+                                ) && ((next in |grammar|::Phase::Bound) || (next in |grammar|::Phase::PatArrayElem) || (next in |grammar|::Phase::PatObjectKey));
+                                let validates_assign_pat: bool8 = ((step_phase in |grammar|::Phase::ArrayEnd) || (step_phase in |grammar|::Phase::ObjectEnd))
+                                    && (((next in |grammar|::Phase::Initializer) && raw == "=") || (next in |grammar|::Phase::ForInRhs) || (next in |grammar|::Phase::ForOfRhs));
+                                let pat_outcome: |assign_pattern|::Outcome = match validates_assign_pat {
+                                    false -> |assign_pattern|::Outcome::Valid,
+                                    true ->
+                                        match step_nesting.last_lit_start <= step_nesting.last_lit_stop && step_nesting.last_lit_stop <= input.length {
+                                            true -> |assign_pattern|::validate::<Read,
+                                            Check>(input, step_nesting.last_lit_start, step_nesting.last_lit_stop, effective_strict, step_forbid_arguments, step_forbid_yield, step_forbid_await), false ->
+                                                |assign_pattern|::Outcome::Unsupported { offset: token.start }
+                                        }
+                                };
+                                match forbidden_single_let {
+                                    true -> Result {
                                             status: Status::Invalid,
                                             next: token.start,
-                                            strict: body_state.strict
+                                            strict: scope.strict
                                         },
-                                    |scopes|::Outcome::Unsupported -> unsupported,
-                                    |scopes|::Outcome::Limit -> unsupported,
-                                    |scopes|::Outcome::Ok ->
-                                        match scopes.limit {
-                                            true -> unsupported,
-                                            false -> {
-                                                let closing_class_now: bool8 = (phase in |grammar|::Phase::ClassBody) || (phase in |grammar|::Phase::ClassMethodOpen)
-                                                    || (phase in |grammar|::Phase::ClassStatic) || (phase in |grammar|::Phase::ClassModifier)
-                                                    || (enclosure in |grammar|::Enclosure::ClassFieldInit);
-                                                let priv_check: |private_names|::Outcome = record_private_step(
-                                                    priv,
-                                                    phase,
+                                    false ->
+                                        match pat_outcome {
+                                            |assign_pattern|::Outcome::Invalid { offset } ->
+                                                match offset <= input.length {
+                                                    true -> Result { status: Status::Invalid, next: offset, strict: scope.strict },
+                                                    false -> Result {
+                                                            status: Status::Invalid,
+                                                            next: token.start,
+                                                            strict: scope.strict
+                                                        }
+                                                },
+                                            |assign_pattern|::Outcome::Unsupported { offset } ->
+                                                match offset <= input.length {
+                                                    true -> Result {
+                                                            status: Status::Unsupported,
+                                                            next: offset,
+                                                            strict: scope.strict
+                                                        },
+                                                    false -> unsupported
+                                                },
+                                            |assign_pattern|::Outcome::Valid -> {
+                                                // Evaluate directive updates BEFORE exiting a function scope on '}',
+                                                // so a trailing "use strict" without semicolon still checks params/name.
+                                                let body_state: |directives|::Prologue = update(
+                                                    input,
+                                                    i,
+                                                    step_phase,
                                                     next,
-                                                    token,
-                                                    raw,
-                                                    in_object,
-                                                    closing_class_now
+                                                    raw == "}" && step_closing_fn,
+                                                    scope
                                                 );
-                                                match priv_check {
-                                                    |private_names|::Outcome::Invalid { offset } ->
-                                                        match offset <= input.length {
-                                                            true -> Result {
-                                                                    status: Status::Invalid,
-                                                                    next: offset,
-                                                                    strict: body_state.strict
+                                                let body_strict: bool8 = body_state.strict || |delimiters|::in_class_strict(step_nesting);
+                                                let became_strict_step: bool8 = (body_state.strict && !scope.strict) || (body_state.explicit && !scope.explicit);
+                                                let step_strict_check: |scopes|::Outcome = match became_strict_step {
+                                                    true -> |scopes|::become_strict(scopes),
+                                                    false -> |scopes|::Outcome::Ok
+                                                };
+                                                match {
+                                                    body_state.phase in |directives|::Phase::Invalid ->
+                                                        match body_state.phase {
+                                                            |directives|::Phase::Invalid { offset } ->
+                                                                match offset <= input.length {
+                                                                    true -> Result {
+                                                                            status: Status::Invalid,
+                                                                            next: offset,
+                                                                            strict: body_state.strict
+                                                                        },
+                                                                    false -> unsupported
                                                                 },
-                                                            false -> Result {
+                                                            _ -> unsupported
+                                                        },
+                                                    step_strict_check in |scopes|::Outcome::Duplicate ->
+                                                        Result {
+                                                            status: Status::Invalid,
+                                                            next: token.start,
+                                                            strict: body_state.strict
+                                                        },
+                                                    _ -> {
+                                                        let pat_key_raw: @[u8] = @input[pat_key_start..pat_key_stop];
+                                                        let scope_check: |scopes|::Outcome = record_scope_step(
+                                                            scopes,
+                                                            stack,
+                                                            step_nesting,
+                                                            step_phase,
+                                                            raw,
+                                                            pat_key_raw,
+                                                            next,
+                                                            body_strict,
+                                                            step_in_object
+                                                        );
+                                                        match scope_check {
+                                                            |scopes|::Outcome::Duplicate ->
+                                                                Result {
                                                                     status: Status::Invalid,
                                                                     next: token.start,
                                                                     strict: body_state.strict
-                                                                }
-                                                        },
-                                                    |private_names|::Outcome::Limit -> unsupported,
-                                                    |private_names|::Outcome::Ok -> {
-                                                        match writer.enabled {
-                                                            true -> {
-                                                                match {
-                                                                    field_init_asi -> |list|::finish_class_field_init(writer, spans, i),
-                                                                    field_no_init_asi -> |list|::emit_class_field_no_init(writer, spans, field_no_init_static),
-                                                                    _ -> {}
-                                                                };
-                                                                let closing_param_default: bool8 = !in_func_header && (enclosure in |grammar|::Enclosure::ParamDefault)
-                                                                    && (raw == "," || raw == ")");
-                                                                let key_kind: u8 = match token.kind {
-                                                                    |lex|::Kind::Quoted -> 1,
-                                                                    |lex|::Kind::Numeric -> 2,
-                                                                    _ -> 0
-                                                                };
-                                                                |list|::advance(
-                                                                    writer,
-                                                                    spans,
-                                                                    i,
-                                                                    token.start,
-                                                                    raw,
-                                                                    blocks,
-                                                                    active_previous,
-                                                                    phase,
-                                                                    next,
-                                                                    enclosure,
-                                                                    key_kind,
-                                                                    raw == "}" && (closing_fn_expr || closing_class_method || (closing_class_now
-                                                                        && closing_class_expr)),
-                                                                    closing_param_default,
-                                                                    body_strict
-                                                                );
-                                                            },
-                                                            false -> {}
-                                                        };
-                                                        match {
-                                                            token.kind in |lex|::Kind::End ->
-                                                                Result {
-                                                                    status: Status::Accepted,
-                                                                    next: input.length,
-                                                                    strict: body_state.strict
                                                                 },
-                                                            token.next == i -> unsupported,
-                                                            _ -> {
-                                                                let saved_outer: |directives|::Prologue = match raw == "}" && closing_fn {
-                                                                    true -> |delimiters|::outer_prologue(stack, active_nesting),
-                                                                    false -> body_state
-                                                                };
-                                                                let next_prologue: |directives|::Prologue = match {
-                                                                    ((phase in |grammar|::Phase::FunctionBodyOpen) || (phase in |grammar|::Phase::ClassStatic)) && raw == "{" ->
-                                                                        |directives|::begin(body_strict),
-                                                                    raw == "}" && closing_fn -> saved_outer,
-                                                                    _ -> body_state
-                                                                };
-                                                                let next_pat_start: u64 = match next in |grammar|::Phase::PatObjectIdentKey {
-                                                                    true -> token.start,
-                                                                    false -> pat_key_start
-                                                                };
-                                                                let next_pat_stop: u64 = match next in |grammar|::Phase::PatObjectIdentKey {
-                                                                    true -> token.next,
-                                                                    false -> pat_key_stop
-                                                                };
-                                                                let after: |delimiters|::Cursor = |delimiters|::advance(
-                                                                    stack,
-                                                                    active_nesting,
-                                                                    enclosure,
-                                                                    binding_list,
-                                                                    phase,
-                                                                    raw,
-                                                                    next,
-                                                                    token.start,
-                                                                    token.next,
-                                                                    body_state
-                                                                );
-                                                                match {
-                                                                    after.limit || after.calls > token.next || after.blocks > token.next || after.used > stack.frames.length || after.frame_base > after.used ->
-                                                                        unsupported,
-                                                                    _ -> run::<Read,
-                                                                    Check, Resolve, Decode, Properties>(
-                                                                        input,
-                                                                        token.next,
-                                                                        next,
-                                                                        next_pat_start,
-                                                                        next_pat_stop,
-                                                                        stack,
-                                                                        operators,
-                                                                        scopes,
-                                                                        priv,
-                                                                        after,
-                                                                        next_prologue,
-                                                                        writer,
-                                                                        spans
-                                                                    )
+                                                            |scopes|::Outcome::Unsupported -> unsupported,
+                                                            |scopes|::Outcome::Limit -> unsupported,
+                                                            |scopes|::Outcome::Ok ->
+                                                                match scopes.limit {
+                                                                    true -> unsupported,
+                                                                    false -> {
+                                                                        let closing_class_now: bool8 = (step_phase in |grammar|::Phase::ClassBody)
+                                                                            || (step_phase in |grammar|::Phase::ClassMethodOpen) || (step_phase in |grammar|::Phase::ClassStatic)
+                                                                            || (step_phase in |grammar|::Phase::ClassModifier) || (step_enclosure in |grammar|::Enclosure::ClassFieldInit);
+                                                                        let priv_check: |private_names|::Outcome = record_private_step(
+                                                                            priv,
+                                                                            step_phase,
+                                                                            next,
+                                                                            token,
+                                                                            raw,
+                                                                            step_in_object,
+                                                                            closing_class_now
+                                                                        );
+                                                                        match priv_check {
+                                                                            |private_names|::Outcome::Invalid { offset } ->
+                                                                                match offset <= input.length {
+                                                                                    true ->
+                                                                                        Result {
+                                                                                            status: Status::Invalid,
+                                                                                            next: offset,
+                                                                                            strict: body_state.strict
+                                                                                        },
+                                                                                    false ->
+                                                                                        Result {
+                                                                                            status: Status::Invalid,
+                                                                                            next: token.start,
+                                                                                            strict: body_state.strict
+                                                                                        }
+                                                                                },
+                                                                            |private_names|::Outcome::Limit -> unsupported,
+                                                                            |private_names|::Outcome::Ok -> {
+                                                                                match writer.enabled {
+                                                                                    true -> {
+                                                                                        match {
+                                                                                            field_init_asi -> |list|::finish_class_field_init(writer, spans, i),
+                                                                                            field_no_init_asi ->
+                                                                                                |list|::emit_class_field_no_init(
+                                                                                                    writer,
+                                                                                                    spans,
+                                                                                                    field_no_init_static
+                                                                                                ),
+                                                                                            _ -> {}
+                                                                                        };
+                                                                                        let closing_param_default: bool8 = !in_func_header && (step_enclosure in |grammar|::Enclosure::ParamDefault)
+                                                                                            && (raw == "," || raw == ")");
+                                                                                        let key_kind: u8 = match token.kind {
+                                                                                            |lex|::Kind::Quoted -> 1,
+                                                                                            |lex|::Kind::Numeric -> 2,
+                                                                                            _ -> 0
+                                                                                        };
+                                                                                        |list|::advance(
+                                                                                            writer,
+                                                                                            spans,
+                                                                                            i,
+                                                                                            token.start,
+                                                                                            raw,
+                                                                                            step_blocks,
+                                                                                            writer_previous,
+                                                                                            step_phase,
+                                                                                            next,
+                                                                                            step_enclosure,
+                                                                                            key_kind,
+                                                                                            raw == "}" && (step_closing_fn_expr || step_closing_class_method
+                                                                                                || (closing_class_now && step_closing_class_expr)),
+                                                                                            closing_param_default,
+                                                                                            body_strict
+                                                                                        );
+                                                                                    },
+                                                                                    false -> {}
+                                                                                };
+                                                                                match {
+                                                                                    token.kind in |lex|::Kind::End ->
+                                                                                        Result {
+                                                                                            status: Status::Accepted,
+                                                                                            next: input.length,
+                                                                                            strict: body_state.strict
+                                                                                        },
+                                                                                    token.next <= i -> unsupported,
+                                                                                    _ -> {
+                                                                                        let saved_outer: |directives|::Prologue = match raw == "}"
+                                                                                                && step_closing_fn {
+                                                                                            true -> |delimiters|::outer_prologue(stack, step_nesting),
+                                                                                            false -> body_state
+                                                                                        };
+                                                                                        let next_prologue: |directives|::Prologue = match {
+                                                                                            ((step_phase in |grammar|::Phase::FunctionBodyOpen) || (step_phase in |grammar|::Phase::ClassStatic)) && raw == "{" ->
+                                                                                                |directives|::begin(body_strict),
+                                                                                            raw == "}" && step_closing_fn -> saved_outer,
+                                                                                            _ -> body_state
+                                                                                        };
+                                                                                        let next_pat_start: u64 = match next in |grammar|::Phase::PatObjectIdentKey {
+                                                                                            true -> token.start,
+                                                                                            false -> pat_key_start
+                                                                                        };
+                                                                                        let next_pat_stop: u64 = match next in |grammar|::Phase::PatObjectIdentKey {
+                                                                                            true -> token.next,
+                                                                                            false -> pat_key_stop
+                                                                                        };
+                                                                                        let raw_after: |delimiters|::Cursor = |delimiters|::advance(
+                                                                                            stack,
+                                                                                            step_nesting,
+                                                                                            step_enclosure,
+                                                                                            step_binding_list,
+                                                                                            step_phase,
+                                                                                            raw,
+                                                                                            next,
+                                                                                            token.start,
+                                                                                            token.next,
+                                                                                            body_state
+                                                                                        );
+                                                                                        let post_u: SingleUnwind = unwind_single_stmts(
+                                                                                            next,
+                                                                                            "",
+                                                                                            false,
+                                                                                            stack,
+                                                                                            scopes,
+                                                                                            raw_after,
+                                                                                            writer,
+                                                                                            spans,
+                                                                                            false,
+                                                                                            64
+                                                                                        );
+                                                                                        let after: |delimiters|::Cursor = post_u.nesting;
+                                                                                        let after_phase: |grammar|::Phase = post_u.phase;
+                                                                                        match {
+                                                                                            after.limit || scopes.limit || after.calls > token.next || after.blocks > token.next || after.used > stack.frames.length || after.frame_base > after.used ->
+                                                                                                unsupported,
+                                                                                            _ -> run::<Read,
+                                                                                            Check, Resolve, Decode, Properties>(
+                                                                                                input,
+                                                                                                token.next,
+                                                                                                after_phase,
+                                                                                                next_pat_start,
+                                                                                                next_pat_stop,
+                                                                                                stack,
+                                                                                                operators,
+                                                                                                scopes,
+                                                                                                priv,
+                                                                                                after,
+                                                                                                next_prologue,
+                                                                                                writer,
+                                                                                                spans
+                                                                                            )
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
                                                                 }
-                                                            }
                                                         }
                                                     }
                                                 }
