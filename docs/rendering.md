@@ -1524,13 +1524,15 @@ The encoder uses uncompressed DEFLATE blocks and takes 1,443,663 bytes
 for 800×600. The test harness validates the PNG chunks and scanlines
 with Python's standard library and compares native and Psi bytes.
 
-## PNG and JPEG decoders, DEFLATE/zlib and base64
+## PNG, JPEG, and GIF decoders, DEFLATE/zlib and base64
 
 ```sh
 omega build --build-dir build/tests/png_decode --profile png_decode tests/omega/build.omg </dev/null
 python3 -m tests.rendering.png_decode -v
 omega build --build-dir build/tests/jpeg_decode --profile jpeg_decode tests/omega/build.omg </dev/null
 python3 -m tests.rendering.jpeg_decode -v
+omega build --build-dir build/tests/gif_decode --profile gif_decode tests/omega/build.omg </dev/null
+python3 -m tests.rendering.gif_decode -v
 ```
 
 The pure-Omega graphics decoders live under `source/subsystems/graphics/` with
@@ -1562,11 +1564,19 @@ bounded caller-provided buffers, zero ambient I/O and fail-closed
   (`SOF2`), extended/lossless/arithmetic modes, 12-bit precision, 16-bit
   quantization tables, 4-component CMYK/YCCK, `DNL` height=0, and non-interleaved
   multi-scan streams return `Unsupported`.
+- [gif_decode.omg](../source/subsystems/graphics/gif_decode.omg) decodes
+  GIF87a and GIF89a first-frame images into tightly packed RGBA8 (up to
+  4096×4096 and 1,048,576 pixels) with Global and Local Color Tables, Graphic
+  Control Extension transparency, sub-frame canvas placement, 4-pass
+  interlacing, variable-width 3–12-bit LZW decompression with clear and
+  deferred-clear handling, and extension sub-block skipping. Malformed streams
+  fail closed as `Invalid` and over-limit dimensions/buffers return `Limit`.
 - [base64.omg](../source/subsystems/graphics/base64.omg) implements WHATWG
   Infra forgiving-base64 decoding and `data:image/png;base64,...`,
-  `data:image/jpeg;base64,...`, and `data:image/jpg;base64,...` URL parsing.
+  `data:image/jpeg;base64,...`, `data:image/jpg;base64,...`, and
+  `data:image/gif;base64,...` URL parsing.
 - [image_table.omg](../source/subsystems/graphics/image_table.omg) decodes
-  active inline `<img>` PNG and Baseline JPEG data URLs into bounded RGBA8
+  active inline `<img>` PNG, Baseline JPEG, and GIF data URLs into bounded RGBA8
   storage (up to 64 images and 4 MiB total pixel storage) before layout and
   rasterization. HTML `width`/`height` dimension attributes apply as
   specificity-0 presentational hints; CSS 2.2 replaced sizing preserves
