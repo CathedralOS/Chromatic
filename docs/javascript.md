@@ -666,9 +666,15 @@ example, `1; if (false) { missing }` yields Undefined while
 completion to Undefined on entry, evaluates conditions via `LoopBranch` or
 `LoopBack` (and `for` init/update expressions via `Init`) while preserving the
 previous completion value and its live string units, and supports `var`, `let`
-and `const` initializations, omitted clauses, nested blocks, empty bodies and
-unlabeled `break` and `continue` statements (diagnosing bare `break` outside
-loops and `switch` or bare `continue` outside a loop as an early SyntaxError).
+and `const` initializations, omitted clauses, nested blocks, empty bodies,
+labeled statements (up to 64 nested labels with Unicode escape normalization,
+duplicate-label rejection within a function/script/static-block boundary,
+single-statement declaration restrictions, and Annex B non-strict labeled
+function declarations), and unlabeled or labeled `break` and `continue`
+statements (diagnosing bare `break` outside loops/`switch`, bare `continue`
+outside a loop, undeclared labels, or `continue label` targeting a
+non-iteration statement as early SyntaxErrors, with `try`/`finally`, lexical
+scope, `switch`, and multi-level `for await...of` async iterator unwinding).
 `for..of` and `for..in` loops (`ForOfEnter`, `ForInEnter`, `ForIterNext` over a
 16-deep iterator stack with 512 key-snapshot slots) support `var`, `let`, `const`
 and simple identifier targets, `{ ... }` and `;` bodies, `break`/`continue`/
@@ -765,8 +771,7 @@ preserving `this` receivers on method calls and respecting grouping boundaries
 such as `(a?.b).c`); static early errors reject tagged templates inside optional
 chains (`a?.b\`x\``), `super?.`, `new a?.b()`, assignment/update/destructuring/
 `for-in`/`for-of` optional-chain targets, and `delete a?.#priv` / `delete (a?.#priv)`.
-Async functions, generators, labeled jumps, event dispatch, and page access remain
-unavailable.
+Event dispatch and page script access remain unavailable.
 
 The [Script probe](../tests/omega/javascript/probes/value.omg) has a
 separate build profile. It uses the expression wire format for normal

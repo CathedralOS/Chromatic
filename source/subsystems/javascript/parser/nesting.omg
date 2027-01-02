@@ -1,5 +1,6 @@
 use subsystems/javascript/parser/grammar.omg;
 use subsystems/javascript/directives.omg;
+use subsystems/javascript/escapes.omg;
 
 // Ordinary calls and blocks use counters. Groups, conditions, import
 // arguments and computed keys remember the opening call depth so
@@ -91,6 +92,29 @@ data SingleFrame [copy] {
     is_if: bool8;
     is_do: bool8;
     is_for: bool8;
+    is_label: bool8;
+}
+
+data LabelFrame [copy] {
+    block: u64;
+    func_depth: u64;
+    name: [u8; 64];
+    name_len: u64;
+    is_iteration: bool8;
+    pending_target: bool8;
+    loop_index: u64;
+}
+
+public data LabelDecode [copy] {
+    ok: bool8;
+    len: u64;
+}
+
+public data LabelLookup [copy] {
+    found: bool8;
+    is_iteration: bool8;
+    block: u64;
+    loop_index: u64;
 }
 
 public data Stack {
@@ -104,6 +128,7 @@ public data Stack {
     classes: [ClassFrame; 16];
     pending_classes: [PendingClassMeta; 16];
     singles: [SingleFrame; 64];
+    labels: [LabelFrame; 64];
 }
 
 public data Cursor [copy] {
@@ -114,6 +139,7 @@ public data Cursor [copy] {
     functions: u64;
     classes: u64;
     singles: u64;
+    labels: u64;
     eligible: bool8;
     after_catch: bool8;
     calls: u64;
@@ -1649,7 +1675,8 @@ public machine open_single_stmt(
                 func_depth: current.functions,
                 is_if: body,
                 is_do: do_body,
-                is_for: for_body
+                is_for: for_body,
+                is_label: false
             };
             after.singles = scount + 1;
             match {
@@ -1693,24 +1720,39 @@ public machine pop_single_stmt(
     let scount: u64 = current.singles;
     let count: u64 = current.branches;
     let loop_count: u64 = current.loops;
+    let lcount: u64 = current.labels;
     match scount > 0 && scount <= stack.singles.length && current.blocks > 0 {
         true -> {
+            let is_lbl: bool8 = stack.singles[scount - 1].is_label;
             after.singles = scount - 1;
             after.blocks = current.blocks - 1;
             after.eligible = false;
             after.after_catch = false;
-            match count > 0 && count <= stack.consequents.length && stack.consequents[count - 1] == current.blocks {
-                true -> {
-                    after.branches = count - 1;
-                    after.eligible = true;
-                },
-                false -> {}
-            };
-            match loop_count > 0 && loop_count <= stack.loops.length && stack.loops[loop_count - 1].block == current.blocks {
-                true -> {
-                    after.loops = loop_count - 1;
-                },
-                false -> {}
+            match is_lbl {
+                true ->
+                    match lcount > 0 && lcount <= stack.labels.length && stack.labels[lcount - 1].block == current.blocks {
+                        true -> {
+                            after.labels = lcount - 1;
+                        },
+                        false -> {
+                            after.limit = true;
+                        }
+                    },
+                false -> {
+                    match count > 0 && count <= stack.consequents.length && stack.consequents[count - 1] == current.blocks {
+                        true -> {
+                            after.branches = count - 1;
+                            after.eligible = true;
+                        },
+                        false -> {}
+                    };
+                    match loop_count > 0 && loop_count <= stack.loops.length && stack.loops[loop_count - 1].block == current.blocks {
+                        true -> {
+                            after.loops = loop_count - 1;
+                        },
+                        false -> {}
+                    };
+                }
             };
         },
         false -> {
@@ -1738,4 +1780,308 @@ public machine clear_after_catch(
     mutable after: Cursor = current;
     after.after_catch = false;
     after
+}
+
+public machine top_single_is_label(
+    stack: @Stack,
+    current: Cursor
+) -> bool8
+    reaches none
+{
+    current.singles > 0 && current.singles <= stack.singles.length && stack.singles[current.singles - 1].is_label
+}
+
+machine walk_single_chain_non_label(
+    stack: @Stack,
+    idx: u64,
+    expected_block: u64,
+    func_depth: u64
+) -> bool8
+    requires idx <= stack.singles.length
+    terminates by idx
+    reaches none
+{
+    let at_chain: bool8 = idx > 0 && stack.singles[idx - 1].block == expected_block && stack.singles[idx - 1].func_depth == func_depth;
+    let found_non_label: bool8 = at_chain && !stack.singles[idx - 1].is_label;
+    let keep_going: bool8 = at_chain && !found_non_label && expected_block > 0;
+    transition {
+        found_non_label -> true,
+        keep_going -> walk_single_chain_non_label(stack, idx - 1, expected_block - 1, func_depth),
+        _ -> false
+    }
+}
+
+public machine in_non_label_single(
+    stack: @Stack,
+    current: Cursor
+) -> bool8
+    reaches none
+{
+    transition current.singles <= stack.singles.length {
+        true -> walk_single_chain_non_label(stack, current.singles, current.blocks, current.functions),
+        false -> true
+    }
+}
+
+machine copy_label_bytes(
+    src: @[u8],
+    dst: @mutable [u8],
+    offset: u64
+)
+    requires offset <= src.length, src.length <= dst.length
+    terminates by src.length - offset
+    reaches none
+{
+    let more: bool8 = offset < src.length;
+    match more {
+        true -> {
+            dst[offset] = src[offset];
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_label_bytes(src, dst, offset + 1),
+        false -> {}
+    }
+}
+
+machine write_utf8_cp(
+    cp: u32,
+    out: @mutable [u8],
+    pos: u64
+) -> LabelDecode
+    requires pos <= out.length
+    ensures result.len <= out.length
+    reaches none
+{
+    let res: LabelDecode = match {
+        cp <= 0x7fu32 ->
+            match out.length - pos >= 1 {
+                true -> {
+                    out[pos] = cp as u8;
+                    LabelDecode { ok: true, len: pos + 1 }
+                },
+                false -> LabelDecode { ok: false, len: pos }
+            },
+        cp <= 0x7ffu32 ->
+            match out.length - pos >= 2 {
+                true -> {
+                    out[pos] = (0xc0u32 | (cp >> 6u32)) as u8;
+                    out[pos + 1] = (0x80u32 | (cp & 0x3fu32)) as u8;
+                    LabelDecode { ok: true, len: pos + 2 }
+                },
+                false -> LabelDecode { ok: false, len: pos }
+            },
+        cp <= 0xffffu32 ->
+            match out.length - pos >= 3 {
+                true -> {
+                    out[pos] = (0xe0u32 | (cp >> 12u32)) as u8;
+                    out[pos + 1] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)) as u8;
+                    out[pos + 2] = (0x80u32 | (cp & 0x3fu32)) as u8;
+                    LabelDecode { ok: true, len: pos + 3 }
+                },
+                false -> LabelDecode { ok: false, len: pos }
+            },
+        cp <= 0x10ffffu32 ->
+            match out.length - pos >= 4 {
+                true -> {
+                    out[pos] = (0xf0u32 | (cp >> 18u32)) as u8;
+                    out[pos + 1] = (0x80u32 | ((cp >> 12u32) & 0x3fu32)) as u8;
+                    out[pos + 2] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)) as u8;
+                    out[pos + 3] = (0x80u32 | (cp & 0x3fu32)) as u8;
+                    LabelDecode { ok: true, len: pos + 4 }
+                },
+                false -> LabelDecode { ok: false, len: pos }
+            },
+        _ -> LabelDecode { ok: false, len: pos }
+    };
+    res
+}
+
+machine decode_escaped_label(
+    raw: @[u8],
+    src: u64,
+    out: @mutable [u8],
+    dst: u64
+) -> LabelDecode
+    requires src <= raw.length, dst <= out.length
+    ensures result.len <= out.length
+    terminates by raw.length - src
+    reaches none
+{
+    let done: bool8 = src == raw.length;
+    let is_esc: bool8 = !done && raw[src] == 92u8;
+    let step: LabelDecode = match {
+        done -> LabelDecode { ok: true, len: dst },
+        is_esc -> {
+            let esc: |escapes|::Escape = |escapes|::unicode(raw, src);
+            match esc.valid && esc.next > src {
+                true -> write_utf8_cp(esc.value, out, dst),
+                false -> LabelDecode { ok: false, len: dst }
+            }
+        },
+        dst < out.length -> {
+            out[dst] = raw[src];
+            LabelDecode { ok: true, len: dst + 1 }
+        },
+        _ -> LabelDecode { ok: false, len: dst }
+    };
+    let next_src: u64 = match {
+        done -> src,
+        is_esc -> |escapes|::unicode(raw, src).next,
+        _ -> src + 1
+    };
+    let cont: bool8 = !done && step.ok && next_src > src && next_src <= raw.length;
+    transition {
+        done -> LabelDecode { ok: true, len: dst },
+        cont -> decode_escaped_label(raw, next_src, out, step.len),
+        _ -> LabelDecode { ok: false, len: dst }
+    }
+}
+
+public machine decode_label(
+    raw: @[u8],
+    escaped: bool8,
+    out: @mutable [u8]
+) -> LabelDecode
+    ensures result.len <= out.length
+    reaches none
+{
+    let res: LabelDecode = match escaped {
+        true -> decode_escaped_label(raw, 0, out, 0),
+        false ->
+            match raw.length <= out.length {
+                true -> {
+                    copy_label_bytes(raw, out, 0);
+                    LabelDecode { ok: true, len: raw.length }
+                },
+                false -> LabelDecode { ok: false, len: 0 }
+            }
+    };
+    res
+}
+
+machine find_label_from(
+    stack: @Stack,
+    idx: u64,
+    func_depth: u64,
+    name: @[u8]
+) -> LabelLookup
+    requires idx <= stack.labels.length
+    terminates by idx
+    reaches none
+{
+    let active: bool8 = idx > 0 && stack.labels[idx - 1].func_depth == func_depth;
+    let matched: bool8 = active && stack.labels[idx - 1].name_len == name.length && stack.labels[idx - 1].name_len <= 64 && @stack.labels[idx - 1].name[..stack.labels[idx - 1].name_len] == name;
+    transition {
+        matched ->
+            LabelLookup {
+                found: true,
+                is_iteration: stack.labels[idx - 1].is_iteration,
+                block: stack.labels[idx - 1].block,
+                loop_index: stack.labels[idx - 1].loop_index
+            },
+        active -> find_label_from(stack, idx - 1, func_depth, name),
+        _ -> LabelLookup { found: false, is_iteration: false, block: 0, loop_index: 0 }
+    }
+}
+
+public machine find_active_label(
+    stack: @Stack,
+    current: Cursor,
+    name: @[u8]
+) -> LabelLookup
+    reaches none
+{
+    transition current.labels <= stack.labels.length {
+        true -> find_label_from(stack, current.labels, current.functions, name),
+        false -> LabelLookup { found: false, is_iteration: false, block: 0, loop_index: 0 }
+    }
+}
+
+public machine push_label(
+    stack: @mutable Stack,
+    current: Cursor,
+    name: @[u8]
+) -> Cursor
+    ensures result.used == current.used, result.frame_base == current.frame_base
+    reaches none
+{
+    mutable after: Cursor = current;
+    let scount: u64 = current.singles;
+    let lcount: u64 = current.labels;
+    match scount < stack.singles.length && lcount < stack.labels.length && current.blocks < 0xffffffffffffffff && name.length <= 64 {
+        true -> {
+            after.blocks = current.blocks + 1;
+            after.eligible = false;
+            after.after_catch = false;
+            stack.singles[scount] = SingleFrame {
+                block: after.blocks,
+                func_depth: current.functions,
+                is_if: false,
+                is_do: false,
+                is_for: false,
+                is_label: true
+            };
+            after.singles = scount + 1;
+            mutable buf: [u8; 64];
+            copy_label_bytes(name, @mutable buf[..], 0);
+            stack.labels[lcount] = LabelFrame {
+                block: after.blocks,
+                func_depth: current.functions,
+                name: buf,
+                name_len: name.length,
+                is_iteration: false,
+                pending_target: true,
+                loop_index: 0
+            };
+            after.labels = lcount + 1;
+        },
+        false -> {
+            after.limit = true;
+        }
+    };
+    after
+}
+
+machine bind_pending_from(
+    stack: @mutable Stack,
+    idx: u64,
+    func_depth: u64,
+    is_iteration: bool8,
+    loop_index: u64
+)
+    requires idx <= stack.labels.length
+    terminates by idx
+    reaches none
+{
+    let more: bool8 = idx > 0 && stack.labels[idx - 1].func_depth == func_depth && stack.labels[idx - 1].pending_target;
+    match more {
+        true -> {
+            stack.labels[idx - 1].pending_target = false;
+            stack.labels[idx - 1].is_iteration = is_iteration;
+            stack.labels[idx - 1].loop_index = loop_index;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> bind_pending_from(stack, idx - 1, func_depth, is_iteration, loop_index),
+        false -> {}
+    }
+}
+
+public machine bind_pending_labels(
+    stack: @mutable Stack,
+    current: Cursor,
+    is_iteration: bool8,
+    loop_index: u64
+)
+    reaches none
+{
+    match current.labels <= stack.labels.length {
+        true -> {
+            bind_pending_from(stack, current.labels, current.functions, is_iteration, loop_index);
+        },
+        false -> {}
+    };
 }
