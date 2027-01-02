@@ -1,0 +1,168 @@
+use {chromatic_engine}/subsystems/graphics/base64.omg;
+use {chromatic_engine}/subsystems/graphics/gif_decode.omg;
+use {omega}/language/core/authority/process_authority.omg as process;
+use {omega}/language/core/process/process_exit.omg;
+use {system}/console/console.omg;
+use {system}/filesystem/filesystem.omg as fs;
+
+machine check_gif_data_url(
+    input: @[u8],
+    expected: @[u8]
+) -> bool8
+    reaches none
+{
+    mutable buf: [u8; 16];
+    let ok: bool8 = match |base64|::parse_image_data_url(input, @mutable buf[..]) {
+        |base64|::ImageDataUrlOutcome::Ready { format, written } ->
+            (format in |base64|::ImageFormat::Gif) && written == expected.length && written <= buf.length && @buf[..written] == expected,
+        _ -> false
+    };
+    ok
+}
+
+machine unit_tests(
+) -> i32
+    reaches none
+{
+    mutable out: [u8; 16];
+    let bad_hdr: [u8; 14] = [71, 73, 70, 56, 56, 97, 1, 0, 1, 0, 0x80, 0, 0, 0];
+    let zero_dim: [u8; 13] = [71, 73, 70, 56, 57, 97, 0, 0, 1, 0, 0x80, 0, 0];
+    let over_limit: [u8; 13] = [71, 73, 70, 56, 57, 97, 0x88, 0x13, 1, 0, 0x80, 0, 0];
+    let no_img: [u8; 20] = [
+        71, 73, 70, 56, 57, 97, 1, 0, 1, 0, 0x80, 0, 0, 255, 0, 0, 0, 0, 0, 0x3b
+    ];
+    let code: i32 = match {
+        !check_gif_data_url("data:image/gif;base64,SGVsbG8=", "Hello") -> 1,
+        !check_gif_data_url("  DATA:image/GIF;charset=utf-8;base64,Zm9v ", "foo") -> 2,
+        !(|base64|::parse_image_data_url("data:image/webp;base64,Zm9v", @mutable out[..]) in |base64|::ImageDataUrlOutcome::NotImageDataUrl) -> 3,
+        !(|base64|::parse_image_data_url("data:image/gif;base64,***", @mutable out[..]) in |base64|::ImageDataUrlOutcome::Invalid) -> 4,
+        !(|gif_decode|::decode_rgba(@bad_hdr[..], @mutable out[..]) in |gif_decode|::DecodeResult::Invalid) -> 5,
+        !(|gif_decode|::decode_rgba(@zero_dim[..], @mutable out[..]) in |gif_decode|::DecodeResult::Invalid) -> 6,
+        !(|gif_decode|::decode_rgba(@over_limit[..], @mutable out[..]) in |gif_decode|::DecodeResult::Limit) -> 7,
+        !(|gif_decode|::decode_rgba(@no_img[..], @mutable out[..]) in |gif_decode|::DecodeResult::Invalid) -> 8,
+        _ -> 0
+    };
+    code
+}
+
+machine read_all_stdin(
+    buf: @mutable [u8],
+    offset: u64
+) -> u64
+    requires offset <= buf.length
+    ensures result <= buf.length
+    terminates by buf.length - offset
+    blocks?
+    reaches |process|::StandardInput
+{
+    let done: bool8 = offset == buf.length;
+    let read_count: u64 = match done {
+        true -> 0,
+        false ->
+            match blocks? |console|::Console::read_stdin_bytes(@mutable buf[offset..]) {
+                |fs|::IoResult::Ok { count } -> count,
+                _ -> 0
+            }
+    };
+    let cont: bool8 = !done && read_count > 0 && read_count <= buf.length - offset;
+    transition cont {
+        true -> blocks? read_all_stdin(buf, offset + read_count),
+        false -> offset
+    }
+}
+
+machine write_be32(
+    out: @mutable [u8],
+    offset: u64,
+    value: u32
+)
+    requires offset <= out.length, out.length - offset >= 4
+    reaches none
+{
+    out[offset] = ((value >> 24u32) & 255u32) as u8;
+    out[offset + 1] = ((value >> 16u32) & 255u32) as u8;
+    out[offset + 2] = ((value >> 8u32) & 255u32) as u8;
+    out[offset + 3] = (value & 255u32) as u8;
+}
+
+machine write_all_stdout(
+    bytes: @[u8],
+    offset: u64
+) -> bool8
+    requires offset <= bytes.length
+    terminates by bytes.length - offset
+    reaches |process|::StandardOutput
+{
+    let done: bool8 = offset == bytes.length;
+    let write_count: u64 = match done {
+        true -> 0,
+        false ->
+            match |console|::Console::write_stdout_bytes(@bytes[offset..]) {
+                |fs|::IoResult::Ok { count } -> count,
+                _ -> 0
+            }
+    };
+    let cont: bool8 = !done && write_count > 0 && write_count <= bytes.length - offset;
+    transition {
+        done -> true,
+        cont -> write_all_stdout(bytes, offset + write_count),
+        _ -> false
+    }
+}
+
+machine run_probe(
+    input: @[u8]
+) -> i32
+    reaches |process|::StandardOutput
+{
+    mutable rgba: [u8; 262144];
+    mutable header: [u8; 9];
+    let code: i32 = match |gif_decode|::decode_rgba(input, @mutable rgba[..]) {
+        |gif_decode|::DecodeResult::Ready { width, height, rgba_length } -> {
+            header[0] = 0;
+            write_be32(@mutable header[..], 1, width);
+            write_be32(@mutable header[..], 5, height);
+            match rgba_length <= rgba.length && write_all_stdout(@header[..], 0) && write_all_stdout(@rgba[..rgba_length], 0) {
+                true -> 0,
+                false -> 70
+            }
+        },
+        |gif_decode|::DecodeResult::Invalid -> {
+            header[0] = 1;
+            match write_all_stdout(@header[..], 0) {
+                true -> 0,
+                false -> 70
+            }
+        },
+        |gif_decode|::DecodeResult::Unsupported -> {
+            header[0] = 2;
+            match write_all_stdout(@header[..], 0) {
+                true -> 0,
+                false -> 70
+            }
+        },
+        |gif_decode|::DecodeResult::Limit -> {
+            header[0] = 3;
+            match write_all_stdout(@header[..], 0) {
+                true -> 0,
+                false -> 70
+            }
+        }
+    };
+    code
+}
+
+// Empty stdin runs built-in unit tests; non-empty stdin decodes a GIF binary
+// and writes [status:1][width:4 BE][height:4 BE][rgba:w*h*4] to stdout.
+public machine entry_start()
+    blocks?
+    reaches |process|::StandardInput, |process|::StandardOutput, |process_exit|::ProcessExit
+{
+    mutable input: [u8; 131072];
+    let n: u64 = blocks? read_all_stdin(@mutable input[..], 0);
+    let status: i32 = match n == 0 {
+        true -> unit_tests(),
+        false -> run_probe(@input[..n])
+    };
+    |process_exit|::ProcessExit::exit_process(status);
+}

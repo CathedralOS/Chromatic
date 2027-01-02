@@ -103,7 +103,8 @@ def checks():
     for directory, profile, test in (("colors", "color", "-m tests.css.colors"),
                                      ("png", "png", "-m tests.rendering.encoder -v"),
                                      ("png_decode", "png_decode", "-m tests.rendering.png_decode -v"),
-                                     ("jpeg_decode", "jpeg_decode", "-m tests.rendering.jpeg_decode -v")):
+                                     ("jpeg_decode", "jpeg_decode", "-m tests.rendering.jpeg_decode -v"),
+                                     ("gif_decode", "gif_decode", "-m tests.rendering.gif_decode -v")):
         yield "native", f"omega build --build-dir build/tests/{directory} --profile {profile} tests/omega/build.omg </dev/null"
         yield "native", f"python3 {test}"
     yield "native", "python3 -m tests.rendering.boxes -v"

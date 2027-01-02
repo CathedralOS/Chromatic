@@ -1,0 +1,1090 @@
+// Pure bounded GIF87a / GIF89a image decoder (RGBA8888 output, first frame).
+// Allocation-free, I/O-free, and fail-closed on malformed or over-limit inputs.
+
+public const MAX_DIMENSION: u64 = 4096;
+public const MAX_PIXELS: u64 = 1048576;
+const MAX_LZW_CODES: u64 = 4096;
+const NO_CODE: u64 = 65535;
+const CODE_EOF: u64 = 65534;
+const MAX_BLOCKS: u64 = 256;
+
+public data DecodeResult [copy] {
+    case Ready(width: u32, height: u32, rgba_length: u64);
+    case Invalid;
+    case Unsupported;
+    case Limit;
+}
+
+data SubBlockReader [copy] {
+    pos: u64;
+    sub_rem: u64;
+    bit_buf: u32;
+    bit_cnt: u8;
+    eof: bool8;
+    bad: bool8;
+}
+
+data CanvasCursor [copy] {
+    col: u64;
+    row: u64;
+    pass: u8;
+    emitted: u64;
+}
+
+data Palette {
+    rgb: [u8; 768];
+    entries: u64;
+    present: bool8;
+}
+
+data GceState [copy] {
+    has_transparent: bool8;
+    transparent_index: u8;
+}
+
+data LzwTables {
+    prefix: [u16; 4096];
+    suffix: [u8; 4096];
+    stack: [u8; 4096];
+}
+
+data StackWalk [copy] {
+    ok: bool8;
+    length: u64;
+    first_char: u8;
+}
+
+data LzwStep [copy] {
+    cont: bool8;
+    ok: bool8;
+    code_size: u8;
+    next_code: u64;
+    prev_code: u64;
+    prev_first: u8;
+}
+
+data FrameStep [copy] {
+    advance: bool8;
+    res: DecodeResult;
+    next_pos: u64;
+    next_gce: GceState;
+}
+
+machine read_u16_le(
+    bytes: @[u8],
+    offset: u64
+) -> u64
+    requires offset <= bytes.length, bytes.length - offset >= 2
+    reaches none
+{
+    (bytes[offset] as u64) | ((bytes[offset + 1] as u64) << 8u64)
+}
+
+machine palette_entries_from_bits(
+    bits: u8
+) -> u64
+    ensures result >= 2, result <= 256
+    reaches none
+{
+    let count: u64 = match bits & 0x07u8 {
+        0 -> 2,
+        1 -> 4,
+        2 -> 8,
+        3 -> 16,
+        4 -> 32,
+        5 -> 64,
+        6 -> 128,
+        _ -> 256
+    };
+    count
+}
+
+machine clear_code_from_min_cs(
+    min_cs: u8
+) -> u64
+    requires min_cs >= 2, min_cs <= 8
+    ensures result >= 4, result <= 256
+    reaches none
+{
+    let code: u64 = match min_cs {
+        2 -> 4,
+        3 -> 8,
+        4 -> 16,
+        5 -> 32,
+        6 -> 64,
+        7 -> 128,
+        _ -> 256
+    };
+    code
+}
+
+machine zero_rgba(
+    output: @mutable [u8],
+    count: u64,
+    offset: u64
+)
+    requires count <= output.length, offset <= count
+    terminates by count - offset
+    reaches none
+{
+    let more: bool8 = offset < count;
+    match more {
+        true -> {
+            output[offset] = 0;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> zero_rgba(output, count, offset + 1),
+        false -> {}
+    }
+}
+
+machine copy_palette(
+    input: @[u8],
+    src_off: u64,
+    pal: @mutable Palette,
+    byte_count: u64,
+    offset: u64
+)
+    requires src_off <= input.length, byte_count <= 768, byte_count <= input.length - src_off, offset <= byte_count
+    terminates by byte_count - offset
+    reaches none
+{
+    let more: bool8 = offset < byte_count;
+    match more {
+        true -> {
+            pal.rgb[offset] = input[src_off + offset];
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_palette(input, src_off, pal, byte_count, offset + 1),
+        false -> {}
+    }
+}
+
+data SkipResult [copy] {
+    ok: bool8;
+    next_pos: u64;
+}
+
+// Skip GIF sub-blocks starting at `pos` until the 0x00 block terminator.
+machine skip_sub_blocks(
+    input: @[u8],
+    pos: u64
+) -> SkipResult
+    requires pos <= input.length
+    ensures result.next_pos <= input.length
+    terminates by input.length - pos
+    reaches none
+{
+    let at_end: bool8 = pos == input.length;
+    let block_len: u64 = match at_end {
+        true -> 0,
+        false -> input[pos] as u64
+    };
+    let truncated: bool8 = at_end || (block_len > 0 && input.length - pos <= block_len);
+    let done: bool8 = !at_end && block_len == 0;
+    transition {
+        truncated -> SkipResult { ok: false, next_pos: pos },
+        done -> SkipResult { ok: true, next_pos: pos + 1 },
+        _ -> skip_sub_blocks(input, pos + 1 + block_len)
+    }
+}
+
+// Advance one byte from the GIF LZW sub-block stream into `reader.bit_buf`.
+machine reader_pull_byte(
+    input: @[u8],
+    reader: @mutable SubBlockReader
+) -> bool8
+    requires reader.pos <= input.length
+    reaches none
+{
+    let ok: bool8 = match {
+        reader.eof || reader.bad -> false,
+        reader.sub_rem > 0 ->
+            match reader.pos < input.length {
+                true -> {
+                    let b: u32 = input[reader.pos] as u32;
+                    reader.pos = reader.pos + 1;
+                    reader.sub_rem = reader.sub_rem - 1;
+                    let shift: u32 = reader.bit_cnt as u32;
+                    match shift <= 24u32 {
+                        true -> {
+                            reader.bit_buf = reader.bit_buf | (b << shift);
+                            reader.bit_cnt = reader.bit_cnt + 8;
+                            true
+                        },
+                        false -> {
+                            reader.bad = true;
+                            false
+                        }
+                    }
+                },
+                false -> {
+                    reader.bad = true;
+                    false
+                }
+            },
+        _ ->
+            match reader.pos < input.length {
+                false -> {
+                    reader.bad = true;
+                    false
+                },
+                true -> {
+                    let sub_len: u64 = input[reader.pos] as u64;
+                    reader.pos = reader.pos + 1;
+                    match {
+                        sub_len == 0 -> {
+                            reader.eof = true;
+                            false
+                        },
+                        input.length - reader.pos < sub_len || reader.pos >= input.length -> {
+                            reader.bad = true;
+                            false
+                        },
+                        _ -> {
+                            let b: u32 = input[reader.pos] as u32;
+                            reader.pos = reader.pos + 1;
+                            reader.sub_rem = sub_len - 1;
+                            let shift: u32 = reader.bit_cnt as u32;
+                            match shift <= 24u32 {
+                                true -> {
+                                    reader.bit_buf = reader.bit_buf | (b << shift);
+                                    reader.bit_cnt = reader.bit_cnt + 8;
+                                    true
+                                },
+                                false -> {
+                                    reader.bad = true;
+                                    false
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+    };
+    ok
+}
+
+machine reader_fill_bits(
+    input: @[u8],
+    reader: @mutable SubBlockReader,
+    needed: u8,
+    remaining: u64
+) -> bool8
+    requires needed >= 3, needed <= 12
+    terminates by remaining
+    reaches none
+{
+    let have_enough: bool8 = reader.bit_cnt >= needed;
+    let can_pull: bool8 = !have_enough && remaining > 0 && reader.pos <= input.length;
+    let pulled: bool8 = match can_pull {
+        true -> reader_pull_byte(input, reader),
+        false -> false
+    };
+    transition {
+        have_enough -> true,
+        pulled -> reader_fill_bits(input, reader, needed, remaining - 1),
+        _ -> false
+    }
+}
+
+machine read_lzw_code(
+    input: @[u8],
+    reader: @mutable SubBlockReader,
+    code_size: u8
+) -> u64
+    requires code_size >= 3, code_size <= 12
+    reaches none
+{
+    let filled: bool8 = reader_fill_bits(input, reader, code_size, 3);
+    let code: u64 = match filled && reader.bit_cnt >= code_size {
+        false -> CODE_EOF,
+        true -> {
+            let cs: u32 = code_size as u32;
+            let mask: u32 = (1u32 << cs) - 1u32;
+            let val: u64 = (reader.bit_buf & mask) as u64;
+            reader.bit_buf = reader.bit_buf >> cs;
+            reader.bit_cnt = reader.bit_cnt - code_size;
+            val
+        }
+    };
+    code
+}
+
+machine init_lzw_roots(
+    tables: @mutable LzwTables,
+    clear_code: u64,
+    offset: u64
+)
+    requires clear_code <= 256, offset <= clear_code
+    terminates by clear_code - offset
+    reaches none
+{
+    let more: bool8 = offset < clear_code;
+    match more {
+        true -> {
+            tables.prefix[offset] = 0;
+            tables.suffix[offset] = offset as u8;
+        },
+        false -> {}
+    };
+    transition more {
+        true -> init_lzw_roots(tables, clear_code, offset + 1),
+        false -> {}
+    }
+}
+
+// Walk an LZW code down to its root byte, pushing suffix bytes in reverse order
+// onto `tables.stack[start_len..]`.
+machine walk_code_stack(
+    tables: @mutable LzwTables,
+    clear_code: u64,
+    code: u64,
+    stack_len: u64,
+    remaining: u64
+) -> StackWalk
+    requires clear_code >= 4, clear_code <= 256, stack_len <= MAX_LZW_CODES
+    terminates by remaining
+    reaches none
+{
+    let bad: bool8 = code >= MAX_LZW_CODES || stack_len >= MAX_LZW_CODES || remaining == 0;
+    let is_root: bool8 = !bad && code < clear_code;
+    let root_byte: u8 = match is_root {
+        true -> {
+            let r: u8 = code as u8;
+            tables.stack[stack_len] = r;
+            r
+        },
+        false -> 0
+    };
+    let parent: u64 = match !bad && !is_root {
+        true -> {
+            tables.stack[stack_len] = tables.suffix[code];
+            tables.prefix[code] as u64
+        },
+        false -> 0
+    };
+    transition {
+        bad -> StackWalk { ok: false, length: stack_len, first_char: 0 },
+        is_root -> StackWalk { ok: true, length: stack_len + 1, first_char: root_byte },
+        _ -> walk_code_stack(tables, clear_code, parent, stack_len + 1, remaining - 1)
+    }
+}
+
+machine interlace_step(
+    pass: u8
+) -> u64
+    ensures result >= 2, result <= 8
+    reaches none
+{
+    transition pass {
+        0 -> 8,
+        1 -> 8,
+        2 -> 4,
+        _ -> 2
+    }
+}
+
+machine interlace_start(
+    pass: u8
+) -> u64
+    ensures result <= 4
+    reaches none
+{
+    transition pass {
+        0 -> 0,
+        1 -> 4,
+        2 -> 2,
+        _ -> 1
+    }
+}
+
+// Advance interlace pass until finding a pass whose start row is < img_h (or pass >= 4).
+machine advance_interlace_pass(
+    pass: u8,
+    img_h: u64,
+    remaining: u64
+) -> u8
+    terminates by remaining
+    reaches none
+{
+    let stop: bool8 = pass >= 4 || remaining == 0;
+    let valid_pass: bool8 = !stop && interlace_start(pass) < img_h;
+    transition {
+        stop -> 4,
+        valid_pass -> pass,
+        _ -> advance_interlace_pass(pass + 1, img_h, remaining - 1)
+    }
+}
+
+machine emit_pixel(
+    color_index: u8,
+    cursor: @mutable CanvasCursor,
+    canvas_w: u64,
+    canvas_h: u64,
+    img_left: u64,
+    img_top: u64,
+    img_w: u64,
+    img_h: u64,
+    total_pixels: u64,
+    interlaced: bool8,
+    palette: @Palette,
+    gce: GceState,
+    output: @mutable [u8]
+)
+    requires canvas_w > 0, canvas_w <= MAX_DIMENSION, canvas_h > 0, canvas_h <= MAX_DIMENSION, img_w > 0, img_h > 0, img_left <= canvas_w, img_w <= canvas_w - img_left, img_top <= canvas_h, img_h <= canvas_h - img_top, total_pixels == img_w * img_h, canvas_w * canvas_h <= MAX_PIXELS, output.length >= canvas_w * canvas_h * 4
+    reaches none
+{
+    match cursor.emitted < total_pixels && cursor.col < img_w && cursor.row < img_h {
+        true -> {
+            let skip_px: bool8 = gce.has_transparent && color_index == gce.transparent_index;
+            match skip_px {
+                true -> {},
+                false -> {
+                    let px_x: u64 = img_left + cursor.col;
+                    let px_y: u64 = img_top + cursor.row;
+                    let out_off: u64 = (px_y * canvas_w + px_x) * 4;
+                    let idx: u64 = color_index as u64;
+                    match out_off + 4 <= output.length {
+                        true ->
+                            match idx < palette.entries && idx < 256 {
+                                true -> {
+                                    let pal_off: u64 = idx * 3;
+                                    output[out_off] = palette.rgb[pal_off];
+                                    output[out_off + 1] = palette.rgb[pal_off + 1];
+                                    output[out_off + 2] = palette.rgb[pal_off + 2];
+                                    output[out_off + 3] = 255;
+                                },
+                                false -> {
+                                    output[out_off] = 0;
+                                    output[out_off + 1] = 0;
+                                    output[out_off + 2] = 0;
+                                    output[out_off + 3] = 255;
+                                }
+                            },
+                        false -> {}
+                    };
+                }
+            };
+            cursor.emitted = cursor.emitted + 1;
+            let next_col: u64 = cursor.col + 1;
+            match next_col < img_w {
+                true -> {
+                    cursor.col = next_col;
+                },
+                false -> {
+                    cursor.col = 0;
+                    match interlaced {
+                        false -> {
+                            cursor.row = cursor.row + 1;
+                        },
+                        true -> {
+                            let step: u64 = interlace_step(cursor.pass);
+                            let next_row: u64 = cursor.row + step;
+                            match next_row < img_h {
+                                true -> {
+                                    cursor.row = next_row;
+                                },
+                                false -> {
+                                    let next_pass: u8 = match cursor.pass < 4 {
+                                        true -> advance_interlace_pass(cursor.pass + 1, img_h, 4),
+                                        false -> 4
+                                    };
+                                    cursor.pass = next_pass;
+                                    cursor.row = match next_pass < 4 {
+                                        true -> interlace_start(next_pass),
+                                        false -> img_h
+                                    };
+                                }
+                            };
+                        }
+                    };
+                }
+            };
+        },
+        false -> {}
+    };
+}
+
+machine flush_stack(
+    tables: @LzwTables,
+    count: u64,
+    cursor: @mutable CanvasCursor,
+    canvas_w: u64,
+    canvas_h: u64,
+    img_left: u64,
+    img_top: u64,
+    img_w: u64,
+    img_h: u64,
+    total_pixels: u64,
+    interlaced: bool8,
+    palette: @Palette,
+    gce: GceState,
+    output: @mutable [u8]
+)
+    requires count <= MAX_LZW_CODES, canvas_w > 0, canvas_w <= MAX_DIMENSION, canvas_h > 0, canvas_h <= MAX_DIMENSION, img_w > 0, img_h > 0, img_left <= canvas_w, img_w <= canvas_w - img_left, img_top <= canvas_h, img_h <= canvas_h - img_top, total_pixels == img_w * img_h, canvas_w * canvas_h <= MAX_PIXELS, output.length >= canvas_w * canvas_h * 4
+    terminates by count
+    reaches none
+{
+    let more: bool8 = count > 0;
+    match more {
+        true -> {
+            let idx: u8 = tables.stack[count - 1];
+            emit_pixel(idx, cursor, canvas_w, canvas_h, img_left, img_top, img_w, img_h, total_pixels, interlaced, palette, gce, output);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> flush_stack(tables, count - 1, cursor, canvas_w, canvas_h, img_left, img_top, img_w, img_h, total_pixels, interlaced, palette, gce, output),
+        false -> {}
+    }
+}
+
+machine lzw_step(
+    input: @[u8],
+    reader: @mutable SubBlockReader,
+    tables: @mutable LzwTables,
+    cursor: @mutable CanvasCursor,
+    min_code_size: u8,
+    clear_code: u64,
+    eoi_code: u64,
+    code_size: u8,
+    next_code: u64,
+    prev_code: u64,
+    prev_first: u8,
+    canvas_w: u64,
+    canvas_h: u64,
+    img_left: u64,
+    img_top: u64,
+    img_w: u64,
+    img_h: u64,
+    total_pixels: u64,
+    interlaced: bool8,
+    palette: @Palette,
+    gce: GceState,
+    output: @mutable [u8]
+) -> LzwStep
+    requires min_code_size >= 2, min_code_size <= 8, clear_code >= 4, clear_code <= 256, eoi_code == clear_code + 1, code_size >= 3, code_size <= 12, next_code <= MAX_LZW_CODES, canvas_w > 0, canvas_w <= MAX_DIMENSION, canvas_h > 0, canvas_h <= MAX_DIMENSION, img_w > 0, img_h > 0, img_left <= canvas_w, img_w <= canvas_w - img_left, img_top <= canvas_h, img_h <= canvas_h - img_top, total_pixels == img_w * img_h, canvas_w * canvas_h <= MAX_PIXELS, output.length >= canvas_w * canvas_h * 4
+    reaches none
+{
+    let code: u64 = read_lzw_code(input, reader, code_size);
+    let step: LzwStep = match {
+        code == CODE_EOF ->
+            LzwStep {
+                cont: false,
+                ok: !reader.bad && cursor.emitted == total_pixels,
+                code_size: code_size,
+                next_code: next_code,
+                prev_code: prev_code,
+                prev_first: prev_first
+            },
+        code == eoi_code ->
+            LzwStep {
+                cont: false,
+                ok: cursor.emitted == total_pixels,
+                code_size: code_size,
+                next_code: next_code,
+                prev_code: prev_code,
+                prev_first: prev_first
+            },
+        code == clear_code -> LzwStep {
+                cont: true,
+                ok: false,
+                code_size: min_code_size + 1,
+                next_code: eoi_code + 1,
+                prev_code: NO_CODE,
+                prev_first: 0
+            },
+        code > next_code -> LzwStep {
+                cont: false,
+                ok: false,
+                code_size: code_size,
+                next_code: next_code,
+                prev_code: prev_code,
+                prev_first: prev_first
+            },
+        code == next_code && prev_code == NO_CODE ->
+            LzwStep {
+                cont: false,
+                ok: false,
+                code_size: code_size,
+                next_code: next_code,
+                prev_code: prev_code,
+                prev_first: prev_first
+            },
+        _ -> {
+            let is_special: bool8 = code == next_code;
+            let walk_start: u64 = match is_special {
+                true -> {
+                    tables.stack[0] = prev_first;
+                    1
+                },
+                false -> 0
+            };
+            let walk_seed: u64 = match is_special {
+                true -> prev_code,
+                false -> code
+            };
+            let walked: StackWalk = walk_code_stack(tables, clear_code, walk_seed, walk_start, MAX_LZW_CODES);
+            match walked.ok && walked.length <= MAX_LZW_CODES {
+                false -> LzwStep {
+                        cont: false,
+                        ok: false,
+                        code_size: code_size,
+                        next_code: next_code,
+                        prev_code: prev_code,
+                        prev_first: prev_first
+                    },
+                true -> {
+                    flush_stack(
+                        tables,
+                        walked.length,
+                        cursor,
+                        canvas_w,
+                        canvas_h,
+                        img_left,
+                        img_top,
+                        img_w,
+                        img_h,
+                        total_pixels,
+                        interlaced,
+                        palette,
+                        gce,
+                        output
+                    );
+                    let add_entry: bool8 = prev_code != NO_CODE && prev_code < MAX_LZW_CODES && next_code < MAX_LZW_CODES;
+                    let updated_next: u64 = match add_entry {
+                        true -> {
+                            tables.prefix[next_code] = prev_code as u16;
+                            tables.suffix[next_code] = walked.first_char;
+                            next_code + 1
+                        },
+                        false -> next_code
+                    };
+                    let limit_for_cs: u64 = 1u64 << (code_size as u64);
+                    let updated_cs: u8 = match updated_next == limit_for_cs && code_size < 12 {
+                        true -> code_size + 1,
+                        false -> code_size
+                    };
+                    match cursor.emitted == total_pixels {
+                        true ->
+                            LzwStep {
+                                cont: false,
+                                ok: true,
+                                code_size: updated_cs,
+                                next_code: updated_next,
+                                prev_code: code,
+                                prev_first: walked.first_char
+                            },
+                        false ->
+                            LzwStep {
+                                cont: true,
+                                ok: false,
+                                code_size: updated_cs,
+                                next_code: updated_next,
+                                prev_code: code,
+                                prev_first: walked.first_char
+                            }
+                    }
+                }
+            }
+        }
+    };
+    step
+}
+
+machine lzw_loop(
+    input: @[u8],
+    reader: @mutable SubBlockReader,
+    tables: @mutable LzwTables,
+    cursor: @mutable CanvasCursor,
+    min_code_size: u8,
+    clear_code: u64,
+    eoi_code: u64,
+    code_size: u8,
+    next_code: u64,
+    prev_code: u64,
+    prev_first: u8,
+    canvas_w: u64,
+    canvas_h: u64,
+    img_left: u64,
+    img_top: u64,
+    img_w: u64,
+    img_h: u64,
+    total_pixels: u64,
+    interlaced: bool8,
+    palette: @Palette,
+    gce: GceState,
+    output: @mutable [u8],
+    remaining: u64
+) -> bool8
+    requires min_code_size >= 2, min_code_size <= 8, clear_code >= 4, clear_code <= 256, eoi_code == clear_code + 1, code_size >= 3, code_size <= 12, next_code <= MAX_LZW_CODES, canvas_w > 0, canvas_w <= MAX_DIMENSION, canvas_h > 0, canvas_h <= MAX_DIMENSION, img_w > 0, img_h > 0, img_left <= canvas_w, img_w <= canvas_w - img_left, img_top <= canvas_h, img_h <= canvas_h - img_top, total_pixels == img_w * img_h, canvas_w * canvas_h <= MAX_PIXELS, output.length >= canvas_w * canvas_h * 4
+    terminates by remaining
+    reaches none
+{
+    let step: LzwStep = match remaining == 0 {
+        true -> LzwStep {
+                cont: false,
+                ok: false,
+                code_size: code_size,
+                next_code: next_code,
+                prev_code: prev_code,
+                prev_first: prev_first
+            },
+        false ->
+            lzw_step(
+                input,
+                reader,
+                tables,
+                cursor,
+                min_code_size,
+                clear_code,
+                eoi_code,
+                code_size,
+                next_code,
+                prev_code,
+                prev_first,
+                canvas_w,
+                canvas_h,
+                img_left,
+                img_top,
+                img_w,
+                img_h,
+                total_pixels,
+                interlaced,
+                palette,
+                gce,
+                output
+            )
+    };
+    let is_cont: bool8 = step.cont && remaining > 0 && step.code_size >= 3 && step.code_size <= 12 && step.next_code <= MAX_LZW_CODES;
+    transition is_cont {
+        true ->
+            lzw_loop(
+                input,
+                reader,
+                tables,
+                cursor,
+                min_code_size,
+                clear_code,
+                eoi_code,
+                step.code_size,
+                step.next_code,
+                step.prev_code,
+                step.prev_first,
+                canvas_w,
+                canvas_h,
+                img_left,
+                img_top,
+                img_w,
+                img_h,
+                total_pixels,
+                interlaced,
+                palette,
+                gce,
+                output,
+                remaining - 1
+            ),
+        false -> step.ok
+    }
+}
+
+machine decode_image_descriptor(
+    input: @[u8],
+    pos: u64,
+    canvas_w: u64,
+    canvas_h: u64,
+    gct: @Palette,
+    gce: GceState,
+    output: @mutable [u8]
+) -> DecodeResult
+    requires pos <= input.length, canvas_w > 0, canvas_w <= MAX_DIMENSION, canvas_h > 0, canvas_h <= MAX_DIMENSION, canvas_w * canvas_h <= MAX_PIXELS, output.length >= canvas_w * canvas_h * 4
+    reaches none
+{
+    let res: DecodeResult = match input.length - pos < 10 {
+        true -> DecodeResult::Invalid,
+        false -> {
+            let img_left: u64 = read_u16_le(input, pos + 1);
+            let img_top: u64 = read_u16_le(input, pos + 3);
+            let img_w: u64 = read_u16_le(input, pos + 5);
+            let img_h: u64 = read_u16_le(input, pos + 7);
+            let img_packed: u8 = input[pos + 9];
+            match img_w == 0 || img_h == 0 || img_left > canvas_w || img_w > canvas_w - img_left || img_top > canvas_h || img_h > canvas_h - img_top {
+                true -> DecodeResult::Invalid,
+                false -> {
+                    let has_lct: bool8 = (img_packed & 0x80) != 0;
+                    let interlaced: bool8 = (img_packed & 0x40) != 0;
+                    let lct_entries: u64 = palette_entries_from_bits(img_packed);
+                    let lct_bytes: u64 = lct_entries * 3;
+                    let after_desc: u64 = pos + 10;
+                    mutable lct: Palette;
+                    let pal_ok: bool8 = match has_lct {
+                        false -> gct.present,
+                        true ->
+                            match input.length - after_desc >= lct_bytes && lct_bytes <= 768 {
+                                false -> false,
+                                true -> {
+                                    copy_palette(input, after_desc, @mutable lct, lct_bytes, 0);
+                                    lct.entries = lct_entries;
+                                    lct.present = true;
+                                    true
+                                }
+                            }
+                    };
+                    let data_pos: u64 = match has_lct && pal_ok && input.length - after_desc >= lct_bytes {
+                        true -> after_desc + lct_bytes,
+                        false -> after_desc
+                    };
+                    match !pal_ok || data_pos >= input.length {
+                        true -> DecodeResult::Invalid,
+                        false -> {
+                            let min_cs: u8 = input[data_pos];
+                            match min_cs < 2 || min_cs > 8 {
+                                true -> DecodeResult::Invalid,
+                                false -> {
+                                    let rgba_len: u64 = canvas_w * canvas_h * 4;
+                                    zero_rgba(output, rgba_len, 0);
+                                    let clear_code: u64 = clear_code_from_min_cs(min_cs);
+                                    let eoi_code: u64 = clear_code + 1;
+                                    mutable tables: LzwTables;
+                                    init_lzw_roots(@mutable tables, clear_code, 0);
+                                    mutable reader: SubBlockReader;
+                                    reader.pos = data_pos + 1;
+                                    mutable cursor: CanvasCursor;
+                                    let total_px: u64 = img_w * img_h;
+                                    let budget: u64 = total_px * 2 + 4096;
+                                    let active_pal: @Palette = match has_lct {
+                                        true -> @lct,
+                                        false -> gct
+                                    };
+                                    let decoded: bool8 = lzw_loop(
+                                        input,
+                                        @mutable reader,
+                                        @mutable tables,
+                                        @mutable cursor,
+                                        min_cs,
+                                        clear_code,
+                                        eoi_code,
+                                        min_cs + 1,
+                                        eoi_code + 1,
+                                        NO_CODE,
+                                        0,
+                                        canvas_w,
+                                        canvas_h,
+                                        img_left,
+                                        img_top,
+                                        img_w,
+                                        img_h,
+                                        total_px,
+                                        interlaced,
+                                        active_pal,
+                                        gce,
+                                        output,
+                                        budget
+                                    );
+                                    match decoded {
+                                        true -> DecodeResult::Ready {
+                                                width: canvas_w as u32,
+                                                height: canvas_h as u32,
+                                                rgba_length: rgba_len
+                                            },
+                                        false -> DecodeResult::Invalid
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+machine frame_step(
+    input: @[u8],
+    pos: u64,
+    canvas_w: u64,
+    canvas_h: u64,
+    gct: @Palette,
+    gce: GceState,
+    output: @mutable [u8]
+) -> FrameStep
+    requires pos <= input.length, canvas_w > 0, canvas_w <= MAX_DIMENSION, canvas_h > 0, canvas_h <= MAX_DIMENSION, canvas_w * canvas_h <= MAX_PIXELS, output.length >= canvas_w * canvas_h * 4
+    reaches none
+{
+    let step: FrameStep = match pos == input.length {
+        true -> FrameStep {
+                advance: false,
+                res: DecodeResult::Invalid,
+                next_pos: pos,
+                next_gce: gce
+            },
+        false -> {
+            let intro: u8 = input[pos];
+            match {
+                intro == 0x21 ->
+                    match input.length - pos < 2 {
+                        true -> FrameStep {
+                                advance: false,
+                                res: DecodeResult::Invalid,
+                                next_pos: pos,
+                                next_gce: gce
+                            },
+                        false -> {
+                            let label: u8 = input[pos + 1];
+                            match label == 0xF9 {
+                                true ->
+                                    // Graphic Control Extension: block size 4, 4 bytes payload, 0x00 terminator.
+                                    match input.length - pos >= 8 && input[pos + 2] == 4 && input[pos + 7] == 0 {
+                                        false -> FrameStep {
+                                                advance: false,
+                                                res: DecodeResult::Invalid,
+                                                next_pos: pos,
+                                                next_gce: gce
+                                            },
+                                        true -> {
+                                            let packed: u8 = input[pos + 3];
+                                            let next_gce: GceState = GceState {
+                                                has_transparent: (packed & 1) != 0,
+                                                transparent_index: input[pos + 6]
+                                            };
+                                            FrameStep {
+                                                advance: true,
+                                                res: DecodeResult::Invalid,
+                                                next_pos: pos + 8,
+                                                next_gce: next_gce
+                                            }
+                                        }
+                                    },
+                                false -> {
+                                    let skipped: SkipResult = skip_sub_blocks(input, pos + 2);
+                                    match !skipped.ok {
+                                        true -> FrameStep {
+                                                advance: false,
+                                                res: DecodeResult::Invalid,
+                                                next_pos: pos,
+                                                next_gce: gce
+                                            },
+                                        false -> FrameStep {
+                                                advance: true,
+                                                res: DecodeResult::Invalid,
+                                                next_pos: skipped.next_pos,
+                                                next_gce: gce
+                                            }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                intro == 0x2C ->
+                    FrameStep {
+                        advance: false,
+                        res: decode_image_descriptor(input, pos, canvas_w, canvas_h, gct, gce, output),
+                        next_pos: pos,
+                        next_gce: gce
+                    },
+                _ -> FrameStep {
+                        advance: false,
+                        res: DecodeResult::Invalid,
+                        next_pos: pos,
+                        next_gce: gce
+                    }
+            }
+        }
+    };
+    step
+}
+
+machine decode_first_frame(
+    input: @[u8],
+    pos: u64,
+    canvas_w: u64,
+    canvas_h: u64,
+    gct: @Palette,
+    gce: GceState,
+    output: @mutable [u8],
+    remaining: u64
+) -> DecodeResult
+    requires pos <= input.length, canvas_w > 0, canvas_w <= MAX_DIMENSION, canvas_h > 0, canvas_h <= MAX_DIMENSION, canvas_w * canvas_h <= MAX_PIXELS, output.length >= canvas_w * canvas_h * 4
+    terminates by remaining
+    reaches none
+{
+    let step: FrameStep = match remaining == 0 {
+        true -> FrameStep {
+                advance: false,
+                res: DecodeResult::Limit,
+                next_pos: pos,
+                next_gce: gce
+            },
+        false -> frame_step(input, pos, canvas_w, canvas_h, gct, gce, output)
+    };
+    let do_adv: bool8 = step.advance && remaining > 0 && step.next_pos <= input.length;
+    transition do_adv {
+        true -> decode_first_frame(input, step.next_pos, canvas_w, canvas_h, gct, step.next_gce, output, remaining - 1),
+        false -> step.res
+    }
+}
+
+// Decode a GIF87a or GIF89a image (first frame) into RGBA8888 pixels in `output`.
+public machine decode_rgba(
+    input: @[u8],
+    output: @mutable [u8]
+) -> DecodeResult
+    reaches none
+{
+    let res: DecodeResult = match input.length < 13 {
+        true -> DecodeResult::Invalid,
+        false -> {
+            let sig_ok: bool8 = input[0] == 71 && input[1] == 73 && input[2] == 70 && input[3] == 56 && (input[4] == 55 || input[4] == 57) && input[5] == 97;
+            match sig_ok {
+                false -> DecodeResult::Invalid,
+                true -> {
+                    let canvas_w: u64 = read_u16_le(input, 6);
+                    let canvas_h: u64 = read_u16_le(input, 8);
+                    let lsd_packed: u8 = input[10];
+                    match {
+                        canvas_w == 0 || canvas_h == 0 -> DecodeResult::Invalid,
+                        canvas_w > MAX_DIMENSION || canvas_h > MAX_DIMENSION || canvas_w * canvas_h > MAX_PIXELS -> DecodeResult::Limit,
+                        output.length < canvas_w * canvas_h * 4 -> DecodeResult::Limit,
+                        _ -> {
+                            let has_gct: bool8 = (lsd_packed & 0x80) != 0;
+                            let gct_entries: u64 = palette_entries_from_bits(lsd_packed);
+                            let gct_bytes: u64 = gct_entries * 3;
+                            mutable gct: Palette;
+                            let gct_ok: bool8 = match has_gct {
+                                false -> true,
+                                true ->
+                                    match input.length - 13 >= gct_bytes && gct_bytes <= 768 {
+                                        false -> false,
+                                        true -> {
+                                            copy_palette(input, 13, @mutable gct, gct_bytes, 0);
+                                            gct.entries = gct_entries;
+                                            gct.present = true;
+                                            true
+                                        }
+                                    }
+                            };
+                            let start_pos: u64 = match has_gct && gct_ok && input.length - 13 >= gct_bytes {
+                                true -> 13 + gct_bytes,
+                                false -> 13
+                            };
+                            match !gct_ok || start_pos > input.length {
+                                true -> DecodeResult::Invalid,
+                                false -> {
+                                    let init_gce: GceState = GceState { has_transparent: false, transparent_index: 0 };
+                                    decode_first_frame(input, start_pos, canvas_w, canvas_h, @gct, init_gce, output, MAX_BLOCKS)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    res
+}

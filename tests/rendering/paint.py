@@ -1082,6 +1082,55 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(refused.returncode, 65)
         self.assertEqual(refused.stdout, b"")
 
+    def test_inline_gif_images(self):
+        from .gif_decode import FIXTURES
+        by_name = {name: gb64 for name, _, _, gb64, _ in FIXTURES}
+        pixels = paint(
+            "<style>body{margin:0;background:rgb(40,80,120)}img{display:block}</style>"
+            # y=0..16: intrinsic 16x16 4-color GCT GIF
+            f'<img src="data:image/gif;base64,{by_name["quad_16x16_gct"]}">'
+            # y=16..34: 24x18 transparent GIF89a over rgb(40,80,120) background
+            f'<img src="DATA:image/GIF;charset=utf-8;base64,{by_name["transparent_24x18"]}">'
+            # y=34..61: 33x27 4-pass interlaced transparent GIF89a
+            f'<img src="data:image/gif;base64,{by_name["interlaced_33x27"]}">'
+            # y=61..71: 12x10 sub-frame (3,2,5,4) LCT GIF89a
+            f'<img src="data:image/gif;base64,{by_name["subframe_lct_12x10"]}">'
+            # y=71..107: scaled 32x32 quad GIF with 2px black border & 6px radius
+            f'<img style="width:32px;height:32px;border:2px solid #000;border-radius:6px" src="data:image/gif;base64,{by_name["quad_16x16_gct"]}">'
+        )
+        def px(x, y):
+            o = (y * WIDTH + x) * 3
+            return pixels[o:o + 3]
+
+        bg = bytes([40, 80, 120])
+        # Intrinsic 16x16 GCT four-quadrant GIF (0-diff vs Chrome 158):
+        self.assertEqual(px(2, 2), bytes([220, 40, 40]))
+        self.assertEqual(px(12, 2), bytes([40, 180, 60]))
+        self.assertEqual(px(2, 12), bytes([40, 80, 220]))
+        self.assertEqual(px(12, 12), bytes([230, 200, 30]))
+        # Transparent GIF89a composited over body background:
+        self.assertEqual(px(0, 16), bg)                     # (0, 0) transparent -> bg
+        self.assertEqual(px(1, 16), bytes([255, 64, 32]))   # (1, 0) opaque palette 1
+        # Interlaced 33x27 transparent GIF (0-diff vs Chrome 158):
+        self.assertEqual(px(0, 34), bytes([0, 0, 0]))       # pass 0 row 0, idx 0
+        self.assertEqual(px(1, 35), bytes([84, 92, 148]))   # pass 3 row 1, idx (7+13)%64=20
+        # Sub-frame (left=3, top=2, w=5, h=4) LCT GIF:
+        self.assertEqual(px(0, 61), bg)                     # outside sub-frame -> transparent bg
+        self.assertEqual(px(3, 63), bytes([255, 0, 0]))     # sub-frame (0, 0) red
+        self.assertEqual(px(4, 63), bytes([0, 255, 0]))     # sub-frame (1, 0) green
+        self.assertEqual(px(5, 63), bg)                     # sub-frame (2, 0) transparent index 2 -> bg
+        self.assertEqual(px(6, 63), bytes([255, 255, 0]))   # sub-frame (3, 0) yellow
+        # Scaled + rounded bordered GIF at y=71..107, x=0..36:
+        self.assertEqual(px(0, 71), bg)                     # outer rounded corner clipped to canvas
+        self.assertEqual(px(16, 71), b"\x00\x00\x00")       # top border
+        self.assertEqual(px(6, 77), bytes([220, 40, 40]))   # top-left red
+        self.assertEqual(px(28, 99), bytes([230, 200, 30])) # bottom-right yellow
+
+        # Fail-closed refusal on corrupt/truncated GIF -> exit 65, zero output.
+        refused = invoke(DOCTYPE + '<img style="display:block" src="data:image/gif;base64,R0lGODlhAQABAAAA">')
+        self.assertEqual(refused.returncode, 65)
+        self.assertEqual(refused.stdout, b"")
+
     def test_text_decoration_and_white_space(self):
         def paint_ahem(html):
             result = run([ROOT / "build/chromatic", "png-ahem"], cwd=ROOT, env={"PATH": ""},
