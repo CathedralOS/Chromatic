@@ -7,9 +7,11 @@ use {omega}/language/core/float/float_operations.omg;
 
 // Pure, bounded ECMA-262 RegExp bytecode compiler, iterative backtracking VM,
 // and RegExp / String.prototype RegExp methods.
-// Fails closed with Unsupported on unsupported syntax/flags (lookbehind,
-// \p{...}, d/v flags, non-ASCII case-folding, non-BMP u-flag) and with
-// Limit on bounded instruction, capture, backtrack, or step exhaustion.
+// Supports ES2018 named capture groups, lookbehind assertions ((?<=...)/(?<!...)),
+// and ES2022 /d match indices (hasIndices, match.indices, match.indices.groups).
+// Fails closed with Unsupported on unsupported syntax/flags (\p{...}, v flag,
+// non-ASCII case-folding, non-BMP u-flag) and with Limit on bounded instruction,
+// capture, backtrack, or step exhaustion.
 
 const MAX_INST: u64 = 256;
 const MAX_CLASSES: u64 = 32;
@@ -18,6 +20,7 @@ const MAX_GROUPS: u64 = 16;
 const MAX_GROUP_NAME_LEN: u64 = 32;
 const MAX_LOOPS: u64 = 8;
 const MAX_GROUP_DEPTH: u64 = 16;
+const MAX_BRANCH_TERMS: u64 = 64;
 const MAX_BT: u64 = 128;
 const MAX_VM_STEPS: u64 = 4096;
 const MAX_OUT_MATCHES: u64 = 256;
@@ -61,7 +64,7 @@ data Op [copy] {
     case RepeatInit(slot: u8, loop_pc: u16);
     case RepeatStep(slot: u8, min: u32, max: u32, has_max: bool8, lazy: bool8, cap_lo: u8, cap_hi: u8, body_pc: u16, after_pc: u16);
     case Backref(group: u8, icase: bool8);
-    case Lookahead(sub_pc: u16, positive: bool8, after_pc: u16);
+    case Lookahead(sub_pc: u16, positive: bool8, backward: bool8, after_pc: u16);
 }
 
 data Program {
@@ -85,13 +88,16 @@ data CompileStatus [copy] {
 }
 
 data GroupFrame [copy] {
-    kind: u8; // 0 = root, 1 = capture, 2 = non-capture, 3 = pos_la, 4 = neg_la
+    kind: u8; // 0 = root, 1 = capture, 2 = non-capture, 3 = pos_la, 4 = neg_la, 5 = pos_lb, 6 = neg_lb
     group_num: u8;
     group_start_pc: u16;
     cap_lo: u8;
     branch_start: u16;
     end_jumps: [u16; 16];
     end_jump_count: u8;
+    backward: bool8;
+    term_starts: [u16; 64];
+    term_count: u8;
 }
 
 data VmState [copy] {
@@ -212,7 +218,7 @@ machine check_has_surrogate(
 }
 
 // Parse ECMA-262 RegExp flags string into bitmask. Fails closed on duplicate,
-// unknown, or unsupported (d, v) flags.
+// unknown, or unsupported (v) flags.
 data FlagParse [copy] {
     case Ok(flags: u8);
     case Unsupported;
@@ -232,6 +238,7 @@ machine parse_flags_loop(
         false -> {
             let ch: u16 = src[index];
             let bit: u8 = match ch {
+                100 -> |heap|::RE_FLAG_HAS_INDICES,
                 103 -> |heap|::RE_FLAG_GLOBAL,
                 105 -> |heap|::RE_FLAG_IGNORE_CASE,
                 109 -> |heap|::RE_FLAG_MULTILINE,
@@ -263,6 +270,7 @@ machine parse_flags_ascii_loop(
         false -> {
             let ch: u8 = src[index];
             let bit: u8 = match ch {
+                100 -> |heap|::RE_FLAG_HAS_INDICES,
                 103 -> |heap|::RE_FLAG_GLOBAL,
                 105 -> |heap|::RE_FLAG_IGNORE_CASE,
                 109 -> |heap|::RE_FLAG_MULTILINE,
@@ -726,15 +734,68 @@ machine adjust_op_targets(
                 body_pc: adjust_pc(body_pc, from_pc),
                 after_pc: adjust_pc(after_pc, from_pc)
             },
-        Op::Lookahead { sub_pc, positive, after_pc } ->
+        Op::Lookahead { sub_pc, positive, backward, after_pc } ->
             Op::Lookahead {
                 sub_pc: adjust_pc(sub_pc, from_pc),
                 positive: positive,
+                backward: backward,
                 after_pc: adjust_pc(after_pc, from_pc)
             },
         _ -> op
     };
     adjusted
+}
+
+machine relocate_pc(
+    target: u16,
+    delta: i64
+) -> u16
+    requires delta >= -65536, delta <= 65536
+    reaches none
+{
+    let moved: i64 = (target as i64) + delta;
+    transition moved >= 0 && moved <= 65535 {
+        true -> moved as u16,
+        false -> target
+    }
+}
+
+machine relocate_op_targets(
+    op: Op,
+    delta: i64
+) -> Op
+    requires delta >= -65536, delta <= 65536
+    reaches none
+{
+    let relocated: Op = match op {
+        Op::Jump { target } -> Op::Jump { target: relocate_pc(target, delta) },
+        Op::Split { first, second } -> Op::Split {
+                first: relocate_pc(first, delta),
+                second: relocate_pc(second, delta)
+            },
+        Op::RepeatInit { slot, loop_pc } -> Op::RepeatInit { slot: slot, loop_pc: relocate_pc(loop_pc, delta) },
+        Op::RepeatStep { slot, min, max, has_max, lazy, cap_lo, cap_hi, body_pc, after_pc } ->
+            Op::RepeatStep {
+                slot: slot,
+                min: min,
+                max: max,
+                has_max: has_max,
+                lazy: lazy,
+                cap_lo: cap_lo,
+                cap_hi: cap_hi,
+                body_pc: relocate_pc(body_pc, delta),
+                after_pc: relocate_pc(after_pc, delta)
+            },
+        Op::Lookahead { sub_pc, positive, backward, after_pc } ->
+            Op::Lookahead {
+                sub_pc: relocate_pc(sub_pc, delta),
+                positive: positive,
+                backward: backward,
+                after_pc: relocate_pc(after_pc, delta)
+            },
+        _ -> op
+    };
+    relocated
 }
 
 // Shift prog.ops[from_pc..prog.op_count) right by 1 slot and adjust internal targets >= from_pc.
@@ -785,7 +846,8 @@ machine make_group_frame(
     group_num: u8,
     group_start_pc: u16,
     cap_lo: u8,
-    branch_start: u16
+    branch_start: u16,
+    backward: bool8
 ) -> GroupFrame
     reaches none
 {
@@ -796,7 +858,144 @@ machine make_group_frame(
     frame.cap_lo = cap_lo;
     frame.branch_start = branch_start;
     frame.end_jump_count = 0;
+    frame.backward = backward;
+    frame.term_count = 0;
     frame
+}
+
+machine record_term_start(
+    frame: @mutable GroupFrame,
+    pc: u16
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match !frame.backward {
+        true -> true,
+        false ->
+            match (frame.term_count as u64) >= MAX_BRANCH_TERMS {
+                true -> false,
+                false -> {
+                    frame.term_starts[frame.term_count as u64] = pc;
+                    frame.term_count = frame.term_count + 1;
+                    true
+                }
+            }
+    };
+    ok
+}
+
+machine copy_relocated_ops(
+    src: @[Op; 256],
+    old_start: u64,
+    block_len: u64,
+    dst: @mutable [Op; 256],
+    dst_pos: u64,
+    delta: i64,
+    offset: u64
+)
+    requires old_start <= MAX_INST, block_len <= MAX_INST, old_start + block_len <= MAX_INST, dst_pos <= MAX_INST, dst_pos + block_len <= MAX_INST, offset <= block_len, delta >= -65536, delta <= 65536
+    terminates by block_len - offset
+    reaches none
+{
+    let more: bool8 = offset < block_len;
+    match more {
+        true -> {
+            dst[dst_pos + offset] = relocate_op_targets(src[old_start + offset], delta);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_relocated_ops(src, old_start, block_len, dst, dst_pos, delta, offset + 1),
+        false -> {}
+    }
+}
+
+machine reverse_terms_loop(
+    src: @[Op; 256],
+    bstart: u64,
+    bend: u64,
+    frame: @GroupFrame,
+    tc: u64,
+    step: u64,
+    dst: @mutable [Op; 256],
+    written: u64
+) -> u64
+    requires bstart <= bend, bend <= MAX_INST, tc <= MAX_BRANCH_TERMS, step <= tc, written <= bend - bstart
+    terminates by tc - step
+    reaches none
+{
+    let out: u64 = match step == tc {
+        true -> written,
+        false -> {
+            let ti: u64 = tc - 1 - step;
+            let old_start: u64 = frame.term_starts[ti] as u64;
+            let old_end: u64 = match step == 0 {
+                true -> bend,
+                false -> frame.term_starts[tc - step] as u64
+            };
+            match old_start <= old_end && old_end <= MAX_INST && old_end - old_start <= (bend - bstart) - written {
+                false -> written,
+                true -> {
+                    let block_len: u64 = old_end - old_start;
+                    let new_start: u64 = bstart + written;
+                    let delta: i64 = (new_start as i64) - (old_start as i64);
+                    copy_relocated_ops(src, old_start, block_len, dst, written, delta, 0);
+                    reverse_terms_loop(src, bstart, bend, frame, tc, step + 1, dst, written + block_len)
+                }
+            }
+        }
+    };
+    out
+}
+
+machine copy_back_ops(
+    prog: @mutable Program,
+    bstart: u64,
+    src: @[Op; 256],
+    count: u64,
+    idx: u64
+)
+    requires bstart <= MAX_INST, count <= MAX_INST, bstart + count <= MAX_INST, idx <= count
+    terminates by count - idx
+    reaches none
+{
+    let more: bool8 = idx < count;
+    match more {
+        true -> {
+            prog.ops[bstart + idx] = src[idx];
+        },
+        false -> {}
+    };
+    transition more {
+        true -> copy_back_ops(prog, bstart, src, count, idx + 1),
+        false -> {}
+    }
+}
+
+// Reorder terms within the current alternative of a lookbehind group in reverse
+// order (Tk ... T1) per ECMA-262 22.2.2.8.1, relocating internal PC targets.
+machine reverse_branch_terms(
+    prog: @mutable Program,
+    frame: @GroupFrame
+)
+    reaches none
+{
+    let tc: u64 = frame.term_count as u64;
+    let bstart: u64 = frame.branch_start as u64;
+    let bend: u64 = prog.op_count;
+    match frame.backward && tc >= 2 && tc <= MAX_BRANCH_TERMS && bstart <= bend && bend <= MAX_INST {
+        false -> {},
+        true -> {
+            mutable tmp: [Op; 256];
+            let written: u64 = reverse_terms_loop(@prog.ops, bstart, bend, frame, tc, 0, @mutable tmp, 0);
+            match written == bend - bstart {
+                true -> {
+                    copy_back_ops(prog, bstart, @tmp, written, 0);
+                },
+                false -> {}
+            };
+        }
+    };
 }
 
 machine bump_end_jumps(
@@ -1457,8 +1656,10 @@ machine compile_loop(
                     match {
                         // Nothing-to-repeat quantifier error
                         !has_last && (ch == 42 || ch == 43 || ch == 63) -> CompileStatus::Unsupported,
+                        (ch == 93 || ch == 125) && unicode_flag -> CompileStatus::Unsupported,
                         ch == 124 -> {
                             // Alternation `|`
+                            reverse_branch_terms(prog, @stack[depth]);
                             let jump_pc: u64 = prog.op_count;
                             let br_start: u16 = stack[depth].branch_start;
                             match (stack[depth].end_jump_count as u64) >= 16 || prog.op_count > MAX_INST - 2 || (br_start as u64) >= MAX_INST {
@@ -1480,6 +1681,7 @@ machine compile_loop(
                                                                 true -> CompileStatus::Limit,
                                                                 false -> {
                                                                     stack[depth].branch_start = prog.op_count as u16;
+                                                                    stack[depth].term_count = 0;
                                                                     compile_loop(pat, pos + 1, total_caps, prog, stack, depth, false, 0, 0, 0)
                                                                 }
                                                             },
@@ -1491,106 +1693,22 @@ machine compile_loop(
                                     }
                             }
                         },
-                        ch == 40 ->
-                            // Group open `(`
-                            match depth + 1 >= MAX_GROUP_DEPTH {
-                                true -> CompileStatus::Limit,
-                                false ->
-                                    match pos + 1 < pat.length && pat[pos + 1] == 63 {
-                                        true ->
-                                            match {
-                                                pos + 2 >= pat.length -> CompileStatus::Unsupported,
-                                                pat[pos + 2] == 58 -> {
-                                                    // (?:...)
-                                                    let gstart: u16 = prog.op_count as u16;
-                                                    stack[depth + 1] = make_group_frame(2, 0, gstart, prog.num_groups + 1, gstart);
-                                                    compile_loop(pat, pos + 3, total_caps, prog, stack, depth + 1, false, 0, 0, 0)
-                                                },
-                                                pat[pos + 2] == 61 || pat[pos + 2] == 33 -> {
-                                                    // (?=...) or (?!...)
-                                                    let gstart: u16 = prog.op_count as u16;
-                                                    let gkind: u8 = match pat[pos + 2] == 61 {
-                                                        true -> 3,
-                                                        false -> 4
-                                                    };
-                                                    stack[depth + 1] = make_group_frame(gkind, 0, gstart, prog.num_groups + 1, gstart);
-                                                    compile_loop(pat, pos + 3, total_caps, prog, stack, depth + 1, false, 0, 0, 0)
-                                                },
-                                                pat[pos + 2] == 60 && !(pos + 3 < pat.length && (pat[pos + 3] == 61 || pat[pos + 3] == 33)) ->
-                                                    // (?<name>...)
-                                                    match parse_runtime_group_name(pat, pos + 2) {
-                                                        RuntimeNameParse::Unsupported -> CompileStatus::Unsupported,
-                                                        RuntimeNameParse::Limit -> CompileStatus::Limit,
-                                                        RuntimeNameParse::Ok { next_pos, len as _, units as _ } ->
-                                                            match {
-                                                                next_pos <= pos || next_pos > pat.length -> CompileStatus::Unsupported,
-                                                                (prog.num_groups as u64) + 1 >= MAX_GROUPS -> CompileStatus::Limit,
-                                                                _ -> {
-                                                                    let gnum: u8 = prog.num_groups + 1;
-                                                                    prog.num_groups = gnum;
-                                                                    let gstart: u16 = prog.op_count as u16;
-                                                                    match emit_op(prog, Op::SaveStart { group: gnum }) {
-                                                                        CompileStatus::Ok ->
-                                                                            match prog.op_count > MAX_INST {
-                                                                                true -> CompileStatus::Limit,
-                                                                                false -> {
-                                                                                    let body_start: u16 = prog.op_count as u16;
-                                                                                    stack[depth + 1] = make_group_frame(1, gnum, gstart, gnum, body_start);
-                                                                                    compile_loop(
-                                                                                        pat,
-                                                                                        next_pos,
-                                                                                        total_caps,
-                                                                                        prog,
-                                                                                        stack,
-                                                                                        depth + 1,
-                                                                                        false,
-                                                                                        0,
-                                                                                        0,
-                                                                                        0
-                                                                                    )
-                                                                                }
-                                                                            },
-                                                                        err -> err
-                                                                    }
-                                                                }
-                                                            }
-                                                    },
-                                                _ -> CompileStatus::Unsupported // lookbehind / modifiers
-                                            },
-                                        false ->
-                                            match (prog.num_groups as u64) + 1 >= MAX_GROUPS {
-                                                true -> CompileStatus::Limit,
-                                                false -> {
-                                                    let gnum: u8 = prog.num_groups + 1;
-                                                    prog.num_groups = gnum;
-                                                    let gstart: u16 = prog.op_count as u16;
-                                                    match emit_op(prog, Op::SaveStart { group: gnum }) {
-                                                        CompileStatus::Ok ->
-                                                            match prog.op_count > MAX_INST {
-                                                                true -> CompileStatus::Limit,
-                                                                false -> {
-                                                                    let body_start: u16 = prog.op_count as u16;
-                                                                    stack[depth + 1] = make_group_frame(1, gnum, gstart, gnum, body_start);
-                                                                    compile_loop(pat, pos + 1, total_caps, prog, stack, depth + 1, false, 0, 0, 0)
-                                                                }
-                                                            },
-                                                        err -> err
-                                                    }
-                                                }
-                                            }
-                                    }
-                            },
                         ch == 41 ->
                             // Group close `)`
                             match depth == 0 {
                                 true -> CompileStatus::Unsupported,
                                 false -> {
+                                    reverse_branch_terms(prog, @stack[depth]);
                                     let frame: GroupFrame = stack[depth];
                                     let end_pc: u16 = prog.op_count as u16;
                                     patch_end_jumps(prog, @frame, end_pc, 0);
                                     match frame.kind {
-                                        1 ->
-                                            match emit_op(prog, Op::SaveEnd { group: frame.group_num }) {
+                                        1 -> {
+                                            let close_op: Op = match frame.backward {
+                                                true -> Op::SaveStart { group: frame.group_num },
+                                                false -> Op::SaveEnd { group: frame.group_num }
+                                            };
+                                            match emit_op(prog, close_op) {
                                                 CompileStatus::Ok ->
                                                     compile_loop(
                                                         pat,
@@ -1605,7 +1723,8 @@ machine compile_loop(
                                                         prog.num_groups
                                                     ),
                                                 err -> err
-                                            },
+                                            }
+                                        },
                                         2 ->
                                             compile_loop(
                                                 pat,
@@ -1632,6 +1751,7 @@ machine compile_loop(
                                                                     Op::Lookahead {
                                                                         sub_pc: frame.group_start_pc + 1u16,
                                                                         positive: true,
+                                                                        backward: false,
                                                                         after_pc: after_pc
                                                                     }
                                                                 ) {
@@ -1667,6 +1787,7 @@ machine compile_loop(
                                                                     Op::Lookahead {
                                                                         sub_pc: frame.group_start_pc + 1u16,
                                                                         positive: false,
+                                                                        backward: false,
                                                                         after_pc: after_pc
                                                                     }
                                                                 ) {
@@ -1689,132 +1810,365 @@ machine compile_loop(
                                                     },
                                                 err -> err
                                             },
+                                        5 ->
+                                            match emit_op(prog, Op::Match) {
+                                                CompileStatus::Ok ->
+                                                    match prog.op_count >= MAX_INST || (frame.group_start_pc as u64) >= MAX_INST {
+                                                        true -> CompileStatus::Limit,
+                                                        false -> {
+                                                            let after_pc: u16 = (prog.op_count + 1) as u16;
+                                                            match insert_op_at(
+                                                                    prog,
+                                                                    frame.group_start_pc as u64,
+                                                                    Op::Lookahead {
+                                                                        sub_pc: frame.group_start_pc + 1u16,
+                                                                        positive: true,
+                                                                        backward: true,
+                                                                        after_pc: after_pc
+                                                                    }
+                                                                ) {
+                                                                CompileStatus::Ok ->
+                                                                    compile_loop(
+                                                                        pat,
+                                                                        pos + 1,
+                                                                        total_caps,
+                                                                        prog,
+                                                                        stack,
+                                                                        depth - 1,
+                                                                        false,
+                                                                        frame.group_start_pc,
+                                                                        frame.cap_lo,
+                                                                        prog.num_groups
+                                                                    ),
+                                                                err -> err
+                                                            }
+                                                        }
+                                                    },
+                                                err -> err
+                                            },
+                                        6 ->
+                                            match emit_op(prog, Op::Match) {
+                                                CompileStatus::Ok ->
+                                                    match prog.op_count >= MAX_INST || (frame.group_start_pc as u64) >= MAX_INST {
+                                                        true -> CompileStatus::Limit,
+                                                        false -> {
+                                                            let after_pc: u16 = (prog.op_count + 1) as u16;
+                                                            match insert_op_at(
+                                                                    prog,
+                                                                    frame.group_start_pc as u64,
+                                                                    Op::Lookahead {
+                                                                        sub_pc: frame.group_start_pc + 1u16,
+                                                                        positive: false,
+                                                                        backward: true,
+                                                                        after_pc: after_pc
+                                                                    }
+                                                                ) {
+                                                                CompileStatus::Ok ->
+                                                                    compile_loop(
+                                                                        pat,
+                                                                        pos + 1,
+                                                                        total_caps,
+                                                                        prog,
+                                                                        stack,
+                                                                        depth - 1,
+                                                                        false,
+                                                                        frame.group_start_pc,
+                                                                        frame.cap_lo,
+                                                                        prog.num_groups
+                                                                    ),
+                                                                err -> err
+                                                            }
+                                                        }
+                                                    },
+                                                err -> err
+                                            },
                                         _ -> CompileStatus::Unsupported
                                     }
                                 }
                             },
-                        ch == 94 ->
-                            match emit_op(prog, Op::AnchorStart { multiline: multiline }) {
-                                CompileStatus::Ok -> compile_loop(pat, pos + 1, total_caps, prog, stack, depth, false, 0, 0, 0),
-                                err -> err
-                            },
-                        ch == 36 ->
-                            match emit_op(prog, Op::AnchorEnd { multiline: multiline }) {
-                                CompileStatus::Ok -> compile_loop(pat, pos + 1, total_caps, prog, stack, depth, false, 0, 0, 0),
-                                err -> err
-                            },
-                        ch == 46 -> {
-                            let astart: u16 = prog.op_count as u16;
-                            match emit_op(prog, Op::Any { dot_all: dot_all }) {
-                                CompileStatus::Ok -> compile_loop(pat, pos + 1, total_caps, prog, stack, depth, true, astart, 1, 0),
-                                err -> err
-                            }
-                        },
-                        ch == 91 -> {
-                            let astart: u16 = prog.op_count as u16;
-                            match parse_char_class(pat, pos, unicode_flag, prog) {
-                                ClassParse::Unsupported -> CompileStatus::Unsupported,
-                                ClassParse::Limit -> CompileStatus::Limit,
-                                ClassParse::Ok { class_id, negated, next_pos } ->
-                                    match next_pos <= pat.length && next_pos > pos {
-                                        false -> CompileStatus::Unsupported,
-                                        true ->
-                                            match emit_op(prog, Op::Class { class_id: class_id, negated: negated, icase: icase }) {
-                                                CompileStatus::Ok -> compile_loop(pat, next_pos, total_caps, prog, stack, depth, true, astart, 1, 0),
-                                                err -> err
-                                            }
-                                    }
-                            }
-                        },
-                        ch == 92 -> {
-                            let astart: u16 = prog.op_count as u16;
-                            match pos + 1 < pat.length && pat[pos + 1] == 107 {
+                        _ ->
+                            match record_term_start(@mutable stack[depth], prog.op_count as u16) {
+                                false -> CompileStatus::Limit,
                                 true ->
-                                    match prog.named_count > 0 || unicode_flag {
-                                        false ->
-                                            match emit_op(prog, Op::Char { ch: 107, icase: icase }) {
-                                                CompileStatus::Ok -> compile_loop(pat, pos + 2, total_caps, prog, stack, depth, true, astart, 1, 0),
+                                    match {
+                                        ch == 40 ->
+                                            // Group open `(`
+                                            match depth + 1 >= MAX_GROUP_DEPTH {
+                                                true -> CompileStatus::Limit,
+                                                false -> {
+                                                    let cur_back: bool8 = stack[depth].backward;
+                                                    match pos + 1 < pat.length && pat[pos + 1] == 63 {
+                                                        true ->
+                                                            match {
+                                                                pos + 2 >= pat.length -> CompileStatus::Unsupported,
+                                                                pat[pos + 2] == 58 -> {
+                                                                    // (?:...)
+                                                                    let gstart: u16 = prog.op_count as u16;
+                                                                    stack[depth + 1] = make_group_frame(2, 0, gstart, prog.num_groups + 1, gstart, cur_back);
+                                                                    compile_loop(pat, pos + 3, total_caps, prog, stack, depth + 1, false, 0, 0, 0)
+                                                                },
+                                                                pat[pos + 2] == 61 || pat[pos + 2] == 33 -> {
+                                                                    // (?=...) or (?!...)
+                                                                    let gstart: u16 = prog.op_count as u16;
+                                                                    let gkind: u8 = match pat[pos + 2] == 61 {
+                                                                        true -> 3,
+                                                                        false -> 4
+                                                                    };
+                                                                    stack[depth + 1] = make_group_frame(gkind, 0, gstart, prog.num_groups + 1, gstart, false);
+                                                                    compile_loop(pat, pos + 3, total_caps, prog, stack, depth + 1, false, 0, 0, 0)
+                                                                },
+                                                                pat[pos + 2] == 60 && pos + 3 < pat.length && (pat[pos + 3] == 61 || pat[pos + 3] == 33) -> {
+                                                                    // (?<=...) or (?<!...)
+                                                                    let gstart: u16 = prog.op_count as u16;
+                                                                    let gkind: u8 = match pat[pos + 3] == 61 {
+                                                                        true -> 5,
+                                                                        false -> 6
+                                                                    };
+                                                                    stack[depth + 1] = make_group_frame(gkind, 0, gstart, prog.num_groups + 1, gstart, true);
+                                                                    compile_loop(pat, pos + 4, total_caps, prog, stack, depth + 1, false, 0, 0, 0)
+                                                                },
+                                                                pat[pos + 2] == 60 ->
+                                                                    // (?<name>...)
+                                                                    match parse_runtime_group_name(pat, pos + 2) {
+                                                                        RuntimeNameParse::Unsupported -> CompileStatus::Unsupported,
+                                                                        RuntimeNameParse::Limit -> CompileStatus::Limit,
+                                                                        RuntimeNameParse::Ok { next_pos, len as _, units as _ } ->
+                                                                            match {
+                                                                                next_pos <= pos || next_pos > pat.length -> CompileStatus::Unsupported,
+                                                                                (prog.num_groups as u64) + 1 >= MAX_GROUPS -> CompileStatus::Limit,
+                                                                                _ -> {
+                                                                                    let gnum: u8 = prog.num_groups + 1;
+                                                                                    prog.num_groups = gnum;
+                                                                                    let gstart: u16 = prog.op_count as u16;
+                                                                                    let open_op: Op = match cur_back {
+                                                                                        true -> Op::SaveEnd { group: gnum },
+                                                                                        false -> Op::SaveStart { group: gnum }
+                                                                                    };
+                                                                                    match emit_op(prog, open_op) {
+                                                                                        CompileStatus::Ok ->
+                                                                                            match prog.op_count > MAX_INST {
+                                                                                                true -> CompileStatus::Limit,
+                                                                                                false -> {
+                                                                                                    let body_start: u16 = prog.op_count as u16;
+                                                                                                    stack[depth + 1] = make_group_frame(
+                                                                                                        1,
+                                                                                                        gnum,
+                                                                                                        gstart,
+                                                                                                        gnum,
+                                                                                                        body_start,
+                                                                                                        cur_back
+                                                                                                    );
+                                                                                                    compile_loop(
+                                                                                                        pat,
+                                                                                                        next_pos,
+                                                                                                        total_caps,
+                                                                                                        prog,
+                                                                                                        stack,
+                                                                                                        depth + 1,
+                                                                                                        false,
+                                                                                                        0,
+                                                                                                        0,
+                                                                                                        0
+                                                                                                    )
+                                                                                                }
+                                                                                            },
+                                                                                        err -> err
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                    },
+                                                                _ -> CompileStatus::Unsupported // modifiers
+                                                            },
+                                                        false ->
+                                                            match (prog.num_groups as u64) + 1 >= MAX_GROUPS {
+                                                                true -> CompileStatus::Limit,
+                                                                false -> {
+                                                                    let gnum: u8 = prog.num_groups + 1;
+                                                                    prog.num_groups = gnum;
+                                                                    let gstart: u16 = prog.op_count as u16;
+                                                                    let open_op: Op = match cur_back {
+                                                                        true -> Op::SaveEnd { group: gnum },
+                                                                        false -> Op::SaveStart { group: gnum }
+                                                                    };
+                                                                    match emit_op(prog, open_op) {
+                                                                        CompileStatus::Ok ->
+                                                                            match prog.op_count > MAX_INST {
+                                                                                true -> CompileStatus::Limit,
+                                                                                false -> {
+                                                                                    let body_start: u16 = prog.op_count as u16;
+                                                                                    stack[depth + 1] = make_group_frame(
+                                                                                        1,
+                                                                                        gnum,
+                                                                                        gstart,
+                                                                                        gnum,
+                                                                                        body_start,
+                                                                                        cur_back
+                                                                                    );
+                                                                                    compile_loop(
+                                                                                        pat,
+                                                                                        pos + 1,
+                                                                                        total_caps,
+                                                                                        prog,
+                                                                                        stack,
+                                                                                        depth + 1,
+                                                                                        false,
+                                                                                        0,
+                                                                                        0,
+                                                                                        0
+                                                                                    )
+                                                                                }
+                                                                            },
+                                                                        err -> err
+                                                                    }
+                                                                }
+                                                            }
+                                                    }
+                                                }
+                                            },
+                                        ch == 94 ->
+                                            match emit_op(prog, Op::AnchorStart { multiline: multiline }) {
+                                                CompileStatus::Ok -> compile_loop(pat, pos + 1, total_caps, prog, stack, depth, false, 0, 0, 0),
                                                 err -> err
                                             },
-                                        true ->
-                                            match parse_runtime_group_name(pat, pos + 2) {
-                                                RuntimeNameParse::Unsupported -> CompileStatus::Unsupported,
-                                                RuntimeNameParse::Limit -> CompileStatus::Limit,
-                                                RuntimeNameParse::Ok { next_pos, len, units } -> {
-                                                    let nlen: u64 = len as u64;
-                                                    match next_pos > pos && next_pos <= pat.length && nlen <= MAX_GROUP_NAME_LEN {
+                                        ch == 36 ->
+                                            match emit_op(prog, Op::AnchorEnd { multiline: multiline }) {
+                                                CompileStatus::Ok -> compile_loop(pat, pos + 1, total_caps, prog, stack, depth, false, 0, 0, 0),
+                                                err -> err
+                                            },
+                                        ch == 46 -> {
+                                            let astart: u16 = prog.op_count as u16;
+                                            match emit_op(prog, Op::Any { dot_all: dot_all }) {
+                                                CompileStatus::Ok -> compile_loop(pat, pos + 1, total_caps, prog, stack, depth, true, astart, 1, 0),
+                                                err -> err
+                                            }
+                                        },
+                                        ch == 91 -> {
+                                            let astart: u16 = prog.op_count as u16;
+                                            match parse_char_class(pat, pos, unicode_flag, prog) {
+                                                ClassParse::Unsupported -> CompileStatus::Unsupported,
+                                                ClassParse::Limit -> CompileStatus::Limit,
+                                                ClassParse::Ok { class_id, negated, next_pos } ->
+                                                    match next_pos <= pat.length && next_pos > pos {
                                                         false -> CompileStatus::Unsupported,
-                                                        true -> {
-                                                            let gnum: u8 = find_named_group(@prog.named_groups, prog.named_count, @units[..nlen]);
-                                                            match gnum == 0 {
-                                                                true -> CompileStatus::Unsupported,
-                                                                false ->
-                                                                    match emit_op(prog, Op::Backref { group: gnum, icase: icase }) {
+                                                        true ->
+                                                            match emit_op(prog, Op::Class { class_id: class_id, negated: negated, icase: icase }) {
+                                                                CompileStatus::Ok ->
+                                                                    compile_loop(pat, next_pos, total_caps, prog, stack, depth, true, astart, 1, 0),
+                                                                err -> err
+                                                            }
+                                                    }
+                                            }
+                                        },
+                                        ch == 92 -> {
+                                            let astart: u16 = prog.op_count as u16;
+                                            match pos + 1 < pat.length && pat[pos + 1] == 107 {
+                                                true ->
+                                                    match prog.named_count > 0 || unicode_flag {
+                                                        false ->
+                                                            match emit_op(prog, Op::Char { ch: 107, icase: icase }) {
+                                                                CompileStatus::Ok ->
+                                                                    compile_loop(pat, pos + 2, total_caps, prog, stack, depth, true, astart, 1, 0),
+                                                                err -> err
+                                                            },
+                                                        true ->
+                                                            match parse_runtime_group_name(pat, pos + 2) {
+                                                                RuntimeNameParse::Unsupported -> CompileStatus::Unsupported,
+                                                                RuntimeNameParse::Limit -> CompileStatus::Limit,
+                                                                RuntimeNameParse::Ok { next_pos, len, units } -> {
+                                                                    let nlen: u64 = len as u64;
+                                                                    match next_pos > pos && next_pos <= pat.length && nlen <= MAX_GROUP_NAME_LEN {
+                                                                        false -> CompileStatus::Unsupported,
+                                                                        true -> {
+                                                                            let gnum: u8 = find_named_group(
+                                                                                @prog.named_groups,
+                                                                                prog.named_count,
+                                                                                @units[..nlen]
+                                                                            );
+                                                                            match gnum == 0 {
+                                                                                true -> CompileStatus::Unsupported,
+                                                                                false ->
+                                                                                    match emit_op(prog, Op::Backref { group: gnum, icase: icase }) {
+                                                                                        CompileStatus::Ok ->
+                                                                                            compile_loop(
+                                                                                                pat,
+                                                                                                next_pos,
+                                                                                                total_caps,
+                                                                                                prog,
+                                                                                                stack,
+                                                                                                depth,
+                                                                                                true,
+                                                                                                astart,
+                                                                                                1,
+                                                                                                0
+                                                                                            ),
+                                                                                        err -> err
+                                                                                    }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                    },
+                                                false ->
+                                                    match parse_escape(pat, pos, false, total_caps, unicode_flag) {
+                                                        EscAtom::Unsupported -> CompileStatus::Unsupported,
+                                                        EscAtom::Boundary { negated, next_pos } ->
+                                                            match next_pos <= pat.length && next_pos > pos {
+                                                                false -> CompileStatus::Unsupported,
+                                                                true ->
+                                                                    match emit_op(prog, Op::WordBoundary { negated: negated }) {
+                                                                        CompileStatus::Ok ->
+                                                                            compile_loop(pat, next_pos, total_caps, prog, stack, depth, false, 0, 0, 0),
+                                                                        err -> err
+                                                                    }
+                                                            },
+                                                        EscAtom::Char { ch as ec, next_pos } ->
+                                                            match next_pos <= pat.length && next_pos > pos {
+                                                                false -> CompileStatus::Unsupported,
+                                                                true ->
+                                                                    match emit_op(prog, Op::Char { ch: ec, icase: icase }) {
+                                                                        CompileStatus::Ok ->
+                                                                            compile_loop(pat, next_pos, total_caps, prog, stack, depth, true, astart, 1, 0),
+                                                                        err -> err
+                                                                    }
+                                                            },
+                                                        EscAtom::Shorthand { flag_bit, next_pos } ->
+                                                            match {
+                                                                next_pos > pat.length || next_pos <= pos -> CompileStatus::Unsupported,
+                                                                prog.class_count >= MAX_CLASSES -> CompileStatus::Limit,
+                                                                _ -> {
+                                                                    let cid: u64 = prog.class_count;
+                                                                    prog.classes[cid] = CharClass { range_start: 0, range_stop: 0, flags: flag_bit };
+                                                                    prog.class_count = cid + 1;
+                                                                    match emit_op(prog, Op::Class { class_id: cid as u16, negated: false, icase: icase }) {
+                                                                        CompileStatus::Ok ->
+                                                                            compile_loop(pat, next_pos, total_caps, prog, stack, depth, true, astart, 1, 0),
+                                                                        err -> err
+                                                                    }
+                                                                }
+                                                            },
+                                                        EscAtom::Backref { group, next_pos } ->
+                                                            match next_pos <= pat.length && next_pos > pos {
+                                                                false -> CompileStatus::Unsupported,
+                                                                true ->
+                                                                    match emit_op(prog, Op::Backref { group: group, icase: icase }) {
                                                                         CompileStatus::Ok ->
                                                                             compile_loop(pat, next_pos, total_caps, prog, stack, depth, true, astart, 1, 0),
                                                                         err -> err
                                                                     }
                                                             }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                    },
-                                false ->
-                                    match parse_escape(pat, pos, false, total_caps, unicode_flag) {
-                                        EscAtom::Unsupported -> CompileStatus::Unsupported,
-                                        EscAtom::Boundary { negated, next_pos } ->
-                                            match next_pos <= pat.length && next_pos > pos {
-                                                false -> CompileStatus::Unsupported,
-                                                true ->
-                                                    match emit_op(prog, Op::WordBoundary { negated: negated }) {
-                                                        CompileStatus::Ok -> compile_loop(pat, next_pos, total_caps, prog, stack, depth, false, 0, 0, 0),
-                                                        err -> err
-                                                    }
-                                            },
-                                        EscAtom::Char { ch as ec, next_pos } ->
-                                            match next_pos <= pat.length && next_pos > pos {
-                                                false -> CompileStatus::Unsupported,
-                                                true ->
-                                                    match emit_op(prog, Op::Char { ch: ec, icase: icase }) {
-                                                        CompileStatus::Ok -> compile_loop(pat, next_pos, total_caps, prog, stack, depth, true, astart, 1, 0),
-                                                        err -> err
-                                                    }
-                                            },
-                                        EscAtom::Shorthand { flag_bit, next_pos } ->
-                                            match {
-                                                next_pos > pat.length || next_pos <= pos -> CompileStatus::Unsupported,
-                                                prog.class_count >= MAX_CLASSES -> CompileStatus::Limit,
-                                                _ -> {
-                                                    let cid: u64 = prog.class_count;
-                                                    prog.classes[cid] = CharClass { range_start: 0, range_stop: 0, flags: flag_bit };
-                                                    prog.class_count = cid + 1;
-                                                    match emit_op(prog, Op::Class { class_id: cid as u16, negated: false, icase: icase }) {
-                                                        CompileStatus::Ok -> compile_loop(pat, next_pos, total_caps, prog, stack, depth, true, astart, 1, 0),
-                                                        err -> err
-                                                    }
-                                                }
-                                            },
-                                        EscAtom::Backref { group, next_pos } ->
-                                            match next_pos <= pat.length && next_pos > pos {
-                                                false -> CompileStatus::Unsupported,
-                                                true ->
-                                                    match emit_op(prog, Op::Backref { group: group, icase: icase }) {
-                                                        CompileStatus::Ok -> compile_loop(pat, next_pos, total_caps, prog, stack, depth, true, astart, 1, 0),
-                                                        err -> err
                                                     }
                                             }
+                                        },
+                                        _ -> {
+                                            let astart: u16 = prog.op_count as u16;
+                                            match emit_op(prog, Op::Char { ch: ch, icase: icase }) {
+                                                CompileStatus::Ok -> compile_loop(pat, pos + 1, total_caps, prog, stack, depth, true, astart, 1, 0),
+                                                err -> err
+                                            }
+                                        }
                                     }
                             }
-                        },
-                        (ch == 93 || ch == 125) && unicode_flag -> CompileStatus::Unsupported,
-                        _ -> {
-                            let astart: u16 = prog.op_count as u16;
-                            match emit_op(prog, Op::Char { ch: ch, icase: icase }) {
-                                CompileStatus::Ok -> compile_loop(pat, pos + 1, total_caps, prog, stack, depth, true, astart, 1, 0),
-                                err -> err
-                            }
-                        }
                     }
             }
         }
@@ -1849,7 +2203,7 @@ machine compile_pattern(
                     match emit_op(prog, Op::SaveStart { group: 0 }) {
                         CompileStatus::Ok -> {
                             mutable stack: [GroupFrame; 16];
-                            stack[0] = make_group_frame(0, 0, 0, 1, 1);
+                            stack[0] = make_group_frame(0, 0, 0, 1, 1, false);
                             compile_loop(pat, 0, total_caps, prog, @mutable stack, 0, false, 0, 0, 0)
                         },
                         err -> err
@@ -2033,14 +2387,15 @@ machine init_vm_state(
     st
 }
 
-// Execute a lookahead sub-program without recursion into vm_run (bounded depth 1
-// for non-nested lookaheads; nested lookahead fails closed as Unsupported).
+// Execute a lookahead/lookbehind sub-program without recursion into vm_run (bounded depth 1
+// for non-nested lookarounds; nested lookaround fails closed as Unsupported).
 machine vm_run_inner(
     prog: @Program,
     input: @[u16],
     cur: VmState,
     bt: @mutable [VmState; 128],
     bt_len: u64,
+    backward: bool8,
     budget: u64
 ) -> MatchOut
     requires cur.pos <= input.length, bt_len <= MAX_BT
@@ -2055,18 +2410,33 @@ machine vm_run_inner(
             let next_pc: u16 = cur.pc + 1u16;
             match op {
                 Op::Match -> MatchOut::Matched { cap_start: cur.cap_start, cap_end: cur.cap_end },
-                Op::Char { ch, icase } ->
-                    match cur.pos < input.length && (
+                Op::Char { ch, icase } -> {
+                    let can_step: bool8 = match backward {
+                        true -> cur.pos > 0,
+                        false -> cur.pos < input.length
+                    };
+                    let hit: bool8 = match can_step {
+                        false -> false,
+                        true -> {
+                            let sample: u16 = match backward {
+                                true -> input[cur.pos - 1],
+                                false -> input[cur.pos]
+                            };
                             match icase {
-                                true -> ascii_lower(input[cur.pos]) == ascii_lower(ch),
-                                false -> input[cur.pos] == ch
+                                true -> ascii_lower(sample) == ascii_lower(ch),
+                                false -> sample == ch
                             }
-                        ) {
+                        }
+                    };
+                    match hit && can_step {
                         true -> {
                             mutable ns: VmState = cur;
                             ns.pc = next_pc;
-                            ns.pos = cur.pos + 1;
-                            vm_run_inner(prog, input, ns, bt, bt_len, budget - 1)
+                            ns.pos = match backward {
+                                true -> cur.pos - 1,
+                                false -> cur.pos + 1
+                            };
+                            vm_run_inner(prog, input, ns, bt, bt_len, backward, budget - 1)
                         },
                         false ->
                             match bt_len == 0 {
@@ -2074,19 +2444,37 @@ machine vm_run_inner(
                                 false -> {
                                     let prev: VmState = bt[bt_len - 1];
                                     match prev.pos <= input.length {
-                                        true -> vm_run_inner(prog, input, prev, bt, bt_len - 1, budget - 1),
+                                        true -> vm_run_inner(prog, input, prev, bt, bt_len - 1, backward, budget - 1),
                                         false -> MatchOut::NoMatch
                                     }
                                 }
                             }
-                    },
-                Op::Any { dot_all } ->
-                    match cur.pos < input.length && (dot_all || !is_line_terminator(input[cur.pos])) {
+                    }
+                },
+                Op::Any { dot_all } -> {
+                    let can_step: bool8 = match backward {
+                        true -> cur.pos > 0,
+                        false -> cur.pos < input.length
+                    };
+                    let hit: bool8 = match can_step {
+                        false -> false,
+                        true -> {
+                            let sample: u16 = match backward {
+                                true -> input[cur.pos - 1],
+                                false -> input[cur.pos]
+                            };
+                            dot_all || !is_line_terminator(sample)
+                        }
+                    };
+                    match hit && can_step {
                         true -> {
                             mutable ns: VmState = cur;
                             ns.pc = next_pc;
-                            ns.pos = cur.pos + 1;
-                            vm_run_inner(prog, input, ns, bt, bt_len, budget - 1)
+                            ns.pos = match backward {
+                                true -> cur.pos - 1,
+                                false -> cur.pos + 1
+                            };
+                            vm_run_inner(prog, input, ns, bt, bt_len, backward, budget - 1)
                         },
                         false ->
                             match bt_len == 0 {
@@ -2094,19 +2482,37 @@ machine vm_run_inner(
                                 false -> {
                                     let prev: VmState = bt[bt_len - 1];
                                     match prev.pos <= input.length {
-                                        true -> vm_run_inner(prog, input, prev, bt, bt_len - 1, budget - 1),
+                                        true -> vm_run_inner(prog, input, prev, bt, bt_len - 1, backward, budget - 1),
                                         false -> MatchOut::NoMatch
                                     }
                                 }
                             }
-                    },
-                Op::Class { class_id, negated, icase } ->
-                    match cur.pos < input.length && match_char_class(prog, class_id, negated, icase, input[cur.pos]) {
+                    }
+                },
+                Op::Class { class_id, negated, icase } -> {
+                    let can_step: bool8 = match backward {
+                        true -> cur.pos > 0,
+                        false -> cur.pos < input.length
+                    };
+                    let hit: bool8 = match can_step {
+                        false -> false,
+                        true -> {
+                            let sample: u16 = match backward {
+                                true -> input[cur.pos - 1],
+                                false -> input[cur.pos]
+                            };
+                            match_char_class(prog, class_id, negated, icase, sample)
+                        }
+                    };
+                    match hit && can_step {
                         true -> {
                             mutable ns: VmState = cur;
                             ns.pc = next_pc;
-                            ns.pos = cur.pos + 1;
-                            vm_run_inner(prog, input, ns, bt, bt_len, budget - 1)
+                            ns.pos = match backward {
+                                true -> cur.pos - 1,
+                                false -> cur.pos + 1
+                            };
+                            vm_run_inner(prog, input, ns, bt, bt_len, backward, budget - 1)
                         },
                         false ->
                             match bt_len == 0 {
@@ -2114,19 +2520,20 @@ machine vm_run_inner(
                                 false -> {
                                     let prev: VmState = bt[bt_len - 1];
                                     match prev.pos <= input.length {
-                                        true -> vm_run_inner(prog, input, prev, bt, bt_len - 1, budget - 1),
+                                        true -> vm_run_inner(prog, input, prev, bt, bt_len - 1, backward, budget - 1),
                                         false -> MatchOut::NoMatch
                                     }
                                 }
                             }
-                    },
+                    }
+                },
                 Op::AnchorStart { multiline } -> {
                     let ok: bool8 = cur.pos == 0 || (multiline && cur.pos > 0 && is_line_terminator(input[cur.pos - 1]));
                     match ok {
                         true -> {
                             mutable ns: VmState = cur;
                             ns.pc = next_pc;
-                            vm_run_inner(prog, input, ns, bt, bt_len, budget - 1)
+                            vm_run_inner(prog, input, ns, bt, bt_len, backward, budget - 1)
                         },
                         false ->
                             match bt_len == 0 {
@@ -2134,7 +2541,7 @@ machine vm_run_inner(
                                 false -> {
                                     let prev: VmState = bt[bt_len - 1];
                                     match prev.pos <= input.length {
-                                        true -> vm_run_inner(prog, input, prev, bt, bt_len - 1, budget - 1),
+                                        true -> vm_run_inner(prog, input, prev, bt, bt_len - 1, backward, budget - 1),
                                         false -> MatchOut::NoMatch
                                     }
                                 }
@@ -2147,7 +2554,7 @@ machine vm_run_inner(
                         true -> {
                             mutable ns: VmState = cur;
                             ns.pc = next_pc;
-                            vm_run_inner(prog, input, ns, bt, bt_len, budget - 1)
+                            vm_run_inner(prog, input, ns, bt, bt_len, backward, budget - 1)
                         },
                         false ->
                             match bt_len == 0 {
@@ -2155,7 +2562,7 @@ machine vm_run_inner(
                                 false -> {
                                     let prev: VmState = bt[bt_len - 1];
                                     match prev.pos <= input.length {
-                                        true -> vm_run_inner(prog, input, prev, bt, bt_len - 1, budget - 1),
+                                        true -> vm_run_inner(prog, input, prev, bt, bt_len - 1, backward, budget - 1),
                                         false -> MatchOut::NoMatch
                                     }
                                 }
@@ -2174,7 +2581,7 @@ machine vm_run_inner(
                         true -> {
                             mutable ns: VmState = cur;
                             ns.pc = next_pc;
-                            vm_run_inner(prog, input, ns, bt, bt_len, budget - 1)
+                            vm_run_inner(prog, input, ns, bt, bt_len, backward, budget - 1)
                         },
                         false ->
                             match bt_len == 0 {
@@ -2182,7 +2589,7 @@ machine vm_run_inner(
                                 false -> {
                                     let prev: VmState = bt[bt_len - 1];
                                     match prev.pos <= input.length {
-                                        true -> vm_run_inner(prog, input, prev, bt, bt_len - 1, budget - 1),
+                                        true -> vm_run_inner(prog, input, prev, bt, bt_len - 1, backward, budget - 1),
                                         false -> MatchOut::NoMatch
                                     }
                                 }
@@ -2198,7 +2605,7 @@ machine vm_run_inner(
                         false -> {}
                     };
                     ns.pc = next_pc;
-                    vm_run_inner(prog, input, ns, bt, bt_len, budget - 1)
+                    vm_run_inner(prog, input, ns, bt, bt_len, backward, budget - 1)
                 },
                 Op::SaveEnd { group } -> {
                     mutable ns: VmState = cur;
@@ -2209,12 +2616,12 @@ machine vm_run_inner(
                         false -> {}
                     };
                     ns.pc = next_pc;
-                    vm_run_inner(prog, input, ns, bt, bt_len, budget - 1)
+                    vm_run_inner(prog, input, ns, bt, bt_len, backward, budget - 1)
                 },
                 Op::Jump { target } -> {
                     mutable ns: VmState = cur;
                     ns.pc = target;
-                    vm_run_inner(prog, input, ns, bt, bt_len, budget - 1)
+                    vm_run_inner(prog, input, ns, bt, bt_len, backward, budget - 1)
                 },
                 Op::Split { first, second } ->
                     match bt_len >= MAX_BT {
@@ -2225,7 +2632,7 @@ machine vm_run_inner(
                             bt[bt_len] = alt;
                             mutable ns: VmState = cur;
                             ns.pc = first;
-                            vm_run_inner(prog, input, ns, bt, bt_len + 1, budget - 1)
+                            vm_run_inner(prog, input, ns, bt, bt_len + 1, backward, budget - 1)
                         }
                     },
                 Op::RepeatInit { slot, loop_pc } -> {
@@ -2238,7 +2645,7 @@ machine vm_run_inner(
                         false -> {}
                     };
                     ns.pc = loop_pc;
-                    vm_run_inner(prog, input, ns, bt, bt_len, budget - 1)
+                    vm_run_inner(prog, input, ns, bt, bt_len, backward, budget - 1)
                 },
                 Op::RepeatStep { slot, min, max, has_max, lazy, cap_lo, cap_hi, body_pc, after_pc } ->
                     match (slot as u64) >= MAX_LOOPS {
@@ -2255,7 +2662,7 @@ machine vm_run_inner(
                                         false -> {
                                             let prev: VmState = bt[bt_len - 1];
                                             match prev.pos <= input.length {
-                                                true -> vm_run_inner(prog, input, prev, bt, bt_len - 1, budget - 1),
+                                                true -> vm_run_inner(prog, input, prev, bt, bt_len - 1, backward, budget - 1),
                                                 false -> MatchOut::NoMatch
                                             }
                                         }
@@ -2271,12 +2678,12 @@ machine vm_run_inner(
                                         false -> {}
                                     };
                                     ns.pc = body_pc;
-                                    vm_run_inner(prog, input, ns, bt, bt_len, budget - 1)
+                                    vm_run_inner(prog, input, ns, bt, bt_len, backward, budget - 1)
                                 },
                                 has_max && cnt >= max -> {
                                     mutable ns: VmState = cur;
                                     ns.pc = after_pc;
-                                    vm_run_inner(prog, input, ns, bt, bt_len, budget - 1)
+                                    vm_run_inner(prog, input, ns, bt, bt_len, backward, budget - 1)
                                 },
                                 bt_len >= MAX_BT -> MatchOut::Limit,
                                 _ -> {
@@ -2298,11 +2705,11 @@ machine vm_run_inner(
                                     match lazy {
                                         false -> {
                                             bt[bt_len] = exit_st;
-                                            vm_run_inner(prog, input, cont, bt, bt_len + 1, budget - 1)
+                                            vm_run_inner(prog, input, cont, bt, bt_len + 1, backward, budget - 1)
                                         },
                                         true -> {
                                             bt[bt_len] = cont;
-                                            vm_run_inner(prog, input, exit_st, bt, bt_len + 1, budget - 1)
+                                            vm_run_inner(prog, input, exit_st, bt, bt_len + 1, backward, budget - 1)
                                         }
                                     }
                                 }
@@ -2320,20 +2727,35 @@ machine vm_run_inner(
                                 false -> NO_POS,
                                 true -> {
                                     let glen: u64 = ce - cs;
-                                    match glen <= input.length - cur.pos && match_backref_units(input, cs, cur.pos, glen, icase, 0) {
-                                        true -> glen,
-                                        false -> NO_POS
+                                    match backward {
+                                        true ->
+                                            match glen <= cur.pos && match_backref_units(input, cs, cur.pos - glen, glen, icase, 0) {
+                                                true -> glen,
+                                                false -> NO_POS
+                                            },
+                                        false ->
+                                            match glen <= input.length - cur.pos && match_backref_units(input, cs, cur.pos, glen, icase, 0) {
+                                                true -> glen,
+                                                false -> NO_POS
+                                            }
                                     }
                                 }
                             }
                         }
                     };
-                    match ok_len != NO_POS && ok_len <= input.length - cur.pos {
+                    let step_ok: bool8 = match backward {
+                        true -> ok_len != NO_POS && ok_len <= cur.pos,
+                        false -> ok_len != NO_POS && ok_len <= input.length - cur.pos
+                    };
+                    match step_ok {
                         true -> {
                             mutable ns: VmState = cur;
                             ns.pc = next_pc;
-                            ns.pos = cur.pos + ok_len;
-                            vm_run_inner(prog, input, ns, bt, bt_len, budget - 1)
+                            ns.pos = match backward {
+                                true -> cur.pos - ok_len,
+                                false -> cur.pos + ok_len
+                            };
+                            vm_run_inner(prog, input, ns, bt, bt_len, backward, budget - 1)
                         },
                         false ->
                             match bt_len == 0 {
@@ -2341,14 +2763,14 @@ machine vm_run_inner(
                                 false -> {
                                     let prev: VmState = bt[bt_len - 1];
                                     match prev.pos <= input.length {
-                                        true -> vm_run_inner(prog, input, prev, bt, bt_len - 1, budget - 1),
+                                        true -> vm_run_inner(prog, input, prev, bt, bt_len - 1, backward, budget - 1),
                                         false -> MatchOut::NoMatch
                                     }
                                 }
                             }
                     }
                 },
-                Op::Lookahead { sub_pc as _, positive as _, after_pc as _ } -> MatchOut::Unsupported
+                Op::Lookahead { sub_pc as _, positive as _, backward as _, after_pc as _ } -> MatchOut::Unsupported
             }
         }
     };
@@ -2374,11 +2796,11 @@ machine vm_run(
             let op: Op = prog.ops[cur.pc as u64];
             let next_pc: u16 = cur.pc + 1u16;
             match op {
-                Op::Lookahead { sub_pc, positive, after_pc } -> {
+                Op::Lookahead { sub_pc, positive, backward, after_pc } -> {
                     mutable sub_bt: [VmState; 128];
                     mutable sub_st: VmState = cur;
                     sub_st.pc = sub_pc;
-                    let sub_res: MatchOut = vm_run_inner(prog, input, sub_st, @mutable sub_bt, 0, budget / 2 + 1);
+                    let sub_res: MatchOut = vm_run_inner(prog, input, sub_st, @mutable sub_bt, 0, backward, budget / 2 + 1);
                     match sub_res {
                         MatchOut::Unsupported -> MatchOut::Unsupported,
                         MatchOut::Limit -> MatchOut::Limit,
@@ -2975,15 +3397,22 @@ machine write_flags_canonical(
 ) -> WriteRes
     reaches none
 {
-    let res: WriteRes = match out.length < 6 {
+    let res: WriteRes = match out.length < 7 {
         true -> WriteRes::Limit,
         false -> {
-            let n1: u64 = match (flags & |heap|::RE_FLAG_GLOBAL) != 0 {
+            let n0: u64 = match (flags & |heap|::RE_FLAG_HAS_INDICES) != 0 {
                 true -> {
-                    out[0] = 103;
+                    out[0] = 100;
                     1
                 },
                 false -> 0
+            };
+            let n1: u64 = match (flags & |heap|::RE_FLAG_GLOBAL) != 0 {
+                true -> {
+                    out[n0] = 103;
+                    n0 + 1
+                },
+                false -> n0
             };
             let n2: u64 = match (flags & |heap|::RE_FLAG_IGNORE_CASE) != 0 {
                 true -> {
@@ -3236,6 +3665,10 @@ public machine read_property(
         false -> {
             let flags: u8 = |heap|::regexp_flags(@env.heap, id);
             match {
+                |heap|::units_eq_ascii(key, "hasIndices", 0) ->
+                    RegExpResult::Value {
+                        value: |primitive|::Value::Boolean { flag: (flags & |heap|::RE_FLAG_HAS_INDICES) != 0 }
+                    },
                 |heap|::units_eq_ascii(key, "global", 0) ->
                     RegExpResult::Value {
                         value: |primitive|::Value::Boolean { flag: (flags & |heap|::RE_FLAG_GLOBAL) != 0 }
@@ -3540,6 +3973,165 @@ machine populate_match_groups_loop(
     res
 }
 
+machine populate_indices_array(
+    indices_id: u64,
+    cap_start: @[u64; 16],
+    cap_end: @[u64; 16],
+    total: u64,
+    index: u64,
+    env: @mutable |bindings|::Environment
+) -> RegExpResult
+    requires index <= total, total <= MAX_GROUPS
+    terminates by total - index
+    reaches none
+{
+    let res: RegExpResult = match index == total {
+        true -> RegExpResult::Value { value: |primitive|::Value::Array { id: indices_id } },
+        false -> {
+            let cs: u64 = cap_start[index];
+            let ce: u64 = cap_end[index];
+            match cs == NO_POS || ce == NO_POS {
+                true ->
+                    match |heap|::array_set(@mutable env.heap, indices_id, index, |primitive|::Value::Undefined) {
+                        |heap|::Outcome::Ready -> populate_indices_array(indices_id, cap_start, cap_end, total, index + 1, env),
+                        |heap|::Outcome::Limit -> RegExpResult::Limit,
+                        |heap|::Outcome::Unsupported -> RegExpResult::Unsupported
+                    },
+                false ->
+                    match |heap|::alloc_array_blank(@mutable env.heap, 2) {
+                        |heap|::AllocResult::Limit -> RegExpResult::Limit,
+                        |heap|::AllocResult::Ready { id as pair_id } ->
+                            match |heap|::array_set(@mutable env.heap, pair_id, 0, |primitive|::Value::Number { number: |float_operations|::F64::from_u64(cs) }) {
+                                |heap|::Outcome::Limit -> RegExpResult::Limit,
+                                |heap|::Outcome::Unsupported -> RegExpResult::Unsupported,
+                                |heap|::Outcome::Ready ->
+                                    match |heap|::array_set(
+                                            @mutable env.heap,
+                                            pair_id,
+                                            1,
+                                            |primitive|::Value::Number { number: |float_operations|::F64::from_u64(ce) }
+                                        ) {
+                                        |heap|::Outcome::Limit -> RegExpResult::Limit,
+                                        |heap|::Outcome::Unsupported -> RegExpResult::Unsupported,
+                                        |heap|::Outcome::Ready ->
+                                            match |heap|::array_set(@mutable env.heap, indices_id, index, |primitive|::Value::Array { id: pair_id }) {
+                                                |heap|::Outcome::Ready -> populate_indices_array(indices_id, cap_start, cap_end, total, index + 1, env),
+                                                |heap|::Outcome::Limit -> RegExpResult::Limit,
+                                                |heap|::Outcome::Unsupported -> RegExpResult::Unsupported
+                                            }
+                                    }
+                            }
+                    }
+            }
+        }
+    };
+    res
+}
+
+machine populate_indices_groups_loop(
+    prog: @Program,
+    indices_id: u64,
+    groups_obj: u64,
+    total: u64,
+    idx: u64,
+    env: @mutable |bindings|::Environment
+) -> RegExpResult
+    requires total <= MAX_GROUPS, idx <= total
+    terminates by total - idx
+    reaches none
+{
+    let res: RegExpResult = match idx == total {
+        true -> RegExpResult::Value { value: |primitive|::Value::Object { id: groups_obj } },
+        false -> {
+            let entry: GroupNameEntry = prog.named_groups[idx];
+            let elen: u64 = entry.len as u64;
+            let gnum: u64 = entry.group_num as u64;
+            match elen > MAX_GROUP_NAME_LEN || gnum >= MAX_GROUPS {
+                true -> RegExpResult::Limit,
+                false ->
+                    match |heap|::array_get(@env.heap, indices_id, gnum) {
+                        |heap|::ReadResult::Limit -> RegExpResult::Limit,
+                        |heap|::ReadResult::Unsupported -> RegExpResult::Unsupported,
+                        |heap|::ReadResult::Value { value as pair_val } ->
+                            match |heap|::object_set(@mutable env.heap, groups_obj, @entry.units[..elen], pair_val) {
+                                |heap|::Outcome::Ready -> populate_indices_groups_loop(prog, indices_id, groups_obj, total, idx + 1, env),
+                                |heap|::Outcome::Limit -> RegExpResult::Limit,
+                                |heap|::Outcome::Unsupported -> RegExpResult::Unsupported
+                            }
+                    }
+            }
+        }
+    };
+    res
+}
+
+machine attach_match_indices(
+    prog: @Program,
+    arr_id: u64,
+    arr_val: |primitive|::Value,
+    cap_start: @[u64; 16],
+    cap_end: @[u64; 16],
+    total: u64,
+    env: @mutable |bindings|::Environment
+) -> RegExpResult
+    requires total <= MAX_GROUPS
+    reaches none
+{
+    let res: RegExpResult = match (prog.flags & |heap|::RE_FLAG_HAS_INDICES) == 0 {
+        true -> RegExpResult::Value { value: arr_val },
+        false ->
+            match |heap|::alloc_array_blank(@mutable env.heap, total) {
+                |heap|::AllocResult::Limit -> RegExpResult::Limit,
+                |heap|::AllocResult::Ready { id as indices_id } ->
+                    match populate_indices_array(indices_id, cap_start, cap_end, total, 0, env) {
+                        RegExpResult::Limit -> RegExpResult::Limit,
+                        RegExpResult::Unsupported -> RegExpResult::Unsupported,
+                        RegExpResult::Value { value as indices_val } ->
+                            match prog.named_count == 0 {
+                                true ->
+                                    match |heap|::array_set_match_groups(@mutable env.heap, indices_id, |primitive|::Value::Undefined) {
+                                        |heap|::Outcome::Limit -> RegExpResult::Limit,
+                                        |heap|::Outcome::Unsupported -> RegExpResult::Unsupported,
+                                        |heap|::Outcome::Ready ->
+                                            match |heap|::array_set_match_indices(@mutable env.heap, arr_id, indices_val) {
+                                                |heap|::Outcome::Ready -> RegExpResult::Value { value: arr_val },
+                                                |heap|::Outcome::Limit -> RegExpResult::Limit,
+                                                |heap|::Outcome::Unsupported -> RegExpResult::Unsupported
+                                            }
+                                    },
+                                false -> {
+                                    let nc: u64 = prog.named_count as u64;
+                                    match nc > MAX_GROUPS {
+                                        true -> RegExpResult::Limit,
+                                        false ->
+                                            match |heap|::alloc_object_with_proto(@mutable env.heap, |heap|::Proto::Null) {
+                                                |heap|::AllocResult::Limit -> RegExpResult::Limit,
+                                                |heap|::AllocResult::Ready { id as ig_obj } ->
+                                                    match populate_indices_groups_loop(prog, indices_id, ig_obj, nc, 0, env) {
+                                                        RegExpResult::Limit -> RegExpResult::Limit,
+                                                        RegExpResult::Unsupported -> RegExpResult::Unsupported,
+                                                        RegExpResult::Value { value as ig_val } ->
+                                                            match |heap|::array_set_match_groups(@mutable env.heap, indices_id, ig_val) {
+                                                                |heap|::Outcome::Limit -> RegExpResult::Limit,
+                                                                |heap|::Outcome::Unsupported -> RegExpResult::Unsupported,
+                                                                |heap|::Outcome::Ready ->
+                                                                    match |heap|::array_set_match_indices(@mutable env.heap, arr_id, indices_val) {
+                                                                        |heap|::Outcome::Ready -> RegExpResult::Value { value: arr_val },
+                                                                        |heap|::Outcome::Limit -> RegExpResult::Limit,
+                                                                        |heap|::Outcome::Unsupported -> RegExpResult::Unsupported
+                                                                    }
+                                                            }
+                                                    }
+                                            }
+                                    }
+                                }
+                            }
+                    }
+            }
+    };
+    res
+}
+
 machine finalize_exec_array(
     prog: @Program,
     arr_id: u64,
@@ -3558,7 +4150,7 @@ machine finalize_exec_array(
         RegExpResult::Unsupported -> RegExpResult::Unsupported,
         RegExpResult::Value { value as arr_val } ->
             match prog.named_count == 0 {
-                true -> RegExpResult::Value { value: arr_val },
+                true -> attach_match_indices(prog, arr_id, arr_val, cap_start, cap_end, total, env),
                 false -> {
                     let nc: u64 = prog.named_count as u64;
                     match nc > MAX_GROUPS {
@@ -3572,7 +4164,7 @@ machine finalize_exec_array(
                                         RegExpResult::Unsupported -> RegExpResult::Unsupported,
                                         RegExpResult::Value { value as groups_val } ->
                                             match |heap|::array_set_match_groups(@mutable env.heap, arr_id, groups_val) {
-                                                |heap|::Outcome::Ready -> RegExpResult::Value { value: arr_val },
+                                                |heap|::Outcome::Ready -> attach_match_indices(prog, arr_id, arr_val, cap_start, cap_end, total, env),
                                                 |heap|::Outcome::Limit -> RegExpResult::Limit,
                                                 |heap|::Outcome::Unsupported -> RegExpResult::Unsupported
                                             }

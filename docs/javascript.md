@@ -1014,12 +1014,14 @@ and exposed only in `Scope::InitialValues`):
   - RegExp literals (`/pattern/flags`) and `RegExp(pattern[, flags])`
     (including `RegExp(re)` identity pass-through and `RegExp(re, flags)`
     cloning), with `.source` (`EscapeRegExpPattern`), `.flags` (canonical
-    `gimsuy` order), `.global`, `.ignoreCase`, `.multiline`, `.dotAll`,
-    `.unicode`, `.sticky`, `.lastIndex` (read and non-negative integer write),
-    `.toString()`, `.exec(str)` (returning match arrays with `.index`,
-    `.input`, and `.groups` — a `null`-prototype object mapping group names to
-    their captured strings or `undefined`, or `undefined` when the pattern has
-    no named groups — or `null`), and `.test(str)`.
+    `dgimsuy` order), `.hasIndices`, `.global`, `.ignoreCase`, `.multiline`,
+    `.dotAll`, `.unicode`, `.sticky`, `.lastIndex` (read and non-negative
+    integer write), `.toString()`, `.exec(str)` (returning match arrays with
+    `.index`, `.input`, `.groups` — a `null`-prototype object mapping group
+    names to their captured strings or `undefined`, or `undefined` when the
+    pattern has no named groups — and, when `/d` is set, `.indices` with
+    `[start, end]` pairs or `undefined` and `.indices.groups` referencing the
+    exact same pair arrays or `undefined`), and `.test(str)`.
   - Supported pattern constructs: literals, `.` (with `s`/`dotAll`), `^`/`$`
     (with `m`/`multiline`), `\b`/`\B`, character classes (`[...]`, `[^...]`,
     ranges, escapes, shorthands), `\d\D\w\W\s\S`, control/hex/Unicode escapes
@@ -1028,15 +1030,18 @@ and exposed only in `Scope::InitialValues`):
     backreferences (`\1..\15` via `RegExp(...)`; literal decimal escapes remain
     deferred in the early-error parser), named backreferences (`\k<name>` with
     forward-reference support and Annex B legacy `\k` when no named groups
-    exist), positive and negative lookaheads (`(?=...)`, `(?!...)`), and
-    greedy/lazy quantifiers (`*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`) with
-    ECMA-262 capture resetting and zero-length empty-match loop guards.
+    exist), positive and negative lookaheads (`(?=...)`, `(?!...)`), positive
+    and negative lookbehinds (`(?<=...)`, `(?<!...)` with ECMA-262 right-to-left
+    evaluation, arbitrary-length bodies, captures, backreferences, and
+    non-quantifiable enforcement), and greedy/lazy quantifiers (`*`, `+`, `?`,
+    `{n}`, `{n,}`, `{n,m}`) with ECMA-262 capture resetting and zero-length
+    empty-match loop guards.
   - String RegExp methods: `String.prototype.search`, `match` (non-global with
-    `.index`/`.input`/`.groups` and global with zero-length advance), `replace`
-    and `replaceAll` (both string and RegExp searchers with `$$`, `$&`, `` $` ``,
-    `$'`, `$1..$15`, and `$<name>` substitution templates), and `split(re[, limit])`
-    (with capturing-group splicing).
-  - Invalid/duplicate flags, `d`/`v` flags, lookbehinds, non-ASCII runtime
+    `.index`/`.input`/`.groups`/`.indices` and global with zero-length advance),
+    `replace` and `replaceAll` (both string and RegExp searchers with `$$`,
+    `$&`, `` $` ``, `$'`, `$1..$15`, and `$<name>` substitution templates), and
+    `split(re[, limit])` (with capturing-group splicing).
+  - Invalid/duplicate flags, `v` flag, nested lookarounds, non-ASCII runtime
     group names, Unicode property escapes (`\p{...}`), non-ASCII `i` folding,
     surrogate `u` folding, non-global `replaceAll(re, ...)`, callable replacers,
     and non-uint32 `lastIndex` assignments fail closed as `Unsupported`;
