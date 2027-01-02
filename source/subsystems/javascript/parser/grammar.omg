@@ -44,6 +44,7 @@ public data Phase [copy] {
     case DoConditionOpen;
     case DoEnd;
     case For;
+    case ForAwait;
     case ForInit;
     case ForTest;
     case ForUpdate;
@@ -69,9 +70,11 @@ public data Phase [copy] {
     case GenDeclName;
     case AsyncFuncHead(is_expr: bool8);
     case AsyncDeclName;
+    case AsyncGenDeclName;
     case FuncExprName;
     case GenExprName;
     case AsyncExprName;
+    case AsyncGenExprName;
     case FunctionOpen;
     case FunctionParam;
     case FunctionParamSep;
@@ -85,7 +88,7 @@ public data Phase [copy] {
     case ClassBody;
     case ClassStatic;
     case ClassModifier(is_static: bool8, kind: u8);
-    case ClassGenerator(is_static: bool8);
+    case ClassGenerator(is_static: bool8, is_async: bool8);
     case ClassMethodOpen(is_static: bool8, is_ctor: bool8, accessor: u8);
     case Super;
     case SuperProperty;
@@ -139,7 +142,7 @@ public data Phase [copy] {
     case ArrayElement;
     case ArrayEnd(has_cover_init: bool8);
     case ObjectKey;
-    case ObjectGenerator;
+    case ObjectGenerator(is_async: bool8);
     case ObjectIdentKey(valid_ref: bool8, is_proto: bool8, modifier: u8);
     case ObjectPropKey(is_proto: bool8, accessor: u8);
     case ObjectMethodOpen(accessor: u8);
@@ -453,7 +456,7 @@ machine arrow_primary<const Resolve: |properties|::Resolver, const Decode: |text
                 false -> Action::Advance { phase: Phase::ArrowParamFirst }
             },
         ArrowHead::AsyncFunction -> Action::Advance { phase: Phase::AsyncFuncHead { is_expr: !statement } },
-        ArrowHead::AsyncGen -> Action::Unsupported,
+        ArrowHead::AsyncGen -> Action::Advance { phase: Phase::AsyncFuncHead { is_expr: !statement } },
         ArrowHead::AsyncSingle ->
             match ops_active {
                 true -> Action::Invalid,
@@ -642,7 +645,7 @@ public data Enclosure [copy] {
     case Condition(kind: ConditionKind);
     case CaseExpr;
     case ClassHeritage;
-    case ForInit(has_decl: bool8, kind: DeclKind, multi: bool8, simple_ident: bool8, leading_async: bool8, is_pattern: bool8);
+    case ForInit(has_decl: bool8, kind: DeclKind, multi: bool8, simple_ident: bool8, leading_async: bool8, is_pattern: bool8, is_await: bool8);
     case ForTest;
     case ForUpdate;
     case ForInRhs;
@@ -745,7 +748,7 @@ machine comma(
                 false -> Phase::PatArrayElem { kind: kind }
             },
         Enclosure::Declaration { kind } -> Phase::Binding { kind: kind },
-        Enclosure::ForInit { has_decl, kind, multi as _, simple_ident as _, leading_async as _, is_pattern as _ } ->
+        Enclosure::ForInit { has_decl, kind, multi as _, simple_ident as _, leading_async as _, is_pattern as _, is_await as _ } ->
             match has_decl {
                 true -> Phase::Binding { kind: kind },
                 false -> Phase::Initializer
@@ -1083,6 +1086,10 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         Enclosure::ForInit { is_pattern,.. } -> is_pattern,
         _ -> false
     };
+    let for_await_init: bool8 = match enclosure {
+        Enclosure::ForInit { is_await,.. } -> is_await,
+        _ -> false
+    };
     let for_test: bool8 = enclosure in Enclosure::ForTest;
     let for_update: bool8 = enclosure in Enclosure::ForUpdate;
     let for_in_rhs: bool8 = enclosure in Enclosure::ForInRhs;
@@ -1223,7 +1230,18 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
             },
         phase in Phase::AsyncDeclName ->
             match {
-                raw == "*" -> Action::Unsupported,
+                raw == "*" -> Action::Advance { phase: Phase::AsyncGenDeclName },
+                raw == "(" -> Action::Invalid,
+                _ ->
+                    match binding(DeclKind::Var, token.kind, raw, strict, forbid_yield, forbid_await) {
+                        Action::Advance { phase as _ } -> Action::Advance { phase: Phase::FunctionOpen },
+                        Action::Invalid -> Action::Invalid,
+                        Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
+                        Action::Unsupported -> Action::Invalid
+                    }
+            },
+        phase in Phase::AsyncGenDeclName ->
+            match {
                 raw == "(" -> Action::Invalid,
                 _ ->
                     match binding(DeclKind::Var, token.kind, raw, strict, forbid_yield, forbid_await) {
@@ -1235,10 +1253,21 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
             },
         phase in Phase::AsyncExprName ->
             match {
-                raw == "*" -> Action::Unsupported,
+                raw == "*" -> Action::Advance { phase: Phase::AsyncGenExprName },
                 raw == "(" -> Action::Advance { phase: Phase::FunctionParam },
                 _ ->
                     match binding(DeclKind::Var, token.kind, raw, strict, forbid_yield, true) {
+                        Action::Advance { phase as _ } -> Action::Advance { phase: Phase::FunctionOpen },
+                        Action::Invalid -> Action::Invalid,
+                        Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
+                        Action::Unsupported -> Action::Invalid
+                    }
+            },
+        phase in Phase::AsyncGenExprName ->
+            match {
+                raw == "(" -> Action::Advance { phase: Phase::FunctionParam },
+                _ ->
+                    match binding(DeclKind::Var, token.kind, raw, strict, true, true) {
                         Action::Advance { phase as _ } -> Action::Advance { phase: Phase::FunctionOpen },
                         Action::Invalid -> Action::Invalid,
                         Action::InvalidAt { offset } -> Action::InvalidAt { offset: offset },
@@ -1375,7 +1404,9 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 unescaped_ident && raw == "get" -> Action::Advance { phase: Phase::ClassModifier { is_static: false, kind: 1 } },
                 unescaped_ident && raw == "set" -> Action::Advance { phase: Phase::ClassModifier { is_static: false, kind: 2 } },
                 unescaped_ident && raw == "async" -> Action::Advance { phase: Phase::ClassModifier { is_static: false, kind: 3 } },
-                raw == "*" -> Action::Advance { phase: Phase::ClassGenerator { is_static: false } },
+                raw == "*" -> Action::Advance {
+                        phase: Phase::ClassGenerator { is_static: false, is_async: false }
+                    },
                 raw == "[" -> Action::Advance { phase: Phase::Initializer },
                 token.kind in |lex|::Kind::Private ->
                     match |private_names|::is_private_constructor(raw) {
@@ -1434,7 +1465,9 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 unescaped_ident && raw == "get" -> Action::Advance { phase: Phase::ClassModifier { is_static: true, kind: 1 } },
                 unescaped_ident && raw == "set" -> Action::Advance { phase: Phase::ClassModifier { is_static: true, kind: 2 } },
                 unescaped_ident && raw == "async" -> Action::Advance { phase: Phase::ClassModifier { is_static: true, kind: 3 } },
-                raw == "*" -> Action::Advance { phase: Phase::ClassGenerator { is_static: true } },
+                raw == "*" -> Action::Advance {
+                        phase: Phase::ClassGenerator { is_static: true, is_async: false }
+                    },
                 token.kind in |lex|::Kind::Quoted ->
                     match is_prototype_quoted::<Decode>(raw) {
                         true -> Action::Invalid,
@@ -1480,8 +1513,10 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                                 false -> Action::Advance { phase: Phase::Statement }
                             },
                         raw == "*" ->
-                            match kind == 3 {
-                                true -> Action::Unsupported,
+                            match kind == 3 && !token.line {
+                                true -> Action::Advance {
+                                        phase: Phase::ClassGenerator { is_static: is_static, is_async: true }
+                                    },
                                 false -> Action::Invalid
                             },
                         token.kind in |lex|::Kind::Private ->
@@ -1538,13 +1573,17 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
             },
         phase in Phase::ClassGenerator ->
             match phase {
-                Phase::ClassGenerator { is_static } ->
+                Phase::ClassGenerator { is_static, is_async } -> {
+                    let acc: u8 = match is_async {
+                        true -> 5,
+                        false -> 4
+                    };
                     match {
                         token.kind in |lex|::Kind::Private ->
                             match |private_names|::is_private_constructor(raw) {
                                 true -> Action::Invalid,
                                 false -> Action::Advance {
-                                        phase: Phase::ClassMethodOpen { is_static: is_static, is_ctor: false, accessor: 4 }
+                                        phase: Phase::ClassMethodOpen { is_static: is_static, is_ctor: false, accessor: acc }
                                     }
                             },
                         raw == "[" -> Action::Advance { phase: Phase::Initializer },
@@ -1553,7 +1592,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                                 !is_static && is_ctor_quoted::<Decode>(raw) -> Action::Invalid,
                                 is_static && is_prototype_quoted::<Decode>(raw) -> Action::Invalid,
                                 _ -> Action::Advance {
-                                        phase: Phase::ClassMethodOpen { is_static: is_static, is_ctor: false, accessor: 4 }
+                                        phase: Phase::ClassMethodOpen { is_static: is_static, is_ctor: false, accessor: acc }
                                     }
                             },
                         token.kind in |lex|::Kind::Numeric ->
@@ -1562,7 +1601,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                                     match bigint {
                                         true -> Action::Unsupported,
                                         false -> Action::Advance {
-                                                phase: Phase::ClassMethodOpen { is_static: is_static, is_ctor: false, accessor: 4 }
+                                                phase: Phase::ClassMethodOpen { is_static: is_static, is_ctor: false, accessor: acc }
                                             }
                                     },
                                 _ -> Action::Invalid
@@ -1573,11 +1612,12 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                                 !is_static && raw == "constructor" -> Action::Invalid,
                                 is_static && raw == "prototype" -> Action::Invalid,
                                 _ -> Action::Advance {
-                                        phase: Phase::ClassMethodOpen { is_static: is_static, is_ctor: false, accessor: 4 }
+                                        phase: Phase::ClassMethodOpen { is_static: is_static, is_ctor: false, accessor: acc }
                                     }
                             },
                         _ -> Action::Invalid
-                    },
+                    }
+                },
                 _ -> Action::Invalid
             },
         phase in Phase::ClassMethodOpen ->
@@ -1705,6 +1745,16 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 false -> Action::Invalid
             },
         phase in Phase::For ->
+            match {
+                raw == "(" -> Action::Advance { phase: Phase::ForInit },
+                unescaped_ident && raw == "await" ->
+                    match allow_await_expr {
+                        true -> Action::Advance { phase: Phase::ForAwait },
+                        false -> Action::Invalid
+                    },
+                _ -> Action::Invalid
+            },
+        phase in Phase::ForAwait ->
             match raw == "(" {
                 true -> Action::Advance { phase: Phase::ForInit },
                 false -> Action::Invalid
@@ -1871,7 +1921,11 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
         (for_init || for_test || for_update || for_in_rhs || for_of_rhs) && ((token.kind in |lex|::Kind::End) || raw == "}") -> Action::Invalid,
         for_init && (phase in Phase::ForInit) ->
             match {
-                raw == ";" -> Action::Advance { phase: Phase::ForTest },
+                raw == ";" ->
+                    match for_await_init {
+                        true -> Action::Invalid,
+                        false -> Action::Advance { phase: Phase::ForTest }
+                    },
                 (token.kind in |lex|::Kind::Identifier) && raw == "var" -> Action::Advance { phase: Phase::Binding { kind: DeclKind::Var } },
                 (token.kind in |lex|::Kind::Identifier) && raw == "const" -> Action::Advance { phase: Phase::Binding { kind: DeclKind::Const } },
                 (token.kind in |lex|::Kind::Identifier) && raw == "let" && (arrow_head in ArrowHead::None) ->
@@ -1917,6 +1971,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 false -> Phase::ForInRhs
             };
             match {
+                for_await_init && !is_of -> Action::Invalid,
                 (phase in Phase::Bound) || (phase in Phase::BoundPattern) ->
                     match for_init_multi {
                         true -> Action::Invalid,
@@ -1929,7 +1984,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                     },
                 ops_active || for_init_multi -> Action::Invalid,
                 for_init_simple_ident ->
-                    match is_of && for_init_leading_async {
+                    match is_of && !for_await_init && for_init_leading_async {
                         true -> Action::Invalid,
                         false -> Action::Advance { phase: next_rhs }
                     },
@@ -1940,7 +1995,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
             }
         },
         for_init && raw == ";" ->
-            match complete_assign || ((phase in Phase::Bound) && !bound_const) {
+            match !for_await_init && (complete_assign || ((phase in Phase::Bound) && !bound_const)) {
                 true -> Action::Advance { phase: Phase::ForTest },
                 false -> Action::Invalid
             },
@@ -2128,7 +2183,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                         phase: Phase::ObjectEnd { has_cover_init: object_has_cover_init }
                     },
                 raw == "[" || raw == "..." -> Action::Advance { phase: Phase::Initializer },
-                raw == "*" -> Action::Advance { phase: Phase::ObjectGenerator },
+                raw == "*" -> Action::Advance { phase: Phase::ObjectGenerator { is_async: false } },
                 token.kind in |lex|::Kind::Identifier ->
                     match token.kind {
                         |lex|::Kind::Identifier { escaped } -> {
@@ -2166,19 +2221,28 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                 _ -> Action::Invalid
             },
         phase in Phase::ObjectGenerator ->
-            match {
-                raw == "[" -> Action::Advance { phase: Phase::Initializer },
-                (token.kind in |lex|::Kind::Identifier) || (token.kind in |lex|::Kind::Quoted) ->
-                    Action::Advance { phase: Phase::ObjectMethodOpen { accessor: 4 } },
-                token.kind in |lex|::Kind::Numeric ->
-                    match token.kind {
-                        |lex|::Kind::Numeric { form as _, bigint } ->
-                            match bigint {
-                                true -> Action::Unsupported,
-                                false -> Action::Advance { phase: Phase::ObjectMethodOpen { accessor: 4 } }
+            match phase {
+                Phase::ObjectGenerator { is_async } -> {
+                    let acc: u8 = match is_async {
+                        true -> 5,
+                        false -> 4
+                    };
+                    match {
+                        raw == "[" -> Action::Advance { phase: Phase::Initializer },
+                        (token.kind in |lex|::Kind::Identifier) || (token.kind in |lex|::Kind::Quoted) ->
+                            Action::Advance { phase: Phase::ObjectMethodOpen { accessor: acc } },
+                        token.kind in |lex|::Kind::Numeric ->
+                            match token.kind {
+                                |lex|::Kind::Numeric { form as _, bigint } ->
+                                    match bigint {
+                                        true -> Action::Unsupported,
+                                        false -> Action::Advance { phase: Phase::ObjectMethodOpen { accessor: acc } }
+                                    },
+                                _ -> Action::Invalid
                             },
                         _ -> Action::Invalid
-                    },
+                    }
+                },
                 _ -> Action::Invalid
             },
         phase in Phase::ObjectIdentKey ->
@@ -2227,7 +2291,7 @@ public machine step<const Resolve: |properties|::Resolver, const Decode: |text|:
                         modifier == 3 ->
                             match {
                                 token.line -> Action::Invalid,
-                                raw == "*" -> Action::Unsupported,
+                                raw == "*" -> Action::Advance { phase: Phase::ObjectGenerator { is_async: true } },
                                 raw == "[" -> Action::Advance { phase: Phase::Initializer },
                                 (token.kind in |lex|::Kind::Identifier) || (token.kind in |lex|::Kind::Quoted) ->
                                     Action::Advance { phase: Phase::ObjectMethodOpen { accessor: 3 } },

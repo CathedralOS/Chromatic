@@ -3052,11 +3052,94 @@ def controls():
         yield source, ["invalid", offset]
     for source, offset in [
         ("async function f() { await new Promise(() => {}); } f()", 0),
-        ("async function* g() { yield 1; }", 0),
         ("async function f() {} class C extends f {}", 38),
         ("async function f() {} ({}) instanceof f", 27),
     ]:
         yield source, ["unsupported", offset]
+    # ES2018 async generators (async function*, async *methods, yield*, and for await...of)
+    for source, value in [
+        ("async function* g() { yield 1; yield 2; yield 3; } async function run() { let s = 0; for await (const x of g()) { s += x; } return s; } run()", 6.0),
+    ]:
+        yield source, pack(">d", value).hex()
+    for source, text in [
+        ("async function* g() { const a = await Promise.resolve(10); yield a + 1; yield Promise.resolve(20); return Promise.resolve(30); } async function run() { const it = g(); const r1 = await it.next(); const r2 = await it.next(); const r3 = await it.next(); const r4 = await it.next(); return [r1.value, r1.done, r2.value, r2.done, r3.value, r3.done, String(r4.value), r4.done].join(','); } run()",
+         "11,false,20,false,30,true,undefined,true"),
+        ("const o = { k: 5, async *m() { yield this.k; yield this.k + 1; } }; class C { async *inst() { yield 10; } static async *stat() { yield 20; } async *['comp']() { yield 30; } async *#priv() { yield 40; } async *pub() { yield* this.#priv(); } } async function run() { const out = []; for await (const x of o.m()) { out.push(x); } for await (const x of new C().inst()) { out.push(x); } for await (const x of C.stat()) { out.push(x); } for await (const x of new C().comp()) { out.push(x); } for await (const x of new C().pub()) { out.push(x); } return out.join(','); } run()",
+         "5,6,10,20,30,40"),
+        ("async function* g() {} const it = g(); const o = { async *m() {} }; [Object.prototype.toString.call(g), Object.prototype.toString.call(it), Object.prototype.toString.call(o.m), it[Symbol.asyncIterator]() === it, typeof it[Symbol.iterator], typeof g.prototype, typeof o.m.prototype, Object.getPrototypeOf(it) === g.prototype].join('|')",
+         "[object AsyncGeneratorFunction]|[object AsyncGenerator]|[object AsyncGeneratorFunction]|true|undefined|object|object|true"),
+        ("async function* g() {} let err = ''; try { new g(); } catch (e) { err = e.name; } err",
+         "TypeError"),
+        ("async function* g() { const a = yield 1; const b = yield a * 2; return b + 10; } async function run() { const it = g(); const r1 = await it.next(); const r2 = await it.next(5); const r3 = await it.next(7); return [r1.value, r2.value, r3.value, r3.done].join(','); } run()",
+         "1,10,17,true"),
+        ("async function* g() { try { yield Promise.reject('boom'); } catch (e) { yield 'caught:' + e; } } async function run() { const out = []; for await (const x of g()) { out.push(x); } return out.join(','); } run()",
+         "caught:boom"),
+        ("const log = []; async function* g() { try { yield 1; return Promise.resolve(99); } finally { log.push('fin'); } } async function run() { const it = g(); const r1 = await it.next(); const r2 = await it.next(); return [r1.value, r2.value, r2.done, log.join(',')].join('|'); } run()",
+         "1|99|true|fin"),
+        ("const log = []; async function* g() { try { yield 1; return Promise.reject('ret_rej'); } finally { log.push('fin'); } } async function run() { const it = g(); const r1 = await it.next(); let e1 = ''; try { await it.next(); } catch (e) { e1 = e; } return [r1.value, e1, log.join(',')].join('|'); } run()",
+         "1|ret_rej|fin"),
+        ("async function* g() { yield 1; return; } async function run() { const it = g(); const a = await it.next(); const b = await it.next(); return [a.value, a.done, String(b.value), b.done].join(','); } run()",
+         "1,false,undefined,true"),
+        ("const log = []; async function* g() { try { yield 1; yield 2; } finally { log.push('fin'); } } async function run() { const it = g(); const r1 = await it.next(); const r2 = await it.return(Promise.resolve(77)); const r3 = await it.next(); return [r1.value, r2.value, r2.done, String(r3.value), r3.done, log.join(',')].join('|'); } run()",
+         "1|77|true|undefined|true|fin"),
+        ("async function* g() { try { yield 1; } catch (e) { yield 'got:' + e; } } async function run() { const it = g(); const r1 = await it.next(); const r2 = await it.throw('err'); const r3 = await it.next(); return [r1.value, r2.value, r2.done, r3.done].join('|'); } run()",
+         "1|got:err|false|true"),
+        ("async function* g() { yield 1; } async function run() { const a = g(); const r1 = await a.return(42); const b = g(); let e1 = ''; try { await b.throw('bad'); } catch (e) { e1 = e; } const r2 = await b.next(); return [r1.value, r1.done, e1, r2.done].join('|'); } run()",
+         "42|true|bad|true"),
+        ("async function* g() { yield await Promise.resolve('a'); yield await Promise.resolve('b'); return 'c'; } Promise.all([(() => { const it = g(); return Promise.all([it.next(), it.next(), it.next()]).then(rs => rs.map(r => r.value + ':' + r.done).join('|')); })()]).then(a => a[0])",
+         "a:false|b:false|c:true"),
+        ("async function* g() {} const next = g().next; next.call({}).catch(e => e.name)",
+         "TypeError"),
+        ("async function* g(x = (() => { throw 'p_err'; })()) { yield x; } let out = ''; try { g(); } catch (e) { out = 'sync:' + e; } out",
+         "sync:p_err"),
+        ("async function* g() { throw 'body_err'; } g().next().catch(e => 'c:' + e)",
+         "c:body_err"),
+        ("const f = async function*(n) { for (let i = 0; i < n; i++) { yield i; } }; async function run() { const out = []; for await (const x of f(3)) { out.push(x); } return out.join(','); } run()",
+         "0,1,2"),
+        ("const f = async function* gen(n) { if (n > 0) { yield n; yield* gen(n - 1); } }; async function run() { const out = []; for await (const x of f(3)) { out.push(x); } return out.join(','); } run()",
+         "3,2,1"),
+        ("async function run() { const out = []; for await (const x of g()) { out.push(x); } return out.join(','); } async function* g() { yield 'h1'; yield 'h2'; } run()",
+         "h1,h2"),
+        ("async function* inner() { yield await Promise.resolve('x'); yield 'y'; return 'ret'; } async function* outer() { yield* [1, Promise.resolve(2)]; const r = yield* inner(); yield r; } async function run() { const out = []; for await (const v of outer()) { out.push(v); } return out.join(','); } run()",
+         "1,2,x,y,ret"),
+        ("async function* inner() { try { yield 1; } catch (e) { yield 'in:' + e; } } async function* outer() { yield* inner(); } async function run() { const it = outer(); const r1 = await it.next(); const r2 = await it.throw('boom'); const r3 = await it.next(); return [r1.value, r2.value, r2.done, r3.done].join('|'); } run()",
+         "1|in:boom|false|true"),
+        ("const log = []; async function* inner() { try { yield 1; yield 2; } finally { log.push('inner_fin'); } } async function* outer() { try { yield* inner(); } finally { log.push('outer_fin'); } } async function run() { const it = outer(); const r1 = await it.next(); const r2 = await it.return(99); return [r1.value, r2.value, r2.done, log.join(',')].join('|'); } run()",
+         "1|99|true|inner_fin,outer_fin"),
+        ("function* sg() { yield Promise.resolve('g1'); yield 'g2'; } const custom = { [Symbol.asyncIterator]() { let i = 0; return { next() { return Promise.resolve(i < 2 ? { value: 'c' + i++, done: false } : { value: undefined, done: true }); } }; } }; async function run() { const out = []; for await (const x of [Promise.resolve(1), 2]) { out.push(x); } for await (const x of 'ab') { out.push(x); } for await (const x of new Set([Promise.resolve('s')])) { out.push(x); } for await (const x of sg()) { out.push(x); } for await (const x of custom) { out.push(x); } return out.join(','); } run()",
+         "1,2,a,b,s,g1,g2,c0,c1"),
+        ("async function run() { const m = new Map([['a', 1], ['b', 2]]); const out = []; for await (const [k, v] of m) { out.push(k + '=' + v); } return out.join(','); } run()",
+         "a=1,b=2"),
+        ("const log = []; async function* g() { try { yield 1; yield 2; yield 3; } finally { log.push('ag_fin'); } } const custom = { [Symbol.asyncIterator]() { let i = 0; return { next() { return Promise.resolve({ value: ++i, done: false }); }, return() { log.push('custom_ret'); return Promise.resolve({ value: undefined, done: true }); } }; } }; async function run() { for await (const x of g()) { log.push('g' + x); if (x === 2) { break; } } for await (const x of custom) { log.push('c' + x); if (x === 1) { break; } } return log.join(','); } run()",
+         "g1,g2,ag_fin,c1,custom_ret"),
+        ("const log = []; async function* g() { try { yield 1; yield 2; } finally { log.push('gen_fin'); } } async function run() { for await (const x of g()) { try { log.push('v' + x); if (x === 1) { break; } } finally { log.push('inner_fin'); } } return log.join(','); } run()",
+         "v1,inner_fin,gen_fin"),
+        ("async function* g() { yield 1; yield 2; yield 3; yield 4; } async function run() { const out = []; for await (const x of g()) { if (x % 2 === 0) { continue; } out.push(x); } return out.join(','); } run()",
+         "1,3"),
+        ("async function* src() { yield await Promise.resolve(1); yield await Promise.resolve(2); } async function* double() { for await (const x of src()) { yield x * 10; } } async function run() { const out = []; for await (const y of double()) { out.push(y); } return out.join(','); } run()",
+         "10,20"),
+        ("async function run() { let r1 = '', r2 = ''; try { for await (const x of [Promise.reject('bad_el')]) {} } catch (e) { r1 = e; } try { for await (const x of 42) {} } catch (e) { r2 = e.name; } return r1 + '|' + r2; } run()",
+         "bad_el|TypeError"),
+        ("async function run() { let out = []; let async; for await (async of [1, 2]) { out.push(async); } return out.join(','); } run()",
+         "1,2"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    for source, offset in [
+        ("for await (const x of [1]) {}", 4),
+        ("function f() { for await (const x of [1]) {} }", 19),
+        ("function* g() { for await (const x of [1]) {} }", 20),
+        ("async function f() { for await (let i = 0; i < 1; i++) {} }", 41),
+        ("async function f() { for await (let k in {}) {} }", 38),
+        ("async function* g(a = yield 1) {}", 22),
+        ("async function* g(a = await 1) {}", 22),
+        ("async function* g(await) {}", 18),
+        ("async function* g(yield) {}", 18),
+        ("class C { async *constructor() {} }", 17),
+        ("class C { static async *prototype() {} }", 24),
+        ("const o = { async\n*m() {} };", 18),
+    ]:
+        yield source, ["invalid", offset]
+    yield "async function* g() { yield 1; } const it = g(); for (let i = 0; i < 20; i++) { it.next(); } 1", ["limit", 0]
 
 
 def summarize(cases, results, total):
