@@ -1723,6 +1723,73 @@ def controls():
         (r'let m = /(a)(b)?/.exec("a"); m.indices === undefined', "true"),
     ]:
         yield source, expected
+    # Braceless single-statement control-flow bodies (if/else/while/do-while/for/for-in/for-of/for-await-of).
+    for source, number in [
+        ("let r = 0; if (true) r = 1; r", 1.0),
+        ("let r = 0; if (false) r = 1; r", 0.0),
+        ("let r = 0; if (true) r = 1; else r = 2; r", 1.0),
+        ("let r = 0; if (false) r = 1; else r = 2; r", 2.0),
+        ("let r = 0; if (false) r = 1; else if (true) r = 2; else r = 3; r", 2.0),
+        ("let r = 0; if (false) r = 1; else if (false) r = 2; else r = 3; r", 3.0),
+        ("let r = 0; if (false) r = 1; else if (false) r = 2; r", 0.0),
+        ("let r = 0; if (true) if (false) r = 1; else r = 2; r", 2.0),
+        ("let r = 0; if (false) if (true) r = 1; else r = 2; r", 0.0),
+        ("let r = 0; if (false) if (true) r = 1; else r = 2; else r = 3; r", 3.0),
+        ("let r = 0; if (true) if (true) r = 1; else r = 2; else r = 3; r", 1.0),
+        ("let r = 0; if (true) { r = 1; } else r = 2; r", 1.0),
+        ("let r = 0; if (false) { r = 1; } else r = 2; r", 2.0),
+        ("let r = 0; if (true) r = 1; else { r = 2; } r", 1.0),
+        ("let r = 0; if (false) r = 1; else { r = 2; } r", 2.0),
+        ("let i = 0, s = 0; while (i < 5) s += ++i; s", 15.0),
+        ("let i = 0, s = 0; do s += ++i; while (i < 5); s", 15.0),
+        ("let i = 0; do i++; while (false) i += 10; i", 11.0),
+        ("let i = 0, s = 0; do if (i % 2 === 0) s += i; while (++i < 6); s", 6.0),
+        ("let i = 0, s = 0; do if (i % 2 === 0) s += i; else s += 100; while (++i < 4); s", 202.0),
+        ("let s = 0; for (let i = 1; i <= 5; i++) s += i; s", 15.0),
+        ("let s = 0; for (let i = 0; i < 6; i++) if (i === 3) continue; else if (i === 5) break; else s += i; s", 7.0),
+        ("let s = 0; for (const v of [10, 20, 30]) s += v; s", 60.0),
+        ("let s = 0; for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) if (i === j) s += 1; s", 3.0),
+        ("function f(x) { if (x > 0) return x } f(7)", 7.0),
+        ("let r = 0; if (true) r = 42", 42.0),
+        ("let r = 0; if (true) r = 1\nelse r = 2\nr", 1.0),
+        ("let s = 0, i = 0; while (i < 3) try { i++; if (i === 2) throw 10; s += i; } catch (e) { s += e; } s", 14.0),
+        ("let s = 0, i = 0; while (i < 2) try { i++; } catch (e) {} finally { s += 5; } s", 10.0),
+        ("let r = 0; if (true) switch (2) { case 1: r = 1; break; case 2: r = 20; break; } r", 20.0),
+        ("if (true) var x = 9; x", 9.0),
+        ("let f; if (true) f = x => x + 1; f(41)", 42.0),
+        ("let f; if (true) f = x => x + 1\nf(41)", 42.0),
+        ("var let = 5; if (true) let = 9; let", 9.0),
+        ("var let = 7; if (true) let\nvar y = 3; let + y", 10.0),
+        ("let n = 0; while (++n < 4) if (n === 2) ; n", 4.0),
+        ("function g() { let i = 0; while (i < 10) { i++; if (i === 4) break } return i } g()", 4.0),
+    ]:
+        yield source, pack(">d", number).hex()
+    for source, text in [
+        ("let out = ''; for (let k in {a:1, b:2, c:3}) out += k; out", "abc"),
+        ("function f(x) { if (x > 0) return x * 2; return -1; } f(5) + ',' + f(-3)", "10,-1"),
+        ("function f(x) { if (x > 0) return x\nelse return 0 } f(4) + ',' + f(-1)", "4,0"),
+        ("let r = 0; try { if (true) throw 'boom'; } catch (e) { r = e; } r", "boom"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    for source, offset in [
+        ("if (true) const x = 1;", 10),
+        ("if (true) class C {}", 10),
+        ("if (true) let x = 1;", 14),
+        ("if (true) let[0] = 1;", 13),
+        ("if (true) let\n[0] = 1;", 14),
+        ("if (true) async function f() {}", 10),
+        ("if (true) async function* f() {}", 10),
+        ("if (true) function* f() {}", 10),
+        ("'use strict'; if (true) function f() {}", 24),
+        ("while (false) function f() {}", 14),
+        ("for (;;) function f() {}", 9),
+        ("do function f() {} while (false);", 3),
+        ("if (true) x = 1 else y = 2;", 16),
+        ("do x = 1 while (false);", 9),
+        ("do x = 1", 8),
+        ("if (true) }", 10),
+    ]:
+        yield source, ["invalid", offset]
     # ES6 destructuring assignment expressions & bare for-in / for-of patterns.
     for source, text in [
         ("let a = 1, b = 2; [a, b] = [b, a]; `${a},${b}`", "2,1"),
