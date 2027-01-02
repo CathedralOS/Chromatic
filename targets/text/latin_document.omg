@@ -30,6 +30,15 @@ data Mode [copy] {
     case Session;
 }
 
+data FilterFrame [copy] {
+    layer_id: u64;
+    layer_depth: u64;
+    filter_depth: u64;
+    body_start: u64;
+    body_end: u64;
+    pass: u8;
+}
+
 machine run_steps(
     styles: @[|computed|::Row],
     boxes: @[|blocks|::Box],
@@ -39,53 +48,253 @@ machine run_steps(
     index: u64,
     pixels: @mutable [u8],
     layers: @mutable [u8],
+    black_slots: @mutable [u8],
+    rgba_a: @mutable [u8],
+    rgba_b: @mutable [u8],
+    frames: @mutable [FilterFrame],
     depth: u64,
     max_depth: u64,
+    fdepth: u64,
+    max_fdepth: u64,
+    fsp: u64,
+    fuel: u64,
     width: u64,
     height: u64
 ) -> bool8
-    requires index <= steps.length, width <= 4096, height <= 4096, max_depth <= |paint_order|::MAX_LAYER_DEPTH, depth <= max_depth, pixels.length == width * height * 3, layers.length == max_depth * width * height * 3
-    terminates by steps.length - index
+    requires index <= steps.length, width <= 4096, height <= 4096, max_depth <= |paint_order|::MAX_LAYER_DEPTH, depth <= max_depth, max_fdepth <= |paint_order|::MAX_LAYER_DEPTH, fdepth <= max_fdepth, frames.length == |paint_order|::MAX_LAYER_DEPTH, fsp <= frames.length, pixels.length == width * height * 3, layers.length == max_depth * width * height * 3, black_slots.length == max_fdepth * width * height * 3
+    terminates by fuel
     reaches none
 {
     let surface_bytes: u64 = width * height * 3;
-    let ok: bool8 = match index == steps.length {
-        true -> depth == 0,
-        false -> {
+    let ok: bool8 = match {
+        index == steps.length -> depth == 0 && fsp == 0,
+        fuel == 0 -> false,
+        _ -> {
             let step: |paint_order|::Step = steps[index];
             match step.kind {
                 |paint_order|::Kind::LayerBegin ->
-                    match depth >= max_depth {
+                    match depth >= max_depth || step.id >= styles.length || step.id >= boxes.length {
                         true -> false,
                         false -> {
                             let start: u64 = depth * surface_bytes;
-                            let stop: u64 = start + surface_bytes;
-                            match start > stop || stop > layers.length {
+                            let end_byte: u64 = start + surface_bytes;
+                            match start > end_byte || end_byte > layers.length {
                                 true -> false,
                                 false ->
-                                    match |raster|::copy_surface(@pixels[..], @mutable layers[start..stop]) {
-                                        true -> run_steps(styles, boxes, page, font, steps, index + 1, pixels, layers, depth + 1, max_depth, width, height),
-                                        false -> false
+                                    match styles[step.id].style.filter.active {
+                                        false ->
+                                            match |raster|::copy_surface(@pixels[..], @mutable layers[start..end_byte]) {
+                                                true ->
+                                                    run_steps(
+                                                        styles,
+                                                        boxes,
+                                                        page,
+                                                        font,
+                                                        steps,
+                                                        index + 1,
+                                                        pixels,
+                                                        layers,
+                                                        black_slots,
+                                                        rgba_a,
+                                                        rgba_b,
+                                                        frames,
+                                                        depth + 1,
+                                                        max_depth,
+                                                        fdepth,
+                                                        max_fdepth,
+                                                        fsp,
+                                                        fuel - 1,
+                                                        width,
+                                                        height
+                                                    ),
+                                                false -> false
+                                            },
+                                        true -> {
+                                            let end_idx: u64 = |paint_order|::find_layer_end(steps, index + 1, 0);
+                                            match fdepth >= max_fdepth || fsp >= frames.length || end_idx >= steps.length {
+                                                true -> false,
+                                                false ->
+                                                    match |raster|::copy_surface(@pixels[..], @mutable layers[start..end_byte]) && |raster|::fill_surface(
+                                                            pixels,
+                                                            0
+                                                        ) {
+                                                        false -> false,
+                                                        true -> {
+                                                            frames[fsp] = FilterFrame {
+                                                                layer_id: step.id,
+                                                                layer_depth: depth,
+                                                                filter_depth: fdepth,
+                                                                body_start: index + 1,
+                                                                body_end: end_idx,
+                                                                pass: 0
+                                                            };
+                                                            run_steps(
+                                                                styles,
+                                                                boxes,
+                                                                page,
+                                                                font,
+                                                                steps,
+                                                                index + 1,
+                                                                pixels,
+                                                                layers,
+                                                                black_slots,
+                                                                rgba_a,
+                                                                rgba_b,
+                                                                frames,
+                                                                depth + 1,
+                                                                max_depth,
+                                                                fdepth + 1,
+                                                                max_fdepth,
+                                                                fsp + 1,
+                                                                fuel - 1,
+                                                                width,
+                                                                height
+                                                            )
+                                                        }
+                                                    }
+                                            }
+                                        }
                                     }
                             }
                         }
                     },
                 |paint_order|::Kind::LayerEnd ->
-                    match depth == 0 || step.id >= styles.length || step.id >= boxes.length {
-                        true -> false,
-                        false -> {
-                            let prev: u64 = depth - 1;
-                            let start: u64 = prev * surface_bytes;
-                            let stop: u64 = start + surface_bytes;
-                            match start > stop || stop > layers.length {
+                    match fsp > 0 && index == frames[fsp - 1].body_end {
+                        true -> {
+                            let top_idx: u64 = fsp - 1;
+                            let frame: FilterFrame = frames[top_idx];
+                            match frame.layer_depth >= max_depth || frame.filter_depth >= max_fdepth || frame.layer_id >= styles.length || frame.layer_id >= boxes.length
+                                    || frame.body_start > steps.length {
                                 true -> false,
-                                false ->
-                                    match |raster|::blend_layer_clipped(pixels, @layers[start..stop], width, height, styles[step.id].style, boxes[step.id]) {
-                                        true -> run_steps(styles, boxes, page, font, steps, index + 1, pixels, layers, prev, max_depth, width, height),
-                                        false -> false
+                                false -> {
+                                    let fstart: u64 = frame.filter_depth * surface_bytes;
+                                    let fend: u64 = fstart + surface_bytes;
+                                    let lstart: u64 = frame.layer_depth * surface_bytes;
+                                    let lend: u64 = lstart + surface_bytes;
+                                    match fstart > fend || fend > black_slots.length || lstart > lend || lend > layers.length {
+                                        true -> false,
+                                        false ->
+                                            match frame.pass == 0 {
+                                                true ->
+                                                    match |raster|::copy_surface(@pixels[..], @mutable black_slots[fstart..fend]) && |raster|::fill_surface(
+                                                            pixels,
+                                                            255
+                                                        ) {
+                                                        false -> false,
+                                                        true -> {
+                                                            frames[top_idx].pass = 1;
+                                                            run_steps(
+                                                                styles,
+                                                                boxes,
+                                                                page,
+                                                                font,
+                                                                steps,
+                                                                frame.body_start,
+                                                                pixels,
+                                                                layers,
+                                                                black_slots,
+                                                                rgba_a,
+                                                                rgba_b,
+                                                                frames,
+                                                                frame.layer_depth + 1,
+                                                                max_depth,
+                                                                frame.filter_depth + 1,
+                                                                max_fdepth,
+                                                                fsp,
+                                                                fuel - 1,
+                                                                width,
+                                                                height
+                                                            )
+                                                        }
+                                                    },
+                                                false ->
+                                                    match |raster|::blend_layer_filtered(
+                                                            pixels,
+                                                            @layers[lstart..lend],
+                                                            @black_slots[fstart..fend],
+                                                            rgba_a,
+                                                            rgba_b,
+                                                            width,
+                                                            height,
+                                                            styles[frame.layer_id].style,
+                                                            boxes[frame.layer_id]
+                                                        ) {
+                                                        true ->
+                                                            run_steps(
+                                                                styles,
+                                                                boxes,
+                                                                page,
+                                                                font,
+                                                                steps,
+                                                                index + 1,
+                                                                pixels,
+                                                                layers,
+                                                                black_slots,
+                                                                rgba_a,
+                                                                rgba_b,
+                                                                frames,
+                                                                frame.layer_depth,
+                                                                max_depth,
+                                                                frame.filter_depth,
+                                                                max_fdepth,
+                                                                top_idx,
+                                                                fuel - 1,
+                                                                width,
+                                                                height
+                                                            ),
+                                                        false -> false
+                                                    }
+                                            }
                                     }
+                                }
                             }
-                        }
+                        },
+                        false ->
+                            match depth == 0 || step.id >= styles.length || step.id >= boxes.length {
+                                true -> false,
+                                false -> {
+                                    let prev: u64 = depth - 1;
+                                    let start: u64 = prev * surface_bytes;
+                                    let end_byte: u64 = start + surface_bytes;
+                                    match start > end_byte || end_byte > layers.length {
+                                        true -> false,
+                                        false ->
+                                            match |raster|::blend_layer_clipped(
+                                                    pixels,
+                                                    @layers[start..end_byte],
+                                                    width,
+                                                    height,
+                                                    styles[step.id].style,
+                                                    boxes[step.id]
+                                                ) {
+                                                true ->
+                                                    run_steps(
+                                                        styles,
+                                                        boxes,
+                                                        page,
+                                                        font,
+                                                        steps,
+                                                        index + 1,
+                                                        pixels,
+                                                        layers,
+                                                        black_slots,
+                                                        rgba_a,
+                                                        rgba_b,
+                                                        frames,
+                                                        prev,
+                                                        max_depth,
+                                                        fdepth,
+                                                        max_fdepth,
+                                                        fsp,
+                                                        fuel - 1,
+                                                        width,
+                                                        height
+                                                    ),
+                                                false -> false
+                                            }
+                                    }
+                                }
+                            }
                     },
                 _ -> {
                     let step_ok: bool8 = match step.kind {
@@ -98,7 +307,29 @@ machine run_steps(
                         _ -> false
                     };
                     match step_ok {
-                        true -> run_steps(styles, boxes, page, font, steps, index + 1, pixels, layers, depth, max_depth, width, height),
+                        true ->
+                            run_steps(
+                                styles,
+                                boxes,
+                                page,
+                                font,
+                                steps,
+                                index + 1,
+                                pixels,
+                                layers,
+                                black_slots,
+                                rgba_a,
+                                rgba_b,
+                                frames,
+                                depth,
+                                max_depth,
+                                fdepth,
+                                max_fdepth,
+                                fsp,
+                                fuel - 1,
+                                width,
+                                height
+                            ),
                         false -> false
                     }
                 }
@@ -106,6 +337,116 @@ machine run_steps(
         }
     };
     ok
+}
+
+machine screenshot_with_filter_buffers(
+    styles: @[|computed|::Row],
+    boxes: @[|blocks|::Box],
+    page: @|latin|::Page,
+    font: @[u8; 759720],
+    steps: @[|paint_order|::Step],
+    pixels: @mutable [u8],
+    layers: @mutable [u8],
+    max_depth: u64,
+    max_fdepth: u64,
+    width: u64,
+    height: u64,
+    framed: bool8
+) -> i32
+    requires width <= 4096, height <= 4096, max_depth <= |paint_order|::MAX_LAYER_DEPTH, max_fdepth <= |paint_order|::MAX_LAYER_DEPTH, pixels.length == width * height * 3, layers.length == max_depth * width * height * 3
+    reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
+{
+    mutable frames: [FilterFrame; 8];
+    let fuel: u64 = match steps.length <= 16777216 {
+        true -> (steps.length + 1) * 256,
+        false -> 0
+    };
+    let code: i32 = match max_fdepth == 0 {
+        true -> {
+            mutable empty_b: [u8; 1];
+            mutable empty_a: [u8; 1];
+            mutable empty_c: [u8; 1];
+            match !run_steps(
+                    styles,
+                    boxes,
+                    page,
+                    font,
+                    steps,
+                    0,
+                    pixels,
+                    layers,
+                    @mutable empty_b[..0],
+                    @mutable empty_a[..0],
+                    @mutable empty_c[..0],
+                    @mutable frames[..],
+                    0,
+                    max_depth,
+                    0,
+                    0,
+                    0,
+                    fuel,
+                    width,
+                    height
+                ) {
+                true -> 70,
+                false -> |screenshot|::write(pixels, framed)
+            }
+        },
+        false ->
+            match |buffer|::allocate_zeroed::<u8>(max_fdepth * width * height * 3) {
+                |buffer|::CreateOutcome::Failed -> 71,
+                |buffer|::CreateOutcome::Ok { buffer as owned_black } -> {
+                    mutable black_buf: |buffer|::DynamicBuffer<u8> = move owned_black;
+                    let black_slots: @mutable [u8] = |buffer|::as_mut_slice::<u8>(@mutable black_buf);
+                    let outer: i32 = match |buffer|::allocate_zeroed::<u8>(width * height * 4) {
+                        |buffer|::CreateOutcome::Failed -> 71,
+                        |buffer|::CreateOutcome::Ok { buffer as owned_ra } -> {
+                            mutable ra_buf: |buffer|::DynamicBuffer<u8> = move owned_ra;
+                            let rgba_a: @mutable [u8] = |buffer|::as_mut_slice::<u8>(@mutable ra_buf);
+                            let inner: i32 = match |buffer|::allocate_zeroed::<u8>(width * height * 4) {
+                                |buffer|::CreateOutcome::Failed -> 71,
+                                |buffer|::CreateOutcome::Ok { buffer as owned_rb } -> {
+                                    mutable rb_buf: |buffer|::DynamicBuffer<u8> = move owned_rb;
+                                    let rgba_b: @mutable [u8] = |buffer|::as_mut_slice::<u8>(@mutable rb_buf);
+                                    let painted: i32 = match !run_steps(
+                                            styles,
+                                            boxes,
+                                            page,
+                                            font,
+                                            steps,
+                                            0,
+                                            pixels,
+                                            layers,
+                                            black_slots,
+                                            rgba_a,
+                                            rgba_b,
+                                            @mutable frames[..],
+                                            0,
+                                            max_depth,
+                                            0,
+                                            max_fdepth,
+                                            0,
+                                            fuel,
+                                            width,
+                                            height
+                                        ) {
+                                        true -> 70,
+                                        false -> |screenshot|::write(pixels, framed)
+                                    };
+                                    |buffer|::release::<u8>(move rb_buf);
+                                    painted
+                                }
+                            };
+                            |buffer|::release::<u8>(move ra_buf);
+                            inner
+                        }
+                    };
+                    |buffer|::release::<u8>(move black_buf);
+                    outer
+                }
+            }
+    };
+    code
 }
 
 machine screenshot_with_layers(
@@ -123,13 +464,11 @@ machine screenshot_with_layers(
     requires width <= 4096, height <= 4096, max_depth <= |paint_order|::MAX_LAYER_DEPTH, pixels.length == width * height * 3
     reaches |process|::StandardOutput + |virtual_memory|::OsPageMemory
 {
+    let max_fdepth: u64 = |paint_order|::max_filter_depth(styles, steps);
     let code: i32 = match max_depth == 0 {
         true -> {
             mutable empty: [u8; 1];
-            match !run_steps(styles, boxes, page, font, steps, 0, pixels, @mutable empty[..0], 0, 0, width, height) {
-                true -> 70,
-                false -> |screenshot|::write(pixels, framed)
-            }
+            screenshot_with_filter_buffers(styles, boxes, page, font, steps, pixels, @mutable empty[..0], 0, 0, width, height, framed)
         },
         false ->
             match |buffer|::allocate_zeroed::<u8>(max_depth * width * height * 3) {
@@ -137,10 +476,20 @@ machine screenshot_with_layers(
                 |buffer|::CreateOutcome::Ok { buffer as owned_layers } -> {
                     mutable layer_buf: |buffer|::DynamicBuffer<u8> = move owned_layers;
                     let layers: @mutable [u8] = |buffer|::as_mut_slice::<u8>(@mutable layer_buf);
-                    let painted: i32 = match !run_steps(styles, boxes, page, font, steps, 0, pixels, layers, 0, max_depth, width, height) {
-                        true -> 70,
-                        false -> |screenshot|::write(pixels, framed)
-                    };
+                    let painted: i32 = screenshot_with_filter_buffers(
+                        styles,
+                        boxes,
+                        page,
+                        font,
+                        steps,
+                        pixels,
+                        layers,
+                        max_depth,
+                        max_fdepth,
+                        width,
+                        height,
+                        framed
+                    );
                     |buffer|::release::<u8>(move layer_buf);
                     painted
                 }

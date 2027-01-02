@@ -2526,7 +2526,132 @@ class BackgroundTests(unittest.TestCase):
             self.assertEqual(refused.returncode, 65, bad)
             self.assertEqual(refused.stdout, b"", bad)
 
+    def test_filter_paint(self):
+        def paint_rgb(body):
+            result = run(
+                [ROOT / "build/chromatic", "png"],
+                cwd=ROOT,
+                env={"PATH": ""},
+                input=(DOCTYPE + "<style>html,body{margin:0;padding:0;background:#fff}</style>" + body).encode(),
+                stdout=PIPE,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, msg=body)
+            return decode(result.stdout, WIDTH, HEIGHT)
+
+        def px(pixels, x, y):
+            offset = (y * 800 + x) * 3
+            return tuple(pixels[offset:offset + 3])
+
+        # 1. All sRGB color-matrix and opacity functions on #c08040 (verified vs Chrome 158)
+        cases = [
+            ("brightness(0.5)", (96, 64, 32)),
+            ("brightness(1.5)", (255, 192, 96)),
+            ("contrast(0.5)", (160, 128, 96)),
+            ("contrast(2)", (255, 129, 0)),
+            ("grayscale(1)", (137, 137, 137)),
+            ("grayscale(0.5)", (164, 132, 100)),
+            ("sepia(1)", (186, 166, 129)),
+            ("sepia(0.5)", (189, 147, 96)),
+            ("invert(1)", (63, 127, 191)),
+            ("invert(0.5)", (128, 128, 128)),
+            ("saturate(0)", (137, 137, 137)),
+            ("saturate(2)", (247, 119, 0)),
+            ("hue-rotate(90deg)", (64, 164, 82)),
+            ("hue-rotate(180deg)", (82, 146, 210)),
+            ("hue-rotate(-90deg)", (210, 110, 192)),
+            ("opacity(0.5)", (223, 191, 159)),
+            ("brightness(0.5) invert(1)", (159, 191, 223)),
+            ("invert(1) brightness(0.5)", (32, 64, 96)),
+        ]
+        for decl, expected in cases:
+            img = paint_rgb(f"<div style='width:80px;height:80px;background:#c08040;filter:{decl}'></div>")
+            self.assertEqual(px(img, 40, 40), expected, msg=decl)
+            # Backdrop outside filtered element must never be modified
+            self.assertEqual(px(img, 120, 40), (255, 255, 255), msg=decl)
+
+        # 2. blur(4px) Gaussian falloff (symmetric across edge x=40)
+        blur_img = paint_rgb("<div style='width:100px;height:100px;margin:40px;background:#000;filter:blur(4px)'></div>")
+        edge = [px(blur_img, x, 90)[0] for x in range(36, 45)]
+        self.assertEqual(edge, [207, 187, 165, 140, 115, 90, 68, 48, 33])
+        self.assertEqual(px(blur_img, 90, 90), (0, 0, 0))
+        self.assertEqual(px(blur_img, 10, 90), (255, 255, 255))
+
+        # 3. drop-shadow() sharp offset, blurred halo, currentColor default, and chained shadow
+        ds_img = paint_rgb(
+            "<style>.a{width:60px;height:60px;margin:30px;background:#ff0000;color:#0000ff;"
+            "filter:drop-shadow(20px 10px 0px)}"
+            ".b{width:60px;height:60px;margin:30px;background:#ff0000;filter:drop-shadow(0 0 4px #000)}</style>"
+            "<div class=a></div><div class=b></div>"
+        )
+        # .a occupies x=30..90, y=30..90; shadow occupies x=50..110, y=40..100 in currentColor (#0000ff)
+        self.assertEqual(px(ds_img, 60, 60), (255, 0, 0))
+        self.assertEqual(px(ds_img, 100, 60), (0, 0, 255))
+        self.assertEqual(px(ds_img, 60, 95), (0, 0, 255))
+        self.assertEqual(px(ds_img, 15, 60), (255, 255, 255))
+        # .b blurred halo at x=26..29 (margin collapsed: 30+60+30=120..180)
+        self.assertEqual([px(ds_img, x, 150)[0] for x in range(26, 30)], [207, 187, 165, 140])
+
+        # 4. filter runs before clip-path and opacity (matching Chrome 158)
+        combo = paint_rgb(
+            "<div style='width:100px;height:100px;margin:20px;background:#f00;"
+            "clip-path:inset(20px);filter:drop-shadow(15px 0 0 #00f)'></div>"
+        )
+        # Box 20..120, clip-path inset 40..100 clips the shadow extending to x=108
+        self.assertEqual(px(combo, 70, 70), (255, 0, 0))
+        self.assertEqual(px(combo, 108, 70), (255, 255, 255))
+
+        op_img = paint_rgb(
+            "<div style='width:100px;height:100px;background:#808080;opacity:0.5;filter:opacity(0.5)'></div>"
+        )
+        self.assertEqual(px(op_img, 50, 50), (223, 223, 223))
+
+        # 5. Nested filters, non-root fixed containing block, and @supports
+        nested = paint_rgb(
+            "<style>"
+            ".outer{width:120px;height:120px;padding:20px;background:#f00;filter:invert(1)}"
+            ".inner{width:60px;height:60px;background:#0f0;filter:invert(1)}"
+            ".cb{width:100px;height:100px;margin:40px;background:#eee;filter:brightness(1)}"
+            ".fix{position:fixed;top:10px;left:10px;width:20px;height:20px;background:#f00}"
+            "@supports (filter: blur(2px)){.sup{width:40px;height:40px;background:#00f;filter:invert(1)}}"
+            "</style>"
+            "<div class=outer><div class=inner></div></div>"
+            "<div class=cb><div class=fix></div></div>"
+            "<div class=sup></div>"
+        )
+        # Outer red inverted once -> cyan; inner green inverted twice -> green
+        self.assertEqual(px(nested, 10, 10), (0, 255, 255))
+        self.assertEqual(px(nested, 50, 50), (0, 255, 0))
+        # Fixed child anchored to .cb (y=160+40=200, x=40 -> child at x=50..70, y=210..230), NOT viewport (10,10)
+        self.assertEqual(px(nested, 55, 215), (255, 0, 0))
+        # @supports applied: blue inverted -> yellow at y=340..380
+        self.assertEqual(px(nested, 20, 355), (255, 255, 0))
+
+        # 6. Fail-closed invalid / unsupported filter declarations -> exit 65
+        for bad in [
+            "<div style='width:50px;height:50px;filter:blur(-2px)'></div>",
+            "<div style='width:50px;height:50px;filter:blur(50%)'></div>",
+            "<div style='width:50px;height:50px;filter:brightness(-0.5)'></div>",
+            "<div style='width:50px;height:50px;filter:hue-rotate(90)'></div>",
+            "<div style='width:50px;height:50px;filter:drop-shadow(inset 2px 2px #000)'></div>",
+            "<div style='width:50px;height:50px;filter:drop-shadow(1px 2px 3px 4px #000)'></div>",
+            "<div style='width:50px;height:50px;filter:url(#f)'></div>",
+            "<div style='width:50px;height:50px;filter:unknown(1)'></div>",
+            "<div style='width:50px;height:50px;transform:scale(2);filter:invert(1)'></div>",
+        ]:
+            refused = run(
+                [ROOT / "build/chromatic", "png"],
+                cwd=ROOT,
+                env={"PATH": ""},
+                input=(DOCTYPE + bad).encode(),
+                stdout=PIPE,
+                timeout=10,
+            )
+            self.assertEqual(refused.returncode, 65, msg=bad)
+            self.assertEqual(refused.stdout, b"", msg=bad)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 

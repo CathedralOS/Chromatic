@@ -1,0 +1,1010 @@
+use subsystems/css/color.omg;
+use subsystems/css/size.omg;
+use subsystems/css/syntax.omg;
+use subsystems/infra/ascii.omg;
+
+// Pure-Omega CSS Filter Effects Level 1 `filter` parser and computed-value
+// resolver supporting `none`, CSS-wide keywords, and all 10 filter functions
+// (`blur`, `brightness`, `contrast`, `drop-shadow`, `grayscale`, `hue-rotate`,
+// `invert`, `opacity`, `saturate`, `sepia`). Bounded to 8 operations per list;
+// SVG `url(...)` references, unknown functions, and malformed arguments fail
+// closed.
+
+public const AMOUNT_ONE: u32 = 1000000;
+const MAX_AMOUNT: u32 = 1000000000;
+const MAX_OPS: u8 = 8;
+
+public data OpKind [copy] {
+    case Blur;
+    case Brightness;
+    case Contrast;
+    case DropShadow;
+    case Grayscale;
+    case HueRotate;
+    case Invert;
+    case Opacity;
+    case Saturate;
+    case Sepia;
+}
+
+public data Op [copy] {
+    kind: OpKind;
+    // Millionths for numeric/percentage filters (1_000_000 = 1.0 / 100%),
+    // or wrapped microdegrees in [0, 360_000_000) for `hue-rotate()`.
+    amount: u32;
+    blur: |size|::Length;
+    offset_x: |size|::Length;
+    offset_y: |size|::Length;
+    has_color: bool8;
+    color: u32;
+}
+
+public data FilterList [copy] {
+    active: bool8;
+    count: u8;
+    ops: [Op; 8];
+}
+
+public data SpecifiedFilter [copy] {
+    case Unset;
+    case Inherit;
+    case Initial;
+    case NoneVal;
+    case Ops(value: FilterList);
+}
+
+public data ParsedFilter [copy] {
+    ok: bool8;
+    value: SpecifiedFilter;
+    important: bool8;
+}
+
+data BangSplit [copy] {
+    ok: bool8;
+    body_end: u64;
+    important: bool8;
+}
+
+data DecimalScan [copy] {
+    ok: bool8;
+    seen_digit: bool8;
+    seen_dot: bool8;
+    nonzero: bool8;
+    whole: u64;
+    micro: u64;
+    scale: u64;
+}
+
+data AmountParse [copy] {
+    ok: bool8;
+    amount: u32;
+}
+
+data AngleParse [copy] {
+    ok: bool8;
+    microdeg: u32;
+}
+
+data DropShadowState [copy] {
+    ok: bool8;
+    color_seen: bool8;
+    has_color: bool8;
+    color: u32;
+    len_count: u8;
+    lengths_closed: bool8;
+    offset_x: |size|::Length;
+    offset_y: |size|::Length;
+    blur: |size|::Length;
+}
+
+data OpParse [copy] {
+    ok: bool8;
+    op: Op;
+}
+
+data ListState [copy] {
+    ok: bool8;
+    list: FilterList;
+}
+
+public machine empty_op(
+) -> Op
+    reaches none
+{
+    let zero: |size|::Length = |size|::Length::Fixed { units: 0 };
+    Op {
+        kind: OpKind::Brightness,
+        amount: AMOUNT_ONE,
+        blur: zero,
+        offset_x: zero,
+        offset_y: zero,
+        has_color: false,
+        color: 0
+    }
+}
+
+public machine none_filter(
+) -> FilterList
+    reaches none
+{
+    let empty: Op = empty_op();
+    FilterList {
+        active: false,
+        count: 0,
+        ops: [empty, empty, empty, empty, empty, empty, empty, empty]
+    }
+}
+
+machine equal_lower(
+    token: @[u8],
+    expected: @[u8]
+) -> bool8
+    reaches none
+{
+    |ascii|::matches_lower(token, expected, 0)
+}
+
+machine match_tail(
+    token: @[u8],
+    suffix: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match token.length >= suffix.length {
+        false -> false,
+        true -> {
+            let tail_start: u64 = token.length - suffix.length;
+            equal_lower(@token[tail_start..], suffix)
+        }
+    };
+    ok
+}
+
+machine is_space(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    byte == 32 || byte == 9 || byte == 10 || byte == 12 || byte == 13
+}
+
+machine scan_word_end(
+    input: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= input.length
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let stop: u64 = match {
+        cursor == input.length -> cursor,
+        is_space(input[cursor]) || input[cursor] == 40 || input[cursor] == 41 || input[cursor] == 44 || input[cursor] == 33 -> cursor,
+        input[cursor] == 47 && cursor + 1 < input.length && input[cursor + 1] == 42 -> cursor,
+        _ -> scan_word_end(input, cursor + 1)
+    };
+    stop
+}
+
+data ParenScan [copy] {
+    ok: bool8;
+    stop: u64;
+}
+
+machine scan_paren_end(
+    input: @[u8],
+    cursor: u64,
+    depth: u64
+) -> ParenScan
+    requires cursor <= input.length
+    ensures cursor <= result.stop, result.stop <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let result: ParenScan = match {
+        depth == 0 -> ParenScan { ok: true, stop: cursor },
+        cursor == input.length -> ParenScan { ok: false, stop: input.length },
+        input[cursor] == 47 && cursor + 1 < input.length && input[cursor + 1] == 42 -> {
+            let after_comment: u64 = |syntax|::skip(input, cursor);
+            match after_comment > cursor {
+                true -> scan_paren_end(input, after_comment, depth),
+                false -> ParenScan { ok: false, stop: input.length }
+            }
+        },
+        input[cursor] == 40 ->
+            match depth < 64 {
+                true -> scan_paren_end(input, cursor + 1, depth + 1),
+                false -> ParenScan { ok: false, stop: input.length }
+            },
+        input[cursor] == 41 -> scan_paren_end(input, cursor + 1, depth - 1),
+        _ -> scan_paren_end(input, cursor + 1, depth)
+    };
+    result
+}
+
+machine scan_component_end(
+    input: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= input.length
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let stop: u64 = match {
+        cursor == input.length -> cursor,
+        is_space(input[cursor]) || input[cursor] == 44 || input[cursor] == 33 -> cursor,
+        input[cursor] == 47 && cursor + 1 < input.length && input[cursor + 1] == 42 -> cursor,
+        input[cursor] == 40 -> {
+            let paren: ParenScan = scan_paren_end(input, cursor + 1, 1);
+            paren.stop
+        },
+        _ -> scan_component_end(input, cursor + 1)
+    };
+    stop
+}
+
+machine find_top_bang(
+    input: @[u8],
+    cursor: u64,
+    depth: u64
+) -> u64
+    requires cursor <= input.length
+    ensures cursor <= result, result <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let pos: u64 = match {
+        cursor == input.length -> input.length,
+        depth == 0 && input[cursor] == 33 -> cursor,
+        input[cursor] == 47 && cursor + 1 < input.length && input[cursor + 1] == 42 -> {
+            let after_comment: u64 = |syntax|::skip(input, cursor);
+            match after_comment > cursor {
+                true -> find_top_bang(input, after_comment, depth),
+                false -> input.length
+            }
+        },
+        input[cursor] == 40 ->
+            match depth < 64 {
+                true -> find_top_bang(input, cursor + 1, depth + 1),
+                false -> input.length
+            },
+        input[cursor] == 41 ->
+            match depth > 0 {
+                true -> find_top_bang(input, cursor + 1, depth - 1),
+                false -> find_top_bang(input, cursor + 1, 0)
+            },
+        _ -> find_top_bang(input, cursor + 1, depth)
+    };
+    pos
+}
+
+machine split_important(
+    input: @[u8]
+) -> BangSplit
+    ensures result.body_end <= input.length
+    reaches none
+{
+    let bang: u64 = find_top_bang(input, 0, 0);
+    let split: BangSplit = match bang == input.length {
+        true -> BangSplit { ok: true, body_end: input.length, important: false },
+        false -> {
+            let after_bang: u64 = |syntax|::skip(input, bang + 1);
+            let word_end: u64 = scan_word_end(input, after_bang);
+            let tail: u64 = |syntax|::skip(input, word_end);
+            match tail == input.length && equal_lower(@input[after_bang..word_end], "important") {
+                true -> BangSplit { ok: true, body_end: bang, important: true },
+                false -> BangSplit { ok: false, body_end: 0, important: false }
+            }
+        }
+    };
+    split
+}
+
+machine scan_decimal_digits(
+    input: @[u8],
+    cursor: u64,
+    state: DecimalScan
+) -> DecimalScan
+    requires cursor <= input.length, state.whole <= 100000000, state.micro <= 1000000
+    ensures result.whole <= 100000000, result.micro <= 1000000
+    terminates by input.length - cursor
+    reaches none
+{
+    let next_state: DecimalScan = match {
+        cursor == input.length ->
+            DecimalScan {
+                ok: state.ok && state.seen_digit,
+                seen_digit: state.seen_digit,
+                seen_dot: state.seen_dot,
+                nonzero: state.nonzero,
+                whole: state.whole,
+                micro: state.micro,
+                scale: state.scale
+            },
+        input[cursor] == 46 && !state.seen_dot ->
+            scan_decimal_digits(
+                input,
+                cursor + 1,
+                DecimalScan {
+                    ok: state.ok,
+                    seen_digit: false,
+                    seen_dot: true,
+                    nonzero: state.nonzero,
+                    whole: state.whole,
+                    micro: state.micro,
+                    scale: state.scale
+                }
+            ),
+        input[cursor] < 48 || input[cursor] > 57 ->
+            DecimalScan {
+                ok: false,
+                seen_digit: false,
+                seen_dot: state.seen_dot,
+                nonzero: state.nonzero,
+                whole: 0,
+                micro: 0,
+                scale: 0
+            },
+        _ -> {
+            let digit: u64 = (input[cursor] - 48) as u64;
+            let nonzero: bool8 = state.nonzero || digit != 0;
+            match !state.seen_dot {
+                true ->
+                    match state.whole >= 10000000 {
+                        true -> DecimalScan {
+                                ok: false,
+                                seen_digit: false,
+                                seen_dot: false,
+                                nonzero: nonzero,
+                                whole: 0,
+                                micro: 0,
+                                scale: 0
+                            },
+                        false ->
+                            scan_decimal_digits(
+                                input,
+                                cursor + 1,
+                                DecimalScan {
+                                    ok: state.ok,
+                                    seen_digit: true,
+                                    seen_dot: false,
+                                    nonzero: nonzero,
+                                    whole: state.whole * 10 + digit,
+                                    micro: state.micro,
+                                    scale: state.scale
+                                }
+                            )
+                    },
+                false -> {
+                    let added_raw: u64 = match state.scale > 0 && state.scale <= 100000 && state.micro < 1000000 {
+                        true -> state.micro + digit * state.scale,
+                        false -> state.micro
+                    };
+                    let added: u64 = match added_raw > 1000000 {
+                        true -> 1000000,
+                        false -> added_raw
+                    };
+                    let next_scale: u64 = match state.scale > 0 {
+                        true -> state.scale / 10,
+                        false -> 0
+                    };
+                    scan_decimal_digits(
+                        input,
+                        cursor + 1,
+                        DecimalScan {
+                            ok: state.ok,
+                            seen_digit: true,
+                            seen_dot: true,
+                            nonzero: nonzero,
+                            whole: state.whole,
+                            micro: added,
+                            scale: next_scale
+                        }
+                    )
+                }
+            }
+        }
+    };
+    next_state
+}
+
+// Parse non-negative `<number>` or `<percentage>` into millionths (1_000_000 = 1.0 = 100%).
+// When `clamp_unit` is true, values above 1.0 clamp to AMOUNT_ONE per CSS Filter Effects 1.
+machine parse_amount(
+    token: @[u8],
+    clamp_unit: bool8
+) -> AmountParse
+    reaches none
+{
+    let is_percent: bool8 = token.length > 0 && token[token.length - 1] == 37;
+    let num_end: u64 = match is_percent {
+        true -> token.length - 1,
+        false -> token.length
+    };
+    let init: DecimalScan = DecimalScan {
+        ok: true,
+        seen_digit: false,
+        seen_dot: false,
+        nonzero: false,
+        whole: 0,
+        micro: 0,
+        scale: 100000
+    };
+    let parsed: AmountParse = match num_end == 0 {
+        true -> AmountParse { ok: false, amount: 0 },
+        false -> {
+            let negative: bool8 = token[0] == 45;
+            let start: u64 = match token[0] == 43 || token[0] == 45 {
+                true -> 1,
+                false -> 0
+            };
+            match negative {
+                true -> AmountParse { ok: false, amount: 0 },
+                false -> {
+                    let dec: DecimalScan = scan_decimal_digits(@token[..num_end], start, init);
+                    match !dec.ok {
+                        true -> AmountParse { ok: false, amount: 0 },
+                        false -> {
+                            let millionths: u64 = match is_percent {
+                                true -> dec.whole * 10000 + (dec.micro + 50) / 100,
+                                false -> dec.whole * 1000000 + dec.micro
+                            };
+                            let capped: u32 = match {
+                                clamp_unit && millionths >(AMOUNT_ONE as u64) -> AMOUNT_ONE,
+                                millionths >(MAX_AMOUNT as u64) -> MAX_AMOUNT,
+                                _ -> millionths as u32
+                            };
+                            AmountParse { ok: true, amount: capped }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    parsed
+}
+
+machine wrap_microdeg(
+    raw: u64,
+    negative: bool8
+) -> u32
+    reaches none
+{
+    let rem: u64 = raw % 360000000;
+    let wrapped: u64 = match negative && rem != 0 {
+        true -> 360000000 - rem,
+        false -> rem
+    };
+    wrapped as u32
+}
+
+machine parse_angle(
+    token: @[u8]
+) -> AngleParse
+    reaches none
+{
+    let is_turn: bool8 = match_tail(token, "turn");
+    let is_grad: bool8 = match_tail(token, "grad");
+    let is_deg: bool8 = match_tail(token, "deg");
+    let is_rad: bool8 = match_tail(token, "rad");
+    let num_end: u64 = match {
+        (is_turn || is_grad) && token.length >= 4 -> token.length - 4,
+        (is_deg || is_rad) && token.length >= 3 -> token.length - 3,
+        _ -> token.length
+    };
+    let has_unit: bool8 = is_turn || is_grad || is_deg || is_rad;
+    let init: DecimalScan = DecimalScan {
+        ok: true,
+        seen_digit: false,
+        seen_dot: false,
+        nonzero: false,
+        whole: 0,
+        micro: 0,
+        scale: 100000
+    };
+    let parsed: AngleParse = match num_end == 0 {
+        true -> AngleParse { ok: false, microdeg: 0 },
+        false -> {
+            let signed: bool8 = token[0] == 43 || token[0] == 45;
+            let negative: bool8 = token[0] == 45;
+            let start: u64 = match signed {
+                true -> 1,
+                false -> 0
+            };
+            let dec: DecimalScan = scan_decimal_digits(@token[..num_end], start, init);
+            match {
+                !dec.ok -> AngleParse { ok: false, microdeg: 0 },
+                !has_unit && dec.nonzero -> AngleParse { ok: false, microdeg: 0 },
+                !has_unit -> AngleParse { ok: true, microdeg: 0 },
+                is_deg -> {
+                    let whole_mod: u64 = dec.whole % 360;
+                    let raw: u64 = whole_mod * 1000000 + dec.micro;
+                    AngleParse { ok: true, microdeg: wrap_microdeg(raw, negative) }
+                },
+                is_grad -> {
+                    let whole_mod: u64 = dec.whole % 400;
+                    let raw: u64 = whole_mod * 900000 + (dec.micro * 9 + 5) / 10;
+                    AngleParse { ok: true, microdeg: wrap_microdeg(raw, negative) }
+                },
+                is_turn -> {
+                    let raw: u64 = dec.micro * 360;
+                    AngleParse { ok: true, microdeg: wrap_microdeg(raw, negative) }
+                },
+                _ -> {
+                    let raw: u64 = (dec.whole * 57295779513 + 500) / 1000 + (dec.micro * 57295780 + 500000) / 1000000;
+                    AngleParse { ok: true, microdeg: wrap_microdeg(raw, negative) }
+                }
+            }
+        }
+    };
+    parsed
+}
+
+machine is_negative_const_length(
+    length: |size|::Length
+) -> bool8
+    reaches none
+{
+    transition length {
+        |size|::Length::Calc { px, pct, vw, vh, vmin, vmax, em, rem } ->
+            px < 0 && pct == 0 && vw == 0 && vh == 0 && vmin == 0 && vmax == 0 && em == 0 && rem == 0,
+        _ -> false
+    }
+}
+
+machine parse_blur_arg(
+    args: @[u8]
+) -> OpParse
+    reaches none
+{
+    let start: u64 = |syntax|::skip(args, 0);
+    let parsed: OpParse = match start == args.length {
+        true -> {
+            mutable op: Op = empty_op();
+            op.kind = OpKind::Blur;
+            op.blur = |size|::Length::Fixed { units: 0 };
+            OpParse { ok: true, op: op }
+        },
+        false -> {
+            let stop: u64 = scan_component_end(args, start);
+            let after: u64 = |syntax|::skip(args, stop);
+            match stop == start || after != args.length {
+                true -> OpParse { ok: false, op: empty_op() },
+                false -> {
+                    let token: @[u8] = @args[start..stop];
+                    match token.length > 0 && token[0] == 45 {
+                        true -> OpParse { ok: false, op: empty_op() },
+                        false ->
+                            match |size|::parse_signed_length(token) {
+                                |size|::Specified::Explicit { length } ->
+                                    match |size|::has_percent(length) || is_negative_const_length(length) {
+                                        true -> OpParse { ok: false, op: empty_op() },
+                                        false -> {
+                                            mutable op: Op = empty_op();
+                                            op.kind = OpKind::Blur;
+                                            op.blur = length;
+                                            OpParse { ok: true, op: op }
+                                        }
+                                    },
+                                _ -> OpParse { ok: false, op: empty_op() }
+                            }
+                    }
+                }
+            }
+        }
+    };
+    parsed
+}
+
+machine parse_amount_op(
+    args: @[u8],
+    kind: OpKind,
+    clamp_unit: bool8
+) -> OpParse
+    reaches none
+{
+    let start: u64 = |syntax|::skip(args, 0);
+    let parsed: OpParse = match start == args.length {
+        true -> {
+            mutable op: Op = empty_op();
+            op.kind = kind;
+            op.amount = AMOUNT_ONE;
+            OpParse { ok: true, op: op }
+        },
+        false -> {
+            let stop: u64 = scan_component_end(args, start);
+            let after: u64 = |syntax|::skip(args, stop);
+            match stop == start || after != args.length {
+                true -> OpParse { ok: false, op: empty_op() },
+                false -> {
+                    let amt: AmountParse = parse_amount(@args[start..stop], clamp_unit);
+                    match amt.ok {
+                        false -> OpParse { ok: false, op: empty_op() },
+                        true -> {
+                            mutable op: Op = empty_op();
+                            op.kind = kind;
+                            op.amount = amt.amount;
+                            OpParse { ok: true, op: op }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    parsed
+}
+
+machine parse_hue_rotate_arg(
+    args: @[u8]
+) -> OpParse
+    reaches none
+{
+    let start: u64 = |syntax|::skip(args, 0);
+    let parsed: OpParse = match start == args.length {
+        true -> {
+            mutable op: Op = empty_op();
+            op.kind = OpKind::HueRotate;
+            op.amount = 0;
+            OpParse { ok: true, op: op }
+        },
+        false -> {
+            let stop: u64 = scan_component_end(args, start);
+            let after: u64 = |syntax|::skip(args, stop);
+            match stop == start || after != args.length {
+                true -> OpParse { ok: false, op: empty_op() },
+                false -> {
+                    let angle: AngleParse = parse_angle(@args[start..stop]);
+                    match angle.ok {
+                        false -> OpParse { ok: false, op: empty_op() },
+                        true -> {
+                            mutable op: Op = empty_op();
+                            op.kind = OpKind::HueRotate;
+                            op.amount = angle.microdeg;
+                            OpParse { ok: true, op: op }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    parsed
+}
+
+machine parse_drop_shadow_tokens(
+    args: @[u8],
+    cursor: u64,
+    state: DropShadowState
+) -> DropShadowState
+    requires cursor <= args.length
+    terminates by args.length - cursor
+    reaches none
+{
+    let start: u64 = |syntax|::skip(args, cursor);
+    let result: DropShadowState = match start == args.length {
+        true -> state,
+        false -> {
+            let stop: u64 = scan_component_end(args, start);
+            match stop == start {
+                true -> {
+                    mutable fail: DropShadowState = state;
+                    fail.ok = false;
+                    fail
+                },
+                false -> {
+                    let token: @[u8] = @args[start..stop];
+                    mutable next: DropShadowState = state;
+                    match |size|::parse_signed_length(token) {
+                        |size|::Specified::Explicit { length } ->
+                            match state.lengths_closed || state.len_count >= 3 || |size|::has_percent(length) {
+                                true -> {
+                                    next.ok = false;
+                                    next
+                                },
+                                false ->
+                                    match state.len_count {
+                                        0 -> {
+                                            next.offset_x = length;
+                                            next.len_count = 1;
+                                            parse_drop_shadow_tokens(args, stop, next)
+                                        },
+                                        1 -> {
+                                            next.offset_y = length;
+                                            next.len_count = 2;
+                                            parse_drop_shadow_tokens(args, stop, next)
+                                        },
+                                        _ ->
+                                            match (token.length > 0 && token[0] == 45) || is_negative_const_length(length) {
+                                                true -> {
+                                                    next.ok = false;
+                                                    next
+                                                },
+                                                false -> {
+                                                    next.blur = length;
+                                                    next.len_count = 3;
+                                                    parse_drop_shadow_tokens(args, stop, next)
+                                                }
+                                            }
+                                    }
+                            },
+                        _ ->
+                            match state.color_seen {
+                                true -> {
+                                    next.ok = false;
+                                    next
+                                },
+                                false ->
+                                    match |color|::parse(token) {
+                                        |color|::Value::Rgba { value } -> {
+                                            next.color_seen = true;
+                                            next.has_color = true;
+                                            next.color = value;
+                                            match state.len_count > 0 {
+                                                true -> {
+                                                    next.lengths_closed = true;
+                                                },
+                                                false -> {}
+                                            };
+                                            parse_drop_shadow_tokens(args, stop, next)
+                                        },
+                                        |color|::Value::Current -> {
+                                            next.color_seen = true;
+                                            next.has_color = false;
+                                            next.color = 0;
+                                            match state.len_count > 0 {
+                                                true -> {
+                                                    next.lengths_closed = true;
+                                                },
+                                                false -> {}
+                                            };
+                                            parse_drop_shadow_tokens(args, stop, next)
+                                        },
+                                        _ -> {
+                                            next.ok = false;
+                                            next
+                                        }
+                                    }
+                            }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+machine parse_drop_shadow_arg(
+    args: @[u8]
+) -> OpParse
+    reaches none
+{
+    let zero: |size|::Length = |size|::Length::Fixed { units: 0 };
+    let init: DropShadowState = DropShadowState {
+        ok: true,
+        color_seen: false,
+        has_color: false,
+        color: 0,
+        len_count: 0,
+        lengths_closed: false,
+        offset_x: zero,
+        offset_y: zero,
+        blur: zero
+    };
+    let parsed: DropShadowState = parse_drop_shadow_tokens(args, 0, init);
+    let result: OpParse = match parsed.ok && parsed.len_count >= 2 && parsed.len_count <= 3 {
+        false -> OpParse { ok: false, op: empty_op() },
+        true ->
+            OpParse {
+                ok: true,
+                op: Op {
+                    kind: OpKind::DropShadow,
+                    amount: 0,
+                    blur: parsed.blur,
+                    offset_x: parsed.offset_x,
+                    offset_y: parsed.offset_y,
+                    has_color: parsed.has_color,
+                    color: parsed.color
+                }
+            }
+    };
+    result
+}
+
+machine parse_function(
+    name: @[u8],
+    args: @[u8]
+) -> OpParse
+    reaches none
+{
+    let parsed: OpParse = match {
+        equal_lower(name, "blur") -> parse_blur_arg(args),
+        equal_lower(name, "brightness") -> parse_amount_op(args, OpKind::Brightness, false),
+        equal_lower(name, "contrast") -> parse_amount_op(args, OpKind::Contrast, false),
+        equal_lower(name, "drop-shadow") -> parse_drop_shadow_arg(args),
+        equal_lower(name, "grayscale") -> parse_amount_op(args, OpKind::Grayscale, true),
+        equal_lower(name, "hue-rotate") -> parse_hue_rotate_arg(args),
+        equal_lower(name, "invert") -> parse_amount_op(args, OpKind::Invert, true),
+        equal_lower(name, "opacity") -> parse_amount_op(args, OpKind::Opacity, true),
+        equal_lower(name, "saturate") -> parse_amount_op(args, OpKind::Saturate, false),
+        equal_lower(name, "sepia") -> parse_amount_op(args, OpKind::Sepia, true),
+        _ -> OpParse { ok: false, op: empty_op() }
+    };
+    parsed
+}
+
+machine parse_filter_list(
+    input: @[u8],
+    cursor: u64,
+    state: ListState
+) -> ListState
+    requires cursor <= input.length
+    terminates by input.length - cursor
+    reaches none
+{
+    let start: u64 = |syntax|::skip(input, cursor);
+    let result: ListState = match start == input.length {
+        true -> state,
+        false -> {
+            let name_end: u64 = scan_word_end(input, start);
+            match name_end == start || name_end >= input.length || input[name_end] != 40 {
+                true -> ListState { ok: false, list: state.list },
+                false -> {
+                    let paren: ParenScan = scan_paren_end(input, name_end + 1, 1);
+                    let close_after: u64 = paren.stop;
+                    match !paren.ok || close_after <= name_end + 1 || input[close_after - 1] != 41 {
+                        true -> ListState { ok: false, list: state.list },
+                        false -> {
+                            let fn_name: @[u8] = @input[start..name_end];
+                            let fn_args: @[u8] = @input[name_end + 1..close_after - 1];
+                            let parsed_op: OpParse = parse_function(fn_name, fn_args);
+                            match !parsed_op.ok || state.list.count >= MAX_OPS {
+                                true -> ListState { ok: false, list: state.list },
+                                false -> {
+                                    mutable next_list: FilterList = state.list;
+                                    let slot_index: u64 = next_list.count as u64;
+                                    next_list.ops[slot_index] = parsed_op.op;
+                                    next_list.count = next_list.count + 1;
+                                    next_list.active = true;
+                                    parse_filter_list(input, close_after, ListState { ok: true, list: next_list })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+public machine parse_filter(
+    input: @[u8]
+) -> ParsedFilter
+    reaches none
+{
+    let split: BangSplit = split_important(input);
+    let parsed: ParsedFilter = match !split.ok {
+        true -> ParsedFilter { ok: false, value: SpecifiedFilter::Unset, important: false },
+        false -> {
+            let body: @[u8] = @input[..split.body_end];
+            let first: u64 = |syntax|::skip(body, 0);
+            match first == body.length {
+                true -> ParsedFilter { ok: false, value: SpecifiedFilter::Unset, important: false },
+                false -> {
+                    let word_end: u64 = scan_word_end(body, first);
+                    let after_word: u64 = |syntax|::skip(body, word_end);
+                    match after_word == body.length && word_end > first {
+                        true -> {
+                            let keyword: @[u8] = @body[first..word_end];
+                            match {
+                                equal_lower(keyword, "none") -> ParsedFilter {
+                                        ok: true,
+                                        value: SpecifiedFilter::NoneVal,
+                                        important: split.important
+                                    },
+                                equal_lower(keyword, "inherit") -> ParsedFilter {
+                                        ok: true,
+                                        value: SpecifiedFilter::Inherit,
+                                        important: split.important
+                                    },
+                                equal_lower(keyword, "initial") -> ParsedFilter {
+                                        ok: true,
+                                        value: SpecifiedFilter::Initial,
+                                        important: split.important
+                                    },
+                                equal_lower(keyword, "unset") -> ParsedFilter {
+                                        ok: true,
+                                        value: SpecifiedFilter::Initial,
+                                        important: split.important
+                                    },
+                                _ -> ParsedFilter { ok: false, value: SpecifiedFilter::Unset, important: false }
+                            }
+                        },
+                        false -> {
+                            let init: ListState = ListState { ok: true, list: none_filter() };
+                            let parsed_list: ListState = parse_filter_list(body, first, init);
+                            match parsed_list.ok && parsed_list.list.count > 0 {
+                                true -> ParsedFilter {
+                                        ok: true,
+                                        value: SpecifiedFilter::Ops { value: parsed_list.list },
+                                        important: split.important
+                                    },
+                                false -> ParsedFilter { ok: false, value: SpecifiedFilter::Unset, important: false }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    parsed
+}
+
+machine resolve_op(
+    op: Op,
+    foreground: u32,
+    font_size: u32,
+    root_font_size: u32
+) -> Op
+    reaches none
+{
+    let resolved: Op = match op.kind {
+        OpKind::Blur ->
+            Op {
+                kind: OpKind::Blur,
+                amount: op.amount,
+                blur: |size|::resolve_font_units(op.blur, font_size, root_font_size),
+                offset_x: op.offset_x,
+                offset_y: op.offset_y,
+                has_color: false,
+                color: 0
+            },
+        OpKind::DropShadow -> {
+            let resolved_color: u32 = match op.has_color {
+                true -> op.color,
+                false -> foreground
+            };
+            Op {
+                kind: OpKind::DropShadow,
+                amount: 0,
+                blur: |size|::resolve_font_units(op.blur, font_size, root_font_size),
+                offset_x: |size|::resolve_signed_font_units(op.offset_x, font_size, root_font_size),
+                offset_y: |size|::resolve_signed_font_units(op.offset_y, font_size, root_font_size),
+                has_color: true,
+                color: resolved_color
+            }
+        },
+        _ -> op
+    };
+    resolved
+}
+
+public machine resolve(
+    spec: SpecifiedFilter,
+    parent: FilterList,
+    foreground: u32,
+    font_size: u32,
+    root_font_size: u32
+) -> FilterList
+    reaches none
+{
+    let resolved: FilterList = match spec {
+        SpecifiedFilter::Unset -> none_filter(),
+        SpecifiedFilter::Initial -> none_filter(),
+        SpecifiedFilter::NoneVal -> none_filter(),
+        SpecifiedFilter::Inherit -> parent,
+        SpecifiedFilter::Ops { value } -> {
+            mutable out: FilterList = value;
+            out.ops[0] = resolve_op(value.ops[0], foreground, font_size, root_font_size);
+            out.ops[1] = resolve_op(value.ops[1], foreground, font_size, root_font_size);
+            out.ops[2] = resolve_op(value.ops[2], foreground, font_size, root_font_size);
+            out.ops[3] = resolve_op(value.ops[3], foreground, font_size, root_font_size);
+            out.ops[4] = resolve_op(value.ops[4], foreground, font_size, root_font_size);
+            out.ops[5] = resolve_op(value.ops[5], foreground, font_size, root_font_size);
+            out.ops[6] = resolve_op(value.ops[6], foreground, font_size, root_font_size);
+            out.ops[7] = resolve_op(value.ops[7], foreground, font_size, root_font_size);
+            out
+        }
+    };
+    resolved
+}
