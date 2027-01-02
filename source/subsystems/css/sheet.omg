@@ -1,4 +1,5 @@
 use subsystems/css/declarations.omg;
+use subsystems/css/layers.omg;
 use subsystems/css/matching/complex.omg;
 use subsystems/css/matching/escapes.omg;
 use subsystems/css/matching/specificity.omg as rank;
@@ -20,6 +21,8 @@ public data Rule [copy] {
     stop: u64;
     decl_start: u64;
     decl_stop: u64;
+    layer_id: u16;
+    layer_rank: u16;
     has_combinators: bool8;
     has_custom: bool8;
     has_var: bool8;
@@ -283,6 +286,51 @@ machine skip_supports_block(
     result
 }
 
+// Scan an at-rule name token stopping at whitespace or punctuation that starts a prelude/block/statement.
+machine at_rule_name_end(
+    bytes: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= bytes.length
+    ensures cursor <= result, result <= bytes.length
+    terminates by bytes.length - cursor
+    reaches none
+{
+    let stop: bool8 = cursor == bytes.length || bytes[cursor] == 32 || bytes[cursor] == 9 || bytes[cursor] == 10 || bytes[cursor] == 12 || bytes[cursor] == 13
+        || bytes[cursor] == 47 || bytes[cursor] == 58 || bytes[cursor] == 33 || bytes[cursor] == 40 || bytes[cursor] == 123 || bytes[cursor] == 125
+        || bytes[cursor] == 59;
+    transition stop {
+        true -> cursor,
+        false -> at_rule_name_end(bytes, cursor + 1)
+    }
+}
+
+// Scan an @layer prelude up to '{' or ';', skipping comments and rejecting strings, escapes, '@', or '}'.
+machine layer_prelude_end(
+    bytes: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= bytes.length
+    ensures cursor <= result, result <= bytes.length
+    terminates by bytes.length - cursor
+    reaches none
+{
+    let result: u64 = match {
+        cursor == bytes.length -> bytes.length,
+        bytes[cursor] == 123 || bytes[cursor] == 59 -> cursor,
+        bytes[cursor] == 125 || bytes[cursor] == 34 || bytes[cursor] == 39 || bytes[cursor] == 92 || bytes[cursor] == 64 -> bytes.length,
+        bytes.length - cursor >= 2 && bytes[cursor] == 47 && bytes[cursor + 1] == 42 -> {
+            let after: u64 = |lex|::comment_end(bytes, cursor + 2);
+            match after > cursor && after <= bytes.length {
+                true -> layer_prelude_end(bytes, after),
+                false -> bytes.length
+            }
+        },
+        _ -> layer_prelude_end(bytes, cursor + 1)
+    };
+    result
+}
+
 machine is_media_at_rule(
     word: @[u8]
 ) -> bool8
@@ -315,11 +363,50 @@ machine is_supports_at_rule(
     ok
 }
 
+machine is_layer_at_rule(
+    word: @[u8]
+) -> bool8
+    reaches none
+{
+    let ok: bool8 = match word.length == 5 {
+        true -> {
+            mutable lower: [u8; 5];
+            let count: u64 = |syntax|::fold(word, @mutable lower[..], 0);
+            @lower[..count] == "layer"
+        },
+        false -> false
+    };
+    ok
+}
+
+machine stamp_layer_ranks(
+    rules: @mutable [Rule],
+    layer_tree: @|layers|::Tree,
+    rule_index: u64
+)
+    requires rule_index <= rules.length
+    terminates by rules.length - rule_index
+    reaches none
+{
+    let more: bool8 = rule_index < rules.length;
+    match more {
+        true -> {
+            rules[rule_index].layer_rank = |layers|::rank_of(layer_tree, rules[rule_index].layer_id);
+        },
+        false -> {}
+    };
+    transition more {
+        true -> stamp_layer_ranks(rules, layer_tree, rule_index + 1),
+        false -> {}
+    }
+}
+
 machine text_content(
     text: |tree|::Node,
     bytes: @[u8],
     rules: @mutable |buffer|::DynamicBuffer<Rule>,
-    env: |media|::Environment
+    env: |media|::Environment,
+    layer_tree: @mutable |layers|::Tree
 ) -> i32
     reaches |virtual_memory|::OsPageMemory
 {
@@ -328,7 +415,8 @@ machine text_content(
         text.start > text.stop || text.stop > bytes.length -> 70,
         _ -> {
             let prefix: @[u8] = @bytes[..text.stop];
-            parse(prefix, rules, env, text.start, 0, 1)
+            mutable layer_stack: [u16; 9];
+            parse(prefix, rules, env, layer_tree, @mutable layer_stack[..], text.start, 0, 1)
         }
     };
     code
@@ -338,11 +426,13 @@ machine parse(
     bytes: @[u8],
     rules: @mutable |buffer|::DynamicBuffer<Rule>,
     env: |media|::Environment,
+    layer_tree: @mutable |layers|::Tree,
+    layer_stack: @mutable [u16],
     i: u64,
     depth: u64,
     active_mask: u64
 ) -> i32
-    requires i <= bytes.length, depth <= MAX_MEDIA_DEPTH
+    requires i <= bytes.length, depth <= MAX_MEDIA_DEPTH, layer_stack.length == MAX_MEDIA_DEPTH + 1
     terminates by bytes.length - i
     reaches |virtual_memory|::OsPageMemory
 {
@@ -357,11 +447,11 @@ machine parse(
         bytes[start] == 125 ->
             match depth == 0 {
                 true -> 65,
-                false -> parse(bytes, rules, env, start + 1, depth - 1, active_mask)
+                false -> parse(bytes, rules, env, layer_tree, layer_stack, start + 1, depth - 1, active_mask)
             },
         bytes[start] == 64 -> {
             let name_start: u64 = start + 1;
-            let name_end: u64 = |syntax|::token_end(bytes, name_start);
+            let name_end: u64 = at_rule_name_end(bytes, name_start);
             let at_name: @[u8] = @bytes[name_start..name_end];
             match {
                 is_media_at_rule(at_name) -> {
@@ -379,7 +469,8 @@ machine parse(
                                         true -> active_mask | bit,
                                         false -> active_mask & (~bit)
                                     };
-                                    parse(bytes, rules, env, open + 1, next_depth, next_mask)
+                                    layer_stack[next_depth] = layer_stack[depth];
+                                    parse(bytes, rules, env, layer_tree, layer_stack, open + 1, next_depth, next_mask)
                                 }
                             }
                     }
@@ -404,18 +495,51 @@ machine parse(
                                                         true -> active_mask | bit,
                                                         false -> active_mask & (~bit)
                                                     };
-                                                    parse(bytes, rules, env, open + 1, next_depth, next_mask)
+                                                    layer_stack[next_depth] = layer_stack[depth];
+                                                    parse(bytes, rules, env, layer_tree, layer_stack, open + 1, next_depth, next_mask)
                                                 }
                                             },
                                         false -> {
                                             let close: u64 = skip_supports_block(bytes, open + 1, 1);
                                             match close >= bytes.length {
                                                 true -> 65,
-                                                false -> parse(bytes, rules, env, close + 1, depth, active_mask)
+                                                false -> parse(bytes, rules, env, layer_tree, layer_stack, close + 1, depth, active_mask)
                                             }
                                         }
                                     }
                             }
+                    }
+                },
+                is_layer_at_rule(at_name) -> {
+                    let end: u64 = layer_prelude_end(bytes, name_end);
+                    match {
+                        end >= bytes.length -> 65,
+                        bytes[end] == 59 ->
+                            match |layers|::register_statement(layer_tree, layer_stack[depth], @bytes[name_end..end], active) {
+                                false -> 65,
+                                true -> parse(bytes, rules, env, layer_tree, layer_stack, end + 1, depth, active_mask)
+                            },
+                        bytes[end] == 123 ->
+                            match depth >= MAX_MEDIA_DEPTH {
+                                true -> 65,
+                                false -> {
+                                    let reg: |layers|::BlockResult = |layers|::register_block(layer_tree, layer_stack[depth], @bytes[name_end..end], active);
+                                    match !reg.ok {
+                                        true -> 65,
+                                        false -> {
+                                            let next_depth: u64 = depth + 1;
+                                            let bit: u64 = 1u64 << next_depth;
+                                            let next_mask: u64 = match active {
+                                                true -> active_mask | bit,
+                                                false -> active_mask & (~bit)
+                                            };
+                                            layer_stack[next_depth] = reg.layer_id;
+                                            parse(bytes, rules, env, layer_tree, layer_stack, end + 1, next_depth, next_mask)
+                                        }
+                                    }
+                                }
+                            },
+                        _ -> 65
                     }
                 },
                 _ -> 65
@@ -448,6 +572,8 @@ machine parse(
                                         stop: stop,
                                         decl_start: stop + 1,
                                         decl_stop: end,
+                                        layer_id: layer_stack[depth],
+                                        layer_rank: |layers|::UNLAYERED_RANK,
                                         has_combinators: has_combinators,
                                         has_custom: values.has_custom,
                                         has_var: values.has_var,
@@ -456,7 +582,7 @@ machine parse(
                                     match {
                                         values.rejected -> 65,
                                         active && !|buffer|::push_in_place::<Rule>(rules, rule) -> 71,
-                                        _ -> parse(bytes, rules, env, end + 1, depth, active_mask)
+                                        _ -> parse(bytes, rules, env, layer_tree, layer_stack, end + 1, depth, active_mask)
                                     }
                                 }
                             }
@@ -474,6 +600,7 @@ machine embedded(
     bytes: @[u8],
     rules: @mutable |buffer|::DynamicBuffer<Rule>,
     env: |media|::Environment,
+    layer_tree: @mutable |layers|::Tree,
     node: |tree|::Node,
     standards: bool8
 ) -> i32
@@ -486,7 +613,7 @@ machine embedded(
         !standards || node.name_end + 1 != node.stop -> 65,
         node.first == 0 -> 0,
         node.first >= nodes.length || node.first != node.last -> 65,
-        _ -> text_content(nodes[node.first], bytes, rules, env)
+        _ -> text_content(nodes[node.first], bytes, rules, env, layer_tree)
     };
     code
 }
@@ -516,14 +643,19 @@ machine external(
     row: Attachment,
     bytes: @[u8],
     rules: @mutable |buffer|::DynamicBuffer<Rule>,
-    env: |media|::Environment
+    env: |media|::Environment,
+    layer_tree: @mutable |layers|::Tree
 ) -> i32
     reaches |virtual_memory|::OsPageMemory
 {
-    transition {
-        row.start > row.stop || row.stop > bytes.length -> 65,
-        _ -> parse(@bytes[..row.stop], rules, env, row.start, 0, 1)
-    }
+    let code: i32 = match row.start > row.stop || row.stop > bytes.length {
+        true -> 65,
+        false -> {
+            mutable layer_stack: [u16; 9];
+            parse(@bytes[..row.stop], rules, env, layer_tree, @mutable layer_stack[..], row.start, 0, 1)
+        }
+    };
+    code
 }
 
 machine visit(
@@ -532,6 +664,7 @@ machine visit(
     bytes: @[u8],
     rules: @mutable |buffer|::DynamicBuffer<Rule>,
     env: |media|::Environment,
+    layer_tree: @mutable |layers|::Tree,
     pos: |traversal|::Position,
     standards: bool8,
     foreign: bool8,
@@ -551,12 +684,12 @@ machine visit(
             let mixed: bool8 = foreign || ((node.kind in |tree|::Kind::Element) && !(node.space in |tree|::Space::Html));
             let index: u64 = locate(linked, pos.index, 0);
             let status: i32 = match {
-                index >= linked.length -> embedded(nodes, bytes, rules, env, node, standards),
+                index >= linked.length -> embedded(nodes, bytes, rules, env, layer_tree, node, standards),
                 !standards -> 65,
-                _ -> external(linked[index], bytes, rules, env)
+                _ -> external(linked[index], bytes, rules, env, layer_tree)
             };
             match status == 0 {
-                true -> visit(linked, nodes, bytes, rules, env, next, standards, mixed, remaining - 1),
+                true -> visit(linked, nodes, bytes, rules, env, layer_tree, next, standards, mixed, remaining - 1),
                 false -> status
             }
         }
@@ -578,8 +711,18 @@ public machine collect_in_viewport(
     let code: i32 = match {
         nodes.length == 0 || rules.length != 0 -> 70,
         _ -> {
+            mutable layer_tree: |layers|::Tree;
             let pos: |traversal|::Position = |traversal|::document(nodes);
-            visit(linked, nodes, bytes, rules, env, pos, store.mode in |tree|::Mode::NoQuirks, false, nodes.length - 1)
+            let status: i32 = visit(linked, nodes, bytes, rules, env, @mutable layer_tree, pos, store.mode in |tree|::Mode::NoQuirks, false, nodes.length - 1);
+            match {
+                status != 0 -> status,
+                layer_tree.overflow -> 65,
+                _ -> {
+                    |layers|::assign_ranks(@mutable layer_tree);
+                    stamp_layer_ranks(|buffer|::as_mut_slice::<Rule>(rules), @layer_tree, 0);
+                    0
+                }
+            }
         }
     };
     code
@@ -863,7 +1006,9 @@ public machine apply(
                     };
                     match score >= 2 {
                         true -> {
-                            |declarations|::cascade(winners, rule.values, score - 2);
+                            let norm: u64 = |layers|::normal_priority(rule.layer_rank, score - 2);
+                            let imp: u64 = |layers|::important_priority(rule.layer_rank, score - 2);
+                            |declarations|::cascade_layered(winners, rule.values, norm, imp);
                         },
                         false -> {}
                     };
@@ -931,7 +1076,9 @@ public machine apply_tracking(
                         false -> {
                             let next_count: u64 = match score >= 2 {
                                 true -> {
-                                    |declarations|::cascade(winners, rule.values, score - 2);
+                                    let norm: u64 = |layers|::normal_priority(rule.layer_rank, score - 2);
+                                    let imp: u64 = |layers|::important_priority(rule.layer_rank, score - 2);
+                                    |declarations|::cascade_layered(winners, rule.values, norm, imp);
                                     match match_count < matches.length {
                                         true -> {
                                             matches[match_count] = Match { rule_index: rule_index, specificity: score - 2 };

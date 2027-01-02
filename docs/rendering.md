@@ -1254,14 +1254,25 @@ properties, `var()`, `!important`, `calc()`, gradients, and transforms),
 `not`, `and`, `or`, parenthesized grouping, nesting with `@media` up to depth
 8, and balanced-block skipping of non-matching `@supports` bodies so
 progressive-enhancement fallbacks do not fail on unsupported declarations inside
-inactive `@supports` blocks. Each property is selected by
-importance, inline priority, selector specificity and document order. Later
-sheets can style earlier elements. A quoted selector operand such as
+inactive `@supports` blocks, plus CSS Cascading and Inheritance Level 5
+`@layer` cascade layers (implemented in
+[layers.omg](../source/subsystems/css/layers.omg) with bounded 63-layer /
+1,024-byte name storage and nesting depth 8 shared with `@media`/`@supports`):
+statement pre-declarations (`@layer a, b;`), named, dot-separated sub-layer
+(`@layer a.b`), nested, re-opened, and anonymous (`@layer { ... }`) blocks
+across embedded and attached stylesheets, post-order sub-layer ranking (sub-layers
+precede their parent layer), `!important` layer reversal (earlier layers win
+over later layers and unlayered `!important`, while inline `!important` wins
+over all layers), and layered custom properties (`--*`). Inactive `@media` and
+`@supports` blocks do not register layers. Each property is selected by
+importance, inline priority, cascade layer rank, selector specificity and document
+order. Later sheets can style earlier elements. A quoted selector operand such as
 `[title="}"]` can contain braces and comment markers. Escaped braces inside a
 class or ID also leave the rule intact. String values in declarations remain
 unsupported. Unsupported selectors, other at-rules (`@import`,
 `@keyframes`, etc.), Level 4 `@supports` function forms (`selector(...)`,
-`font-tech(...)`, etc.), unknown media types or features, nesting, unsupported
+`font-tech(...)`, etc.), `revert-layer`, unknown media types or features, nesting,
+malformed `@layer` rules or layer capacity overflows, unsupported
 declarations in a sheet (including inside active `@supports` and non-matching
 `@media` blocks) and mixing rules with foreign elements give exit 65 before
 `style`, `boxes` or `png` writes any output.

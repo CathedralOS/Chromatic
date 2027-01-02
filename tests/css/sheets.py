@@ -389,10 +389,117 @@ class EmbeddedRules(unittest.TestCase):
         first_box = next(b for b in boxes(source) if b[0] == "div")
         self.assertEqual(first_box[4], 192)
 
+    def test_cascade_layers(self):
+        source = DOCTYPE + """
+            <style>
+              @layer base, theme, overrides;
+              @layer overrides { .a { color: green; height: 6px } }
+              @layer base { div#id1.a { color: red; height: 20px } }
+              @layer base { .b#id2 { color: red } }
+              .b { color: blue }
+              @layer base { .c { color: green !important } }
+              @layer overrides { div#id3.c { color: blue !important } }
+              div#id3.c { color: red !important }
+              @layer base { .d { color: red !important } }
+              @layer base { .e { color: green !important } }
+              @layer parent {
+                .f { color: green }
+                .g#id4 { color: red !important }
+                @layer child {
+                  .f#id4 { color: red }
+                  .g { color: green !important }
+                }
+              }
+              @layer alpha.sub;
+              @layer beta;
+              @layer alpha { .h#id5 { color: red } }
+              @layer beta { .h { color: green } }
+              @layer { .i#id6 { color: red } }
+              @layer{ .i { color: green } }
+              @media print { @layer latent { .j { color: red } } }
+              @supports (display: bogus) { @layer ghost { .k { color: red } } }
+              @layer mid { .j#id7 { color: blue } .k#id8 { color: blue } }
+              @layer latent { .j { color: green } }
+              @layer ghost { .k { color: green } }
+              @layer Camel { .l#id9 { color: red } }
+              @layer camel { .l { color: green } }
+              @layer initial { .m#id10 { color: red } }
+              @layer inherit { .m { color: green } }
+              @layer base { :root { --tok: red; --imp: green !important } }
+              @layer overrides { :root { --tok: green; --imp: blue !important } }
+              :root { --imp: red !important }
+              .n { color: var(--tok) }
+              .o { color: var(--imp) }
+            </style>
+            <style>
+              @layer overrides { .p { color: green } }
+              @layer base { .p#id11 { color: red } }
+              @layer p { @layer x, y; @layer y { .q { color: green } } @layer x { .q#id12 { color: red } } }
+            </style>
+            <div id=id1 class=a></div>
+            <div id=id2 class=b></div>
+            <div id=id3 class=c></div>
+            <div class=d style="color:green!important"></div>
+            <div class=e style="color:red"></div>
+            <div id=id4 class=f></div>
+            <div id=id4 class=g></div>
+            <div id=id5 class=h></div>
+            <div id=id6 class=i></div>
+            <div id=id7 class=j></div>
+            <div id=id8 class=k></div>
+            <div id=id9 class=l></div>
+            <div id=id10 class=m></div>
+            <div class=n></div>
+            <div class=o></div>
+            <div id=id11 class=p></div>
+            <div id=id12 class=q></div>"""
+        expected = [
+            row("div", "#008000ff"),  # .a: overrides > base despite #id1 specificity
+            row("div", "#0000ffff"),  # .b: unlayered > layered despite #id2 specificity
+            row("div", "#008000ff"),  # .c: base !important > overrides !important > unlayered !important
+            row("div", "#008000ff"),  # .d: inline !important > layer !important
+            row("div", "#008000ff"),  # .e: layer !important > inline normal
+            row("div", "#008000ff"),  # .f: parent > parent.child for normal
+            row("div", "#008000ff"),  # .g: parent.child !important > parent !important
+            row("div", "#008000ff"),  # .h: @layer alpha.sub creates alpha before beta, so beta > alpha
+            row("div", "#008000ff"),  # .i: second anonymous layer (including @layer{) > first
+            row("div", "#008000ff"),  # .j: inactive @media does not pre-register latent
+            row("div", "#008000ff"),  # .k: inactive @supports does not pre-register ghost
+            row("div", "#008000ff"),  # .l: case-sensitive layer names (Camel vs camel)
+            row("div", "#008000ff"),  # .m: CSS-wide keyword layer names (initial, inherit)
+            row("div", "#008000ff"),  # .n: custom property normal cascade across layers
+            row("div", "#008000ff"),  # .o: custom property !important reversal across layers
+            row("div", "#008000ff"),  # .p: multi-<style> shared layer order
+            row("div", "#008000ff"),  # .q: nested @layer statement inside parent layer
+        ]
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                self.assertEqual(styles(source, psi=psi)[-17:], expected)
+        first_box = next(b for b in boxes(source) if b[0] == "div")
+        self.assertEqual(first_box[4], 384)
+
     def test_unsupported_sheets_emit_nothing(self):
         invalid = [
             "div{", "div", "}div{color:red}", "div{width:25ch}", "div{color:prose}",
             "div{.red{color:red}}", "@import 'x';", "@keyframes k{}",
+            "@layer;",
+            "@layer ;",
+            "@layer a, b { div { color: red } }",
+            "@layer a . b { div { color: red } }",
+            "@layer .bad { div { color: red } }",
+            "@layer bad. { div { color: red } }",
+            "@layer a..b { div { color: red } }",
+            "@layer , a;",
+            "@layer a, ;",
+            "@layer a,,b;",
+            "@layer 123 { div { color: red } }",
+            "@layer -1 { div { color: red } }",
+            "@layer a { div { color: red }",
+            "@layer a",
+            "@layer a { div { width: 25ch } }",
+            "@media print { @layer a, b { div { color: red } } }",
+            "@layer " + ",".join(f"l{i}" for i in range(64)) + ";",
+            "@layer a{" * 9 + "div{color:red}" + "}" * 9,
             "@supports {div{color:red}}",
             "@supports (){div{color:red}}",
             "@supports (display){div{color:red}}",

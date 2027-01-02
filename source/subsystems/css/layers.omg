@@ -1,0 +1,549 @@
+use subsystems/css/syntax.omg;
+
+// Pure, bounded CSS Cascading and Inheritance Level 5 `@layer` registry and
+// cascade-priority encoder.
+//
+// Layers form a rooted tree: node 0 is the implicit unlayered root and nodes
+// 1..MAX_LAYERS-1 are named or anonymous cascade layers. Sub-layers precede
+// their parent layer in cascade order, and sibling layers follow their first
+// declaration order (post-order traversal of the layer tree).
+//
+// Priority encoding packs `(layer_bucket, specificity24)` into a single `u64`
+// so normal declarations sort `inline > unlayered > later layer > earlier layer`
+// while `!important` declarations sort `inline > earlier layer > later layer > unlayered`,
+// with 24-bit specificity breaking ties within each layer and `>=` breaking
+// equal-specificity ties in source order.
+
+public const MAX_LAYERS: u64 = 64;
+const MAX_LAYER_NAME_BYTES: u64 = 1024;
+const MAX_LAYER_DFS_STEPS: u64 = 256;
+
+public const UNLAYERED_RANK: u16 = 65535;
+public const SPEC_SHIFT: u64 = 16777216;
+public const SPEC_MASK: u64 = 16777215;
+public const INLINE_PRIORITY: u64 = 65537 * 16777216;
+
+data LayerNode [copy] {
+    parent: u16;
+    first_child: u16;
+    last_child: u16;
+    next_sibling: u16;
+    name_start: u16;
+    name_len: u16;
+    rank: u16;
+}
+
+public data Tree {
+    nodes: [LayerNode; 64];
+    count: u64;
+    names: [u8; 1024];
+    name_used: u64;
+    overflow: bool8;
+}
+
+public data BlockResult [copy] {
+    ok: bool8;
+    layer_id: u16;
+}
+
+public machine normal_priority(
+    layer_rank: u16,
+    specificity: u64
+) -> u64
+    reaches none
+{
+    let spec24: u64 = specificity & SPEC_MASK;
+    let bucket: u64 = match layer_rank == UNLAYERED_RANK {
+        true -> 65536,
+        false -> (layer_rank as u64) + 1
+    };
+    bucket * SPEC_SHIFT + spec24
+}
+
+public machine important_priority(
+    layer_rank: u16,
+    specificity: u64
+) -> u64
+    reaches none
+{
+    let spec24: u64 = specificity & SPEC_MASK;
+    let bucket: u64 = match layer_rank == UNLAYERED_RANK {
+        true -> 1,
+        false -> 65536 - (layer_rank as u64)
+    };
+    bucket * SPEC_SHIFT + spec24
+}
+
+machine is_ident_start(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95 || byte >= 128
+}
+
+machine is_ident_char(
+    byte: u8
+) -> bool8
+    reaches none
+{
+    is_ident_start(byte) || (byte >= 48 && byte <= 57) || byte == 45
+}
+
+machine scan_ident_tail(
+    bytes: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= bytes.length
+    ensures cursor <= result, result <= bytes.length
+    terminates by bytes.length - cursor
+    reaches none
+{
+    let stop: bool8 = cursor == bytes.length || !is_ident_char(bytes[cursor]);
+    transition stop {
+        true -> cursor,
+        false -> scan_ident_tail(bytes, cursor + 1)
+    }
+}
+
+// Match one CSS <ident> segment starting at `start` (ASCII + raw UTF-8 non-ASCII,
+// rejecting CSS escapes and invalid leading hyphen-digit sequences).
+// Returns the exclusive end offset (> start) on success, or start on failure.
+machine scan_ident(
+    bytes: @[u8],
+    start: u64
+) -> u64
+    requires start <= bytes.length
+    ensures start <= result, result <= bytes.length
+    reaches none
+{
+    let end: u64 = match {
+        start >= bytes.length -> start,
+        is_ident_start(bytes[start]) -> scan_ident_tail(bytes, start + 1),
+        bytes[start] == 45 && bytes.length - start >= 2 && (is_ident_start(bytes[start + 1]) || bytes[start + 1] == 45) -> scan_ident_tail(bytes, start + 2),
+        _ -> start
+    };
+    end
+}
+
+// Validate a single <layer-name> = <ident> [ '.' <ident> ]* with no internal whitespace.
+machine validate_layer_name_at(
+    bytes: @[u8],
+    cursor: u64
+) -> bool8
+    requires cursor <= bytes.length
+    terminates by bytes.length - cursor
+    reaches none
+{
+    let ident_end: u64 = scan_ident(bytes, cursor);
+    transition {
+        ident_end <= cursor -> false,
+        ident_end == bytes.length -> true,
+        bytes[ident_end] == 46 && ident_end + 1 < bytes.length -> validate_layer_name_at(bytes, ident_end + 1),
+        _ -> false
+    }
+}
+
+machine ensure_init(
+    tree: @mutable Tree
+)
+    reaches none
+{
+    match tree.count == 0 {
+        true -> {
+            tree.nodes[0] = LayerNode {
+                parent: 0,
+                first_child: 0,
+                last_child: 0,
+                next_sibling: 0,
+                name_start: 0,
+                name_len: 0,
+                rank: UNLAYERED_RANK
+            };
+            tree.count = 1;
+        },
+        false -> {}
+    };
+}
+
+machine bytes_equal_at(
+    arena: @[u8],
+    offset: u64,
+    target: @[u8],
+    pos: u64
+) -> bool8
+    requires offset <= arena.length, target.length <= arena.length - offset, pos <= target.length
+    terminates by target.length - pos
+    reaches none
+{
+    transition {
+        pos == target.length -> true,
+        arena[offset + pos] != target [pos] -> false,
+        _ -> bytes_equal_at(arena, offset, target, pos + 1)
+    }
+}
+
+machine find_child_loop(
+    tree: @Tree,
+    child: u16,
+    seg: @[u8],
+    remaining: u64
+) -> u16
+    terminates by remaining
+    reaches none
+{
+    let in_bounds: bool8 = child != 0 && remaining != 0 && (child as u64) < tree.count && (child as u64) < tree.nodes.length;
+    let matches: bool8 = match in_bounds {
+        false -> false,
+        true -> {
+            let node: LayerNode = tree.nodes[child as u64];
+            let nstart: u64 = node.name_start as u64;
+            let nlen: u64 = node.name_len as u64;
+            nlen > 0 && nlen == seg.length && nstart <= tree.names.length && nlen <= tree.names.length - nstart && bytes_equal_at(
+                @tree.names[..],
+                nstart,
+                seg,
+                0
+            )
+        }
+    };
+    let next_sib: u16 = match in_bounds {
+        true -> tree.nodes[child as u64].next_sibling,
+        false -> 0
+    };
+    transition {
+        !in_bounds -> 0,
+        matches -> child,
+        _ -> find_child_loop(tree, next_sib, seg, remaining - 1)
+    }
+}
+
+machine copy_name_bytes(
+    src: @[u8],
+    dst: @mutable [u8],
+    dst_offset: u64,
+    pos: u64
+)
+    requires dst_offset <= dst.length, src.length <= dst.length - dst_offset, pos <= src.length
+    terminates by src.length - pos
+    reaches none
+{
+    match pos < src.length {
+        true -> {
+            dst[dst_offset + pos] = src[pos];
+        },
+        false -> {}
+    };
+    transition pos < src.length {
+        true -> copy_name_bytes(src, dst, dst_offset, pos + 1),
+        false -> {}
+    }
+}
+
+machine add_node(
+    tree: @mutable Tree,
+    parent: u16,
+    seg: @[u8],
+    anonymous: bool8
+) -> u16
+    reaches none
+{
+    ensure_init(tree);
+    let node_id: u16 = match {
+        tree.count >= MAX_LAYERS -> {
+            tree.overflow = true;
+            0
+        },
+        (parent as u64) >= tree.count -> {
+            tree.overflow = true;
+            0
+        },
+        tree.name_used > MAX_LAYER_NAME_BYTES -> {
+            tree.overflow = true;
+            0
+        },
+        !anonymous && (seg.length == 0 || seg.length > MAX_LAYER_NAME_BYTES - tree.name_used) -> {
+            tree.overflow = true;
+            0
+        },
+        _ -> {
+            let slot: u64 = tree.count;
+            let nstart: u64 = tree.name_used;
+            let nlen: u64 = match anonymous {
+                true -> 0,
+                false -> seg.length
+            };
+            match !anonymous {
+                true -> {
+                    copy_name_bytes(seg, @mutable tree.names[..], nstart, 0);
+                    tree.name_used = nstart + nlen;
+                },
+                false -> {}
+            };
+            tree.nodes[slot] = LayerNode {
+                parent: parent,
+                first_child: 0,
+                last_child: 0,
+                next_sibling: 0,
+                name_start: nstart as u16,
+                name_len: nlen as u16,
+                rank: UNLAYERED_RANK
+            };
+            let new_id: u16 = slot as u16;
+            let prev_last: u16 = tree.nodes[parent as u64].last_child;
+            match prev_last == 0 {
+                true -> {
+                    tree.nodes[parent as u64].first_child = new_id;
+                    tree.nodes[parent as u64].last_child = new_id;
+                },
+                false -> {
+                    match (prev_last as u64) < tree.nodes.length {
+                        true -> {
+                            tree.nodes[prev_last as u64].next_sibling = new_id;
+                        },
+                        false -> {}
+                    };
+                    tree.nodes[parent as u64].last_child = new_id;
+                }
+            };
+            tree.count = slot + 1;
+            new_id
+        }
+    };
+    node_id
+}
+
+machine intern_segments(
+    tree: @mutable Tree,
+    current: u16,
+    path: @[u8],
+    cursor: u64
+) -> u16
+    requires cursor <= path.length
+    terminates by path.length - cursor
+    reaches none
+{
+    ensure_init(tree);
+    let ident_end: u64 = scan_ident(path, cursor);
+    let valid_step: bool8 = ident_end > cursor && (current as u64) < tree.count && (current as u64) < tree.nodes.length;
+    let child: u16 = match valid_step {
+        false -> 0,
+        true -> {
+            let seg: @[u8] = @path[cursor..ident_end];
+            let existing: u16 = find_child_loop(tree, tree.nodes[current as u64].first_child, seg, MAX_LAYERS);
+            match existing != 0 {
+                true -> existing,
+                false -> add_node(tree, current, seg, false)
+            }
+        }
+    };
+    transition {
+        child == 0 -> 0,
+        ident_end == path.length -> child,
+        path[ident_end] == 46 && ident_end + 1 < path.length -> intern_segments(tree, child, path, ident_end + 1),
+        _ -> 0
+    }
+}
+
+// Scan `<ident> [ '.' <ident> ]*` starting at `cursor`. Returns `start_fallback` on malformed syntax.
+machine scan_layer_name_end_loop(
+    bytes: @[u8],
+    cursor: u64,
+    start_fallback: u64
+) -> u64
+    requires start_fallback <= cursor, cursor <= bytes.length
+    ensures start_fallback <= result, result <= bytes.length
+    terminates by bytes.length - cursor
+    reaches none
+{
+    let ident_end: u64 = scan_ident(bytes, cursor);
+    let has_dot: bool8 = ident_end > cursor && ident_end < bytes.length && bytes[ident_end] == 46;
+    transition {
+        ident_end <= cursor -> start_fallback,
+        has_dot -> scan_layer_name_end_loop(bytes, ident_end + 1, start_fallback),
+        _ -> ident_end
+    }
+}
+
+machine scan_layer_name_end(
+    bytes: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= bytes.length
+    ensures cursor <= result, result <= bytes.length
+    reaches none
+{
+    scan_layer_name_end_loop(bytes, cursor, cursor)
+}
+
+machine parse_statement_list(
+    tree: @mutable Tree,
+    base_layer: u16,
+    prelude: @[u8],
+    cursor: u64,
+    active: bool8
+) -> bool8
+    requires cursor <= prelude.length
+    terminates by prelude.length - cursor
+    reaches none
+{
+    let start: u64 = |syntax|::skip(prelude, cursor);
+    let name_end: u64 = match start < prelude.length {
+        true -> scan_layer_name_end(prelude, start),
+        false -> start
+    };
+    let name_ok: bool8 = start < prelude.length && name_end > start && validate_layer_name_at(@prelude[start..name_end], 0);
+    let reg_ok: bool8 = match name_ok {
+        false -> false,
+        true ->
+            match active {
+                false -> true,
+                true -> intern_segments(tree, base_layer, @prelude[start..name_end], 0) != 0
+            }
+    };
+    let after: u64 = match reg_ok {
+        true -> |syntax|::skip(prelude, name_end),
+        false -> prelude.length
+    };
+    transition {
+        !reg_ok -> false,
+        after == prelude.length -> true,
+        prelude[after] == 44 -> parse_statement_list(tree, base_layer, prelude, after + 1, active),
+        _ -> false
+    }
+}
+
+// Parse and (when `active`) register a `@layer <name> [, <name>]*;` statement prelude.
+public machine register_statement(
+    tree: @mutable Tree,
+    base_layer: u16,
+    prelude: @[u8],
+    active: bool8
+) -> bool8
+    reaches none
+{
+    ensure_init(tree);
+    parse_statement_list(tree, base_layer, prelude, 0, active)
+}
+
+// Parse and (when `active`) register a `@layer [<name>] { ... }` block prelude.
+public machine register_block(
+    tree: @mutable Tree,
+    base_layer: u16,
+    prelude: @[u8],
+    active: bool8
+) -> BlockResult
+    reaches none
+{
+    ensure_init(tree);
+    let start: u64 = |syntax|::skip(prelude, 0);
+    let result: BlockResult = match start == prelude.length {
+        true ->
+            match active {
+                false -> BlockResult { ok: true, layer_id: base_layer },
+                true -> {
+                    let anon: u16 = add_node(tree, base_layer, "", true);
+                    BlockResult { ok: anon != 0, layer_id: anon }
+                }
+            },
+        false -> {
+            let name_end: u64 = scan_layer_name_end(prelude, start);
+            let after: u64 = |syntax|::skip(prelude, name_end);
+            match name_end <= start || after != prelude.length || !validate_layer_name_at(@prelude[start..name_end], 0) {
+                true -> BlockResult { ok: false, layer_id: 0 },
+                false ->
+                    match active {
+                        false -> BlockResult { ok: true, layer_id: base_layer },
+                        true -> {
+                            let id: u16 = intern_segments(tree, base_layer, @prelude[start..name_end], 0);
+                            BlockResult { ok: id != 0, layer_id: id }
+                        }
+                    }
+            }
+        }
+    };
+    result
+}
+
+// Iterative post-order DFS assigning dense cascade ranks 0..N-1 to all declared layers.
+machine dfs_assign(
+    tree: @mutable Tree,
+    stack: @mutable [u16],
+    next_child: @mutable [u16],
+    depth: u64,
+    next_rank: u16,
+    steps: u64
+)
+    requires stack.length == MAX_LAYERS, next_child.length == MAX_LAYERS, depth <= MAX_LAYERS
+    terminates by steps
+    reaches none
+{
+    let active: bool8 = steps > 0 && depth > 0;
+    let top_idx: u64 = match active {
+        true -> depth - 1,
+        false -> 0
+    };
+    let node_id: u16 = match active {
+        true -> stack[top_idx],
+        false -> 0
+    };
+    let child: u16 = match active {
+        true -> next_child[top_idx],
+        false -> 0
+    };
+    let descend: bool8 = active && child != 0 && (child as u64) < tree.count && (child as u64) < tree.nodes.length && depth < MAX_LAYERS;
+    let updated_rank: u16 = match {
+        !active -> next_rank,
+        descend -> {
+            next_child[top_idx] = tree.nodes[child as u64].next_sibling;
+            stack[depth] = child;
+            next_child[depth] = tree.nodes[child as u64].first_child;
+            next_rank
+        },
+        node_id != 0 && (node_id as u64) < tree.count && (node_id as u64) < tree.nodes.length && next_rank < UNLAYERED_RANK -> {
+            tree.nodes[node_id as u64].rank = next_rank;
+            next_rank + 1
+        },
+        _ -> next_rank
+    };
+    let next_depth: u64 = match {
+        !active -> 0,
+        descend -> depth + 1,
+        _ -> top_idx
+    };
+    transition active {
+        false -> {},
+        true -> dfs_assign(tree, stack, next_child, next_depth, updated_rank, steps - 1)
+    }
+}
+
+public machine assign_ranks(
+    tree: @mutable Tree
+)
+    reaches none
+{
+    ensure_init(tree);
+    match tree.count <= 1 {
+        true -> {},
+        false -> {
+            mutable stack: [u16; 64];
+            mutable next_child: [u16; 64];
+            stack[0] = 0;
+            next_child[0] = tree.nodes[0].first_child;
+            dfs_assign(tree, @mutable stack[..], @mutable next_child[..], 1, 0, MAX_LAYER_DFS_STEPS);
+        }
+    };
+}
+
+public machine rank_of(
+    tree: @Tree,
+    layer_id: u16
+) -> u16
+    reaches none
+{
+    transition {
+        layer_id == 0 -> UNLAYERED_RANK,
+        (layer_id as u64) < tree.count && (layer_id as u64) < tree.nodes.length -> tree.nodes[layer_id as u64].rank,
+        _ -> UNLAYERED_RANK
+    }
+}
