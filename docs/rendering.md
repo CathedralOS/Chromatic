@@ -437,13 +437,13 @@ negative amounts or blur radii, percentages in `blur()` or `drop-shadow()`,
 `inset` or 4th spread-radius lengths in `drop-shadow()`, unitless non-zero
 `hue-rotate()` angles, chains exceeding 8 filter functions, and non-unit scaled
 transforms with `filter` fail closed with exit 65. CSS Compositing and Blending
-Level 1 `mix-blend-mode` (all 16 `<blend-mode>` values: `normal`, `multiply`,
-`screen`, `overlay`, `darken`, `lighten`, `color-dodge`, `color-burn`,
-`hard-light`, `soft-light`, `difference`, `exclusion`, `hue`, `saturation`,
-`color`, `luminosity`, plus `inherit`, `initial`, `unset`, `!important`, `var()`,
-and `@supports`) and `isolation` (`auto`, `isolate`, `inherit`, `initial`,
-`unset`, `!important`, `var()`, and `@supports`) are supported across
-declarations ([declarations.omg](../source/subsystems/css/declarations.omg)),
+Level 1 `mix-blend-mode`, `background-blend-mode` (all 16 `<blend-mode>` values:
+`normal`, `multiply`, `screen`, `overlay`, `darken`, `lighten`, `color-dodge`,
+`color-burn`, `hard-light`, `soft-light`, `difference`, `exclusion`, `hue`,
+`saturation`, `color`, `luminosity`, plus `inherit`, `initial`, `unset`,
+`!important`, `var()`, and `@supports`), and `isolation` (`auto`, `isolate`,
+`inherit`, `initial`, `unset`, `!important`, `var()`, and `@supports`) are
+supported across declarations ([declarations.omg](../source/subsystems/css/declarations.omg)),
 stacking-context paint order ([paint_order.omg](../source/subsystems/graphics/paint_order.omg)),
 and single-pass dual-backdrop premultiplied-RGBA compositing
 ([blend_paint.omg](../source/subsystems/graphics/blend_paint.omg),
@@ -452,8 +452,14 @@ and single-pass dual-backdrop premultiplied-RGBA compositing
 Latin rasterizers. Any non-`normal` `mix-blend-mode` or `isolation: isolate`
 establishes a stacking context and isolated backdrop group (all stacking contexts
 with blended participants isolate their backdrop up to layer depth 8), composing
-with `filter`, `clip-path`, and `opacity`. Unknown or Level 2 blend modes (such
-as `plus-lighter`) and invalid `isolation` keywords fail closed with exit 65.
+with `filter`, `clip-path`, and `opacity`. `background-blend-mode` blends the
+single `background-image` layer against the element's `background-color` inside
+an isolated background group (never blending against content behind the element,
+including across `border-radius`, `background-clip`, and root/`body` canvas
+propagation), is not reset by the `background` shorthand, and composes with
+`mix-blend-mode`, `opacity`, `filter`, and `clip-path`. Unknown or Level 2 blend
+modes (such as `plus-lighter`), comma-separated multi-layer `background-blend-mode`
+lists, and invalid `isolation` keywords fail closed with exit 65.
 CSS Filter Effects Level 2 `backdrop-filter` (`none`, `inherit`, `initial`,
 `unset`, `!important`, `var()`, `@supports`, and chains of up to 8 filter
 functions from `blur()`, `brightness()`, `contrast()`, `drop-shadow()`,
