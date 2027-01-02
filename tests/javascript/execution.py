@@ -3399,13 +3399,34 @@ def controls():
     yield "var e = new SuppressedError(1, 2, 'm', { cause: 99 }); 'cause' in e", "false"
     yield "Symbol.keyFor(Symbol.dispose)", "undefined"
     yield "Symbol.keyFor(Symbol.asyncDispose)", "undefined"
-    for source, offset in [
-        ("{ using x = null; }", 8),
-        ("async function f() { await using x = null; } f();", 33),
-        ("for (using x of [1]) {}", 11),
-        ("async function f() { for (await using x of [1]) {} } f();", 38),
+    # ES2025 Explicit Resource Management runtime: using / await using LIFO disposal & SuppressedError chaining
+    for source, text in [
+        ("let log = []; { using a = { [Symbol.dispose]() { log.push('a'); } }; using b = { [Symbol.dispose]() { log.push('b'); } }; log.push('body'); } log.join(',')", "body,b,a"),
+        ("let log = []; { using a = null; using b = undefined; using c = { [Symbol.dispose]() { log.push('c'); } }; log.push(String(a) + ':' + String(b)); } log.join(',')", "null:undefined,c"),
+        ("let err = ''; try { { using x = 42; } } catch (e) { err = e.name; } err", "TypeError"),
+        ("let err = ''; try { { using x = {}; } } catch (e) { err = e.name; } err", "TypeError"),
+        ("let err = ''; try { { using x = { [Symbol.dispose]: 123 }; } } catch (e) { err = e.name; } err", "TypeError"),
+        ("let log = []; { using x = { tag: 'g', get [Symbol.dispose]() { log.push('get'); return function() { log.push('call:' + this.tag); }; } }; log.push('body'); } log.join(',')", "get,body,call:g"),
+        ("let res = ''; try { { using a = { [Symbol.dispose]() { throw new RangeError('dispA'); } }; throw new TypeError('body'); } } catch (e) { res = e.name + '|' + e.error.message + '|' + e.suppressed.message + '|' + (e instanceof SuppressedError); } res", "SuppressedError|dispA|body|true"),
+        ("let res = ''; try { { using a = { [Symbol.dispose]() { throw 'eA'; } }; using b = { [Symbol.dispose]() { throw 'eB'; } }; throw 'body'; } } catch (e) { res = e.error + '|' + e.suppressed.error + '|' + e.suppressed.suppressed; } res", "eA|eB|body"),
+        ("let res = ''; try { { using a = { [Symbol.dispose]() { throw new RangeError('only'); } }; } } catch (e) { res = e.name + ':' + e.message; } res", "RangeError:only"),
+        ("let log = []; function f() { using a = { [Symbol.dispose]() { log.push('a'); } }; { using b = { [Symbol.dispose]() { log.push('b'); } }; log.push('ret'); return 7; } } f() + ':' + log.join(',')", "7:ret,b,a"),
+        ("let log = []; outer: { using a = { [Symbol.dispose]() { log.push('a'); } }; { using b = { [Symbol.dispose]() { log.push('b'); } }; log.push('in'); break outer; } } log.join(',')", "in,b,a"),
+        ("let log = []; try { using a = { [Symbol.dispose]() { log.push('disp'); } }; log.push('try'); } finally { log.push('finally'); } log.join(',')", "try,disp,finally"),
+        ("let log = []; let items = [{ id: 1, [Symbol.dispose]() { log.push('d1'); } }, { id: 2, [Symbol.dispose]() { log.push('d2'); } }]; for (using x of items) { log.push('v' + x.id); } log.join(',')", "v1,d1,v2,d2"),
+        ("let log = []; let items = [{ id: 1, [Symbol.dispose]() { log.push('d1'); } }, { id: 2, [Symbol.dispose]() { log.push('d2'); } }]; for (using x of items) { log.push('v' + x.id); break; } log.join(',')", "v1,d1"),
+        ("let log = []; for (using a = { [Symbol.dispose]() { log.push('a'); } }, b = { [Symbol.dispose]() { log.push('b'); } }; log.length < 1; ) { log.push('body'); } log.join(',')", "body,b,a"),
+        ("let disposed = false; let r = { [Symbol.dispose]() { disposed = true; } }; function fail() { throw new Error('boom'); } let msg = ''; try { using a = r, b = fail(); } catch (e) { msg = e.message; } msg + '|' + disposed", "boom|true"),
+        ("let log = []; function* g() { using a = { [Symbol.dispose]() { log.push('dispA'); } }; log.push('before'); yield 1; log.push('after'); } let it = g(); let r1 = it.next().value; let r2 = it.return(99).value; r1 + '|' + r2 + '|' + log.join(',')", "1|99|before,dispA"),
+        ("let log = []; async function f() { await using a = { async [Symbol.asyncDispose]() { await Promise.resolve(); log.push('a'); } }; await using b = { [Symbol.dispose]() { log.push('b-sync'); } }; log.push('body'); return 'ok'; } f().then(v => v + ':' + log.join(','))", "ok:body,b-sync,a"),
+        ("let log = []; async function f() { { await using x = null; log.push('in'); } log.push('after'); } Promise.resolve().then(() => log.push('tick')); f().then(() => log.join(','))", "in,tick,after"),
+        ("async function f() { await using a = { async [Symbol.asyncDispose]() { throw 'asyncErr'; } }; throw 'bodyErr'; } f().catch(e => (e instanceof SuppressedError) + '|' + e.error + '|' + e.suppressed)", "true|asyncErr|bodyErr"),
+        ("let log = []; async function f() { let iter = { i: 0, [Symbol.asyncIterator]() { return this; }, async next() { this.i += 1; if (this.i > 2) return { done: true }; let id = this.i; return { done: false, value: { id, async [Symbol.asyncDispose]() { log.push('disp' + id); } } }; }, async return() { log.push('iterReturn'); return { done: true }; } }; for await (await using x of iter) { log.push('body' + x.id); break; } return log.join(','); } f()", "body1,disp1,iterReturn"),
     ]:
-        yield source, ["unsupported", offset]
+        yield source, "s:" + text.encode("utf-16be").hex()
+    yield "{ using x = null; }", "undefined"
+    yield "async function f() { await using x = null; } f();", "undefined"
+    yield "async function f() { try { for (await using x of [1]) {} } catch (e) { return e.name; } } f();", "s:" + "TypeError".encode("utf-16be").hex()
 
 
 def summarize(cases, results, total):
