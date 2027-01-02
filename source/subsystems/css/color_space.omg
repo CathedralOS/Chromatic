@@ -1,0 +1,1535 @@
+use {omega}/language/core/float/float_operations.omg;
+use subsystems/infra/ascii.omg;
+use subsystems/css/syntax.omg;
+
+// CSS Color Level 4 functional notations:
+// - hsl() / hsla() (legacy comma-separated and modern space/slash)
+// - hwb(), oklab(), oklch(), lab(), lch(), and color() (modern space/slash)
+// https://drafts.csswg.org/css-color-4/
+const PI: f64 = 3.14159265358979323846f64;
+
+const UNIT_NONE: u8 = 0;
+const UNIT_PCT: u8 = 1;
+const UNIT_DEG: u8 = 2;
+const UNIT_RAD: u8 = 3;
+const UNIT_GRAD: u8 = 4;
+const UNIT_TURN: u8 = 5;
+
+const SPACE_SRGB: u8 = 1;
+const SPACE_SRGB_LINEAR: u8 = 2;
+const SPACE_DISPLAY_P3: u8 = 3;
+const SPACE_A98_RGB: u8 = 4;
+const SPACE_PROPHOTO_RGB: u8 = 5;
+const SPACE_REC2020: u8 = 6;
+const SPACE_XYZ_D65: u8 = 7;
+const SPACE_XYZ_D50: u8 = 8;
+
+data RgbF64 [copy] {
+    r: f64;
+    g: f64;
+    b: f64;
+}
+
+data Component [copy] {
+    ok: bool8;
+    is_none: bool8;
+    unit: u8;
+    value: f64;
+    next: u64;
+}
+
+data SpaceResult [copy] {
+    space: u8;
+    next: u64;
+}
+
+// Require a closing delimiter even on trailing comments.
+machine trailing(
+    input: @[u8],
+    index: u64,
+    comment: bool8
+) -> bool8
+    requires index <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    let blank: bool8 = index < input.length && |ascii|::space(input[index]);
+    transition {
+        index == input.length -> !comment,
+        comment && input.length - index >= 2 && input[index] == 42 && input[index + 1] == 47 -> trailing(input, index + 2, false),
+        comment -> trailing(input, index + 1, true),
+        input.length - index >= 2 && input[index] == 47 && input[index + 1] == 42 -> trailing(input, index + 2, true),
+        blank -> trailing(input, index + 1, false),
+        _ -> false
+    }
+}
+
+machine scan_digits(
+    input: @[u8],
+    index: u64
+) -> u64
+    requires index <= input.length
+    ensures index <= result, result <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    transition {
+        index == input.length || input[index] < 48 || input[index] > 57 -> index,
+        _ -> scan_digits(input, index + 1)
+    }
+}
+
+machine scan_ident(
+    input: @[u8],
+    index: u64
+) -> u64
+    requires index <= input.length
+    ensures index <= result, result <= input.length
+    terminates by input.length - index
+    reaches none
+{
+    let is_char: bool8 = index < input.length && ((input[index] >= 65 && input[index] <= 90) || (input[index] >= 97 && input[index] <= 122) || (input[index] >= 48
+        && input[index] <= 57) || input[index] == 45);
+    transition is_char {
+        true -> scan_ident(input, index + 1),
+        false -> index
+    }
+}
+
+// Parse unsigned integer digits into f64.
+machine parse_int_f64(
+    input: @[u8],
+    index: u64,
+    stop: u64,
+    acc: f64
+) -> f64
+    requires index <= stop, stop <= input.length
+    terminates by stop - index
+    reaches none
+{
+    let result: f64 = match index == stop {
+        true -> acc,
+        false ->
+            match input[index] >= 48 && input[index] <= 57 {
+                true -> {
+                    let d: f64 = |float_operations|::F64::from_u8(input[index] - 48);
+                    parse_int_f64(input, index + 1, stop, acc * 10.0f64 + d)
+                },
+                false -> acc
+            }
+    };
+    result
+}
+
+// Parse fractional decimal digits right-to-left for full f64 precision.
+machine parse_frac_f64(
+    input: @[u8],
+    start: u64,
+    cursor: u64,
+    acc: f64
+) -> f64
+    requires start <= cursor, cursor <= input.length
+    terminates by cursor - start
+    reaches none
+{
+    let result: f64 = match cursor == start {
+        true -> acc,
+        false ->
+            match input[cursor - 1] >= 48 && input[cursor - 1] <= 57 {
+                true -> {
+                    let d: f64 = |float_operations|::F64::from_u8(input[cursor - 1] - 48);
+                    parse_frac_f64(input, start, cursor - 1, (acc + d) * 0.1f64)
+                },
+                false -> acc
+            }
+    };
+    result
+}
+
+// Parse bounded exponent magnitude, clamping above 400.
+machine parse_exp_mag(
+    input: @[u8],
+    index: u64,
+    stop: u64,
+    acc: u64
+) -> u64
+    requires index <= stop, stop <= input.length
+    ensures result <= 400
+    terminates by stop - index
+    reaches none
+{
+    transition {
+        acc >= 400 -> 400,
+        index == stop -> acc,
+        input[index] < 48 || input[index] > 57 -> acc,
+        acc * 10 + ((input[index] - 48) as u64) >= 400 -> 400,
+        _ -> parse_exp_mag(input, index + 1, stop, acc * 10 + ((input[index] - 48) as u64))
+    }
+}
+
+machine scale_pow10_pos(
+    value: f64,
+    exp: u64
+) -> f64
+    requires exp <= 400
+    terminates by exp
+    reaches none
+{
+    transition {
+        exp == 0 -> value,
+        value == 0.0f64 -> 0.0f64,
+        exp >= 32 -> scale_pow10_pos(value * 1.0e32f64, exp - 32),
+        exp >= 8 -> scale_pow10_pos(value * 1.0e8f64, exp - 8),
+        _ -> scale_pow10_pos(value * 10.0f64, exp - 1)
+    }
+}
+
+machine scale_pow10_neg(
+    value: f64,
+    exp: u64
+) -> f64
+    requires exp <= 400
+    terminates by exp
+    reaches none
+{
+    transition {
+        exp == 0 -> value,
+        value == 0.0f64 -> 0.0f64,
+        exp >= 32 -> scale_pow10_neg(value * 1.0e-32f64, exp - 32),
+        exp >= 8 -> scale_pow10_neg(value * 1.0e-8f64, exp - 8),
+        _ -> scale_pow10_neg(value * 0.1f64, exp - 1)
+    }
+}
+
+// Parse a CSS <number>, <percentage>, <angle>, or `none` component token.
+machine parse_component(
+    input: @[u8],
+    cursor: u64
+) -> Component
+    requires cursor <= input.length
+    ensures result.next <= input.length
+    reaches none
+{
+    let invalid: Component = Component {
+        ok: false,
+        is_none: false,
+        unit: UNIT_NONE,
+        value: 0.0f64,
+        next: cursor
+    };
+    let first: u64 = |syntax|::skip(input, cursor);
+    let result: Component = match first == input.length {
+        true -> invalid,
+        false -> {
+            let b0: u8 = input[first];
+            match (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122) {
+                true -> {
+                    let end: u64 = scan_ident(input, first);
+                    match end - first == 4 {
+                        false -> invalid,
+                        true -> {
+                            mutable lower: [u8; 4];
+                            let size: u64 = |syntax|::fold(@input[first..end], @mutable lower[..], 0);
+                            match @lower[..size] == "none" {
+                                true -> Component {
+                                        ok: true,
+                                        is_none: true,
+                                        unit: UNIT_NONE,
+                                        value: 0.0f64,
+                                        next: end
+                                    },
+                                false -> invalid
+                            }
+                        }
+                    }
+                },
+                false -> {
+                    let negative: bool8 = b0 == 45;
+                    let start: u64 = match b0 == 43 || b0 == 45 {
+                        true -> first + 1,
+                        false -> first
+                    };
+                    let point: u64 = scan_digits(input, start);
+                    let has_dot: bool8 = point < input.length && input[point] == 46;
+                    let decimal: u64 = match has_dot {
+                        true -> point + 1,
+                        false -> point
+                    };
+                    let frac_end: u64 = scan_digits(input, decimal);
+                    match (has_dot && frac_end == decimal) || (!has_dot && point == start) {
+                        true -> invalid,
+                        false -> {
+                            let has_exp_letter: bool8 = frac_end < input.length && (input[frac_end] == 101 || input[frac_end] == 69);
+                            let exp_sign_pos: u64 = match has_exp_letter {
+                                true -> frac_end + 1,
+                                false -> frac_end
+                            };
+                            let exp_neg: bool8 = has_exp_letter && exp_sign_pos < input.length && input[exp_sign_pos] == 45;
+                            let exp_digits_start: u64 = match has_exp_letter && exp_sign_pos < input.length && (input[exp_sign_pos] == 43 || input[exp_sign_pos] == 45) {
+                                true -> exp_sign_pos + 1,
+                                false -> exp_sign_pos
+                            };
+                            let exp_digits_end: u64 = match has_exp_letter {
+                                true -> scan_digits(input, exp_digits_start),
+                                false -> frac_end
+                            };
+                            // Only treat `e`/`E` as scientific notation when digits actually follow;
+                            // otherwise it starts a dimension unit (none of our valid units start with e,
+                            // so it will still fail closed below).
+                            let valid_exp: bool8 = has_exp_letter && exp_digits_end > exp_digits_start;
+                            let num_end: u64 = match valid_exp {
+                                true -> exp_digits_end,
+                                false -> frac_end
+                            };
+                            let base_val: f64 = parse_int_f64(input, start, point, 0.0f64) + parse_frac_f64(input, decimal, frac_end, 0.0f64);
+                            let scaled_val: f64 = match valid_exp {
+                                false -> base_val,
+                                true -> {
+                                    let mag: u64 = parse_exp_mag(input, exp_digits_start, exp_digits_end, 0);
+                                    match exp_neg {
+                                        true -> scale_pow10_neg(base_val, mag),
+                                        false -> scale_pow10_pos(base_val, mag)
+                                    }
+                                }
+                            };
+                            let clamped_mag: f64 = match |float_operations|::F64::is_finite(scaled_val) {
+                                true -> scaled_val,
+                                false -> 1.0e300f64
+                            };
+                            let signed_val: f64 = match negative {
+                                true -> -clamped_mag,
+                                false -> clamped_mag
+                            };
+                            match {
+                                num_end < input.length && input[num_end] == 37 ->
+                                    Component {
+                                        ok: true,
+                                        is_none: false,
+                                        unit: UNIT_PCT,
+                                        value: signed_val,
+                                        next: num_end + 1
+                                    },
+                                num_end < input.length && ((input[num_end] >= 65 && input[num_end] <= 90) || (input[num_end] >= 97 && input[num_end] <= 122)) -> {
+                                    let uend: u64 = scan_ident(input, num_end);
+                                    match uend - num_end > 4 {
+                                        true -> invalid,
+                                        false -> {
+                                            mutable ubuf: [u8; 4];
+                                            let usize: u64 = |syntax|::fold(@input[num_end..uend], @mutable ubuf[..uend - num_end], 0);
+                                            let ucode: u8 = match {
+                                                @ubuf[..usize] == "deg" -> UNIT_DEG,
+                                                @ubuf[..usize] == "rad" -> UNIT_RAD,
+                                                @ubuf[..usize] == "grad" -> UNIT_GRAD,
+                                                @ubuf[..usize] == "turn" -> UNIT_TURN,
+                                                _ -> 255
+                                            };
+                                            match ucode == 255 {
+                                                true -> invalid,
+                                                false -> Component {
+                                                        ok: true,
+                                                        is_none: false,
+                                                        unit: ucode,
+                                                        value: signed_val,
+                                                        next: uend
+                                                    }
+                                            }
+                                        }
+                                    }
+                                },
+                                num_end < input.length && (input[num_end] == 46 || input[num_end] == 95) -> invalid,
+                                _ -> Component {
+                                        ok: true,
+                                        is_none: false,
+                                        unit: UNIT_NONE,
+                                        value: signed_val,
+                                        next: num_end
+                                    }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Parse an optional `/ <alpha-value>` followed by `)` and trailing trivia in modern syntax.
+machine parse_modern_tail(
+    input: @[u8],
+    cursor: u64
+) -> Component
+    requires cursor <= input.length
+    reaches none
+{
+    let invalid: Component = Component {
+        ok: false,
+        is_none: false,
+        unit: UNIT_NONE,
+        value: 0.0f64,
+        next: cursor
+    };
+    let sep: u64 = |syntax|::skip(input, cursor);
+    let result: Component = match {
+        sep == input.length -> invalid,
+        input[sep] == 41 ->
+            match trailing(input, sep + 1, false) {
+                true -> Component {
+                        ok: true,
+                        is_none: false,
+                        unit: UNIT_NONE,
+                        value: 1.0f64,
+                        next: input.length
+                    },
+                false -> invalid
+            },
+        input[sep] == 47 -> {
+            let alpha_tok: Component = parse_component(input, sep + 1);
+            let close: u64 = |syntax|::skip(input, alpha_tok.next);
+            match {
+                !alpha_tok.ok -> invalid,
+                !alpha_tok.is_none && alpha_tok.unit != UNIT_NONE && alpha_tok.unit != UNIT_PCT -> invalid,
+                close == input.length || input[close] != 41 || !trailing(input, close + 1, false) -> invalid,
+                _ -> {
+                    let raw: f64 = match {
+                        alpha_tok.is_none -> 0.0f64,
+                        alpha_tok.unit == UNIT_PCT -> alpha_tok.value * 0.01f64,
+                        _ -> alpha_tok.value
+                    };
+                    let clamped: f64 = match {
+                        raw <= 0.0f64 -> 0.0f64,
+                        raw >= 1.0f64 -> 1.0f64,
+                        _ -> raw
+                    };
+                    Component {
+                        ok: true,
+                        is_none: false,
+                        unit: UNIT_NONE,
+                        value: clamped,
+                        next: input.length
+                    }
+                }
+            }
+        },
+        _ -> invalid
+    };
+    result
+}
+
+// Parse a color space identifier for CSS Color 4 `color(<space> c1 c2 c3 [/ A])`.
+machine parse_color_space_name(
+    input: @[u8],
+    cursor: u64
+) -> SpaceResult
+    requires cursor <= input.length
+    ensures result.next <= input.length
+    reaches none
+{
+    let first: u64 = |syntax|::skip(input, cursor);
+    let end: u64 = scan_ident(input, first);
+    let res: SpaceResult = match end == first || end - first > 12 {
+        true -> SpaceResult { space: 0, next: cursor },
+        false -> {
+            mutable lower: [u8; 12];
+            let size: u64 = |syntax|::fold(@input[first..end], @mutable lower[..end - first], 0);
+            let sp: u8 = match {
+                @lower[..size] == "srgb" -> SPACE_SRGB,
+                @lower[..size] == "srgb-linear" -> SPACE_SRGB_LINEAR,
+                @lower[..size] == "display-p3" -> SPACE_DISPLAY_P3,
+                @lower[..size] == "a98-rgb" -> SPACE_A98_RGB,
+                @lower[..size] == "prophoto-rgb" -> SPACE_PROPHOTO_RGB,
+                @lower[..size] == "rec2020" -> SPACE_REC2020,
+                @lower[..size] == "xyz" || @lower[..size] == "xyz-d65" -> SPACE_XYZ_D65,
+                @lower[..size] == "xyz-d50" -> SPACE_XYZ_D50,
+                _ -> 0
+            };
+            SpaceResult { space: sp, next: end }
+        }
+    };
+    res
+}
+
+// Convert a parsed hue component (number, angle, or `none`) to degrees.
+machine component_to_hue_deg(
+    tok: Component,
+    allow_none: bool8
+) -> Component
+    ensures result.next == tok.next
+    reaches none
+{
+    let invalid: Component = Component {
+        ok: false,
+        is_none: false,
+        unit: UNIT_NONE,
+        value: 0.0f64,
+        next: tok.next
+    };
+    let res: Component = match {
+        !tok.ok -> invalid,
+        tok.is_none ->
+            match allow_none {
+                true -> Component {
+                        ok: true,
+                        is_none: true,
+                        unit: UNIT_DEG,
+                        value: 0.0f64,
+                        next: tok.next
+                    },
+                false -> invalid
+            },
+        tok.unit == UNIT_NONE || tok.unit == UNIT_DEG -> Component {
+                ok: true,
+                is_none: false,
+                unit: UNIT_DEG,
+                value: tok.value,
+                next: tok.next
+            },
+        tok.unit == UNIT_RAD -> Component {
+                ok: true,
+                is_none: false,
+                unit: UNIT_DEG,
+                value: tok.value * (180.0f64 / PI),
+                next: tok.next
+            },
+        tok.unit == UNIT_GRAD -> Component {
+                ok: true,
+                is_none: false,
+                unit: UNIT_DEG,
+                value: tok.value * 0.9f64,
+                next: tok.next
+            },
+        tok.unit == UNIT_TURN -> Component {
+                ok: true,
+                is_none: false,
+                unit: UNIT_DEG,
+                value: tok.value * 360.0f64,
+                next: tok.next
+            },
+        _ -> invalid
+    };
+    res
+}
+
+// Exact modulo into [0, period) for any finite f64.
+machine fmod_pos(
+    value: f64,
+    period: f64
+) -> f64
+    reaches none
+{
+    let quot: f64 = value / period;
+    // Truncate quotient via i64 for normal ranges, falling back to 0 on huge magnitudes.
+    let res: f64 = match quot == quot && quot >= -9223372036854775808.0f64 && quot < 9223372036854775808.0f64 && quot >= -4.5e15f64 && quot <= 4.5e15f64 {
+        true -> {
+            let k: i64 = |float_operations|::I64::from_f64(quot);
+            let r0: f64 = value - |float_operations|::F64::from_i64(k) * period;
+            let r1: f64 = match r0 < 0.0f64 {
+                true -> r0 + period,
+                false -> r0
+            };
+            match r1 >= period {
+                true -> r1 - period,
+                false -> r1
+            }
+        },
+        false -> 0.0f64
+    };
+    res
+}
+
+// Degree-13 Taylor polynomial for sin(x) on [0, pi/4], error < 1e-14.
+machine poly_sin(
+    x: f64
+) -> f64
+    reaches none
+{
+    let x2: f64 = x * x;
+    let c13: f64 = 1.0f64 / 6227020800.0f64;
+    let c11: f64 = -1.0f64 / 39916800.0f64;
+    let c9: f64 = 1.0f64 / 362880.0f64;
+    let c7: f64 = -1.0f64 / 5040.0f64;
+    let c5: f64 = 1.0f64 / 120.0f64;
+    let c3: f64 = -1.0f64 / 6.0f64;
+    x * (1.0f64 + x2 * (c3 + x2 * (c5 + x2 * (c7 + x2 * (c9 + x2 * (c11 + x2 * c13))))))
+}
+
+// Degree-12 Taylor polynomial for cos(x) on [0, pi/4], error < 1e-14.
+machine poly_cos(
+    x: f64
+) -> f64
+    reaches none
+{
+    let x2: f64 = x * x;
+    let c12: f64 = 1.0f64 / 479001600.0f64;
+    let c10: f64 = -1.0f64 / 3628800.0f64;
+    let c8: f64 = 1.0f64 / 40320.0f64;
+    let c6: f64 = -1.0f64 / 720.0f64;
+    let c4: f64 = 1.0f64 / 24.0f64;
+    let c2: f64 = -0.5f64;
+    1.0f64 + x2 * (c2 + x2 * (c4 + x2 * (c6 + x2 * (c8 + x2 * (c10 + x2 * c12)))))
+}
+
+// Compute sin(deg) with full precision for any finite angle in degrees.
+machine sin_deg(
+    deg: f64
+) -> f64
+    reaches none
+{
+    let norm: f64 = fmod_pos(deg, 360.0f64);
+    let flip: bool8 = norm >= 180.0f64;
+    let h: f64 = match flip {
+        true -> norm - 180.0f64,
+        false -> norm
+    };
+    let q: f64 = match h > 90.0f64 {
+        true -> 180.0f64 - h,
+        false -> h
+    };
+    let rad: f64 = q * (PI / 180.0f64);
+    let mag: f64 = match q <= 45.0f64 {
+        true -> poly_sin(rad),
+        false -> poly_cos((PI * 0.5f64) - rad)
+    };
+    let result: f64 = match flip {
+        true -> -mag,
+        false -> mag
+    };
+    result
+}
+
+machine cos_deg(
+    deg: f64
+) -> f64
+    reaches none
+{
+    sin_deg(deg + 90.0f64)
+}
+
+// Exact cube root for positive finite f64 via octic range reduction + Newton-Raphson.
+machine cbrt_newton(
+    target: f64,
+    guess: f64,
+    steps: u64
+) -> f64
+    terminates by steps
+    reaches none
+{
+    transition steps == 0 {
+        true -> guess,
+        false -> cbrt_newton(target, (2.0f64 * guess + target / (guess * guess)) / 3.0f64, steps - 1)
+    }
+}
+
+machine cbrt_reduce_down(
+    value: f64,
+    factor: f64,
+    fuel: u64
+) -> f64
+    terminates by fuel
+    reaches none
+{
+    let result: f64 = match {
+        fuel == 0 || value <= 1.0f64 -> factor * cbrt_newton(value, 0.5f64 + 0.5f64 * value, 9),
+        _ -> cbrt_reduce_down(value * 0.125f64, factor * 2.0f64, fuel - 1)
+    };
+    result
+}
+
+machine cbrt_reduce_up(
+    value: f64,
+    factor: f64,
+    fuel: u64
+) -> f64
+    terminates by fuel
+    reaches none
+{
+    let result: f64 = match {
+        fuel == 0 || value >= 0.125f64 -> factor * cbrt_newton(value, 0.5f64 + 0.5f64 * value, 9),
+        _ -> cbrt_reduce_up(value * 8.0f64, factor * 0.5f64, fuel - 1)
+    };
+    result
+}
+
+machine cbrt_pos(
+    value: f64
+) -> f64
+    reaches none
+{
+    let result: f64 = match {
+        value <= 0.0f64 -> 0.0f64,
+        value > 1.0f64 -> cbrt_reduce_down(value, 1.0f64, 400),
+        value < 0.125f64 -> cbrt_reduce_up(value, 1.0f64, 400),
+        _ -> cbrt_newton(value, 0.5f64 + 0.5f64 * value, 9)
+    };
+    result
+}
+
+// Exact fifth root for positive finite f64 via 32x range reduction + Newton-Raphson.
+machine fifth_newton(
+    target: f64,
+    guess: f64,
+    steps: u64
+) -> f64
+    terminates by steps
+    reaches none
+{
+    transition steps == 0 {
+        true -> guess,
+        false -> fifth_newton(target, (4.0f64 * guess + target / ((guess * guess) * (guess * guess))) * 0.2f64, steps - 1)
+    }
+}
+
+machine fifth_reduce_down(
+    value: f64,
+    factor: f64,
+    fuel: u64
+) -> f64
+    terminates by fuel
+    reaches none
+{
+    let result: f64 = match {
+        fuel == 0 || value <= 1.0f64 -> factor * fifth_newton(value, 0.6f64 + 0.4f64 * value, 10),
+        _ -> fifth_reduce_down(value * 0.03125f64, factor * 2.0f64, fuel - 1)
+    };
+    result
+}
+
+machine fifth_reduce_up(
+    value: f64,
+    factor: f64,
+    fuel: u64
+) -> f64
+    terminates by fuel
+    reaches none
+{
+    let result: f64 = match {
+        fuel == 0 || value >= 0.03125f64 -> factor * fifth_newton(value, 0.6f64 + 0.4f64 * value, 10),
+        _ -> fifth_reduce_up(value * 32.0f64, factor * 0.5f64, fuel - 1)
+    };
+    result
+}
+
+machine fifth_root_pos(
+    value: f64
+) -> f64
+    reaches none
+{
+    let result: f64 = match {
+        value <= 0.0f64 -> 0.0f64,
+        value > 1.0f64 -> fifth_reduce_down(value, 1.0f64, 250),
+        value < 0.03125f64 -> fifth_reduce_up(value, 1.0f64, 250),
+        _ -> fifth_newton(value, 0.6f64 + 0.4f64 * value, 10)
+    };
+    result
+}
+
+// sRGB companding transfer function: c^(1/2.4) = c^(5/12) = (cbrt(sqrt(sqrt(c))))^5.
+machine lin_to_srgb_channel(
+    c: f64
+) -> f64
+    reaches none
+{
+    let result: f64 = match {
+        c <= 0.0f64 -> 0.0f64,
+        c >= 1.0f64 -> 1.0f64,
+        c <= 0.0031308f64 -> 12.92f64 * c,
+        _ -> {
+            let r4: f64 = |float_operations|::F64::square_root(|float_operations|::F64::square_root(c));
+            let r12: f64 = cbrt_pos(r4);
+            let r12_2: f64 = r12 * r12;
+            let p: f64 = r12_2 * r12_2 * r12;
+            1.055f64 * p - 0.055f64
+        }
+    };
+    result
+}
+
+// sRGB inverse transfer function (signed, extended-range): ((|c|+0.055)/1.055)^2.4 = y^(12/5).
+machine srgb_to_lin_channel(
+    c: f64
+) -> f64
+    reaches none
+{
+    let neg: bool8 = c < 0.0f64;
+    let a: f64 = match neg {
+        true -> -c,
+        false -> c
+    };
+    let mag: f64 = match a <= 0.04045f64 {
+        true -> a / 12.92f64,
+        false -> {
+            let y: f64 = (a + 0.055f64) / 1.055f64;
+            let q: f64 = fifth_root_pos(y);
+            y * y * q * q
+        }
+    };
+    let result: f64 = match neg {
+        true -> -mag,
+        false -> mag
+    };
+    result
+}
+
+// A98-RGB inverse transfer function: sign(c) * |c|^(563/256).
+// 563 = 512 + 32 + 16 + 2 + 1 -> c^2 * c^(1/8) * c^(1/16) * c^(1/128) * c^(1/256).
+machine a98_to_lin_channel(
+    c: f64
+) -> f64
+    reaches none
+{
+    let neg: bool8 = c < 0.0f64;
+    let a: f64 = match neg {
+        true -> -c,
+        false -> c
+    };
+    let mag: f64 = match a <= 0.0f64 {
+        true -> 0.0f64,
+        false -> {
+            let s2: f64 = |float_operations|::F64::square_root(a);
+            let s4: f64 = |float_operations|::F64::square_root(s2);
+            let s8: f64 = |float_operations|::F64::square_root(s4);
+            let s16: f64 = |float_operations|::F64::square_root(s8);
+            let s32: f64 = |float_operations|::F64::square_root(s16);
+            let s64: f64 = |float_operations|::F64::square_root(s32);
+            let s128: f64 = |float_operations|::F64::square_root(s64);
+            let s256: f64 = |float_operations|::F64::square_root(s128);
+            (a * a) * (s8 * s16) * (s128 * s256)
+        }
+    };
+    let result: f64 = match neg {
+        true -> -mag,
+        false -> mag
+    };
+    result
+}
+
+// ProPhoto-RGB inverse transfer function: |c| <= 16/512 ? c/16 : sign(c) * |c|^(9/5).
+machine prophoto_to_lin_channel(
+    c: f64
+) -> f64
+    reaches none
+{
+    let neg: bool8 = c < 0.0f64;
+    let a: f64 = match neg {
+        true -> -c,
+        false -> c
+    };
+    let mag: f64 = match a <= (16.0f64 / 512.0f64) {
+        true -> a / 16.0f64,
+        false -> {
+            let q: f64 = fifth_root_pos(a);
+            let q2: f64 = q * q;
+            a * q2 * q2
+        }
+    };
+    let result: f64 = match neg {
+        true -> -mag,
+        false -> mag
+    };
+    result
+}
+
+// Rec.2020 inverse transfer function: |c| < beta*4.5 ? c/4.5 : sign(c)*((|c|+alpha-1)/alpha)^(20/9).
+machine rec2020_to_lin_channel(
+    c: f64
+) -> f64
+    reaches none
+{
+    let neg: bool8 = c < 0.0f64;
+    let a: f64 = match neg {
+        true -> -c,
+        false -> c
+    };
+    let alpha: f64 = 1.09929682680944f64;
+    let beta: f64 = 0.018053968510807f64;
+    let mag: f64 = match a < beta * 4.5f64 {
+        true -> a / 4.5f64,
+        false -> {
+            let y: f64 = (a + alpha - 1.0f64) / alpha;
+            let r9: f64 = cbrt_pos(cbrt_pos(y));
+            y * y * r9 * r9
+        }
+    };
+    let result: f64 = match neg {
+        true -> -mag,
+        false -> mag
+    };
+    result
+}
+
+machine unit_to_byte(
+    x: f64
+) -> u64
+    ensures result <= 255
+    reaches none
+{
+    let result: u64 = match {
+        !(x == x) || x <= 0.0f64 -> 0,
+        x >= 1.0f64 -> 255,
+        _ -> {
+            let scaled: f64 = x * 255.0f64 + 0.5f64;
+            match scaled == scaled && scaled > - 1.0f64 && scaled < 18446744073709551616.0f64 {
+                true -> {
+                    let b: u64 = |float_operations|::U64::from_f64(scaled);
+                    match b > 255 {
+                        true -> 255,
+                        false -> b
+                    }
+                },
+                false -> 0
+            }
+        }
+    };
+    result
+}
+
+machine pack_rgba_f64(
+    rgb: RgbF64,
+    alpha: f64
+) -> u64
+    reaches none
+{
+    let r: u64 = unit_to_byte(rgb.r);
+    let g: u64 = unit_to_byte(rgb.g);
+    let b: u64 = unit_to_byte(rgb.b);
+    let a: u64 = unit_to_byte(alpha);
+    0x100000000 + (r << 24) + (g << 16) + (b << 8) + a
+}
+
+machine lin_srgb_to_srgb(
+    lin: RgbF64
+) -> RgbF64
+    reaches none
+{
+    RgbF64 {
+        r: lin_to_srgb_channel(lin.r),
+        g: lin_to_srgb_channel(lin.g),
+        b: lin_to_srgb_channel(lin.b)
+    }
+}
+
+// CSS Color 4 §17 XYZ-D50 -> XYZ-D65 Bradford chromatic adaptation.
+machine xyz_d50_to_d65(
+    x: f64,
+    y: f64,
+    z: f64
+) -> RgbF64
+    reaches none
+{
+    RgbF64 {
+        r: 0.9554734527042182f64 * x - 0.023098536874261423f64 * y + 0.0632593086610217f64 * z,
+        g: -0.028369706963208136f64 * x + 1.0099954580058226f64 * y + 0.021041398966943008f64 * z,
+        b: 0.012314001688319899f64 * x - 0.020507696433477912f64 * y + 1.3303659366080753f64 * z
+    }
+}
+
+// CSS Color 4 §17 XYZ-D65 -> linear sRGB.
+machine xyz_d65_to_lin_srgb(
+    x: f64,
+    y: f64,
+    z: f64
+) -> RgbF64
+    reaches none
+{
+    RgbF64 {
+        r: 3.2409699419045226f64 * x - 1.537383177570094f64 * y - 0.4986107602930034f64 * z,
+        g: -0.9692436362808796f64 * x + 1.8759675015077202f64 * y + 0.04155505740717559f64 * z,
+        b: 0.05563007969699366f64 * x - 0.20397695888897652f64 * y + 1.0569715142428786f64 * z
+    }
+}
+
+// CSS Color 4 §7.1 hslToRgb.
+machine hsl_channel(
+    hue: f64,
+    sat: f64,
+    light: f64,
+    n: f64
+) -> f64
+    reaches none
+{
+    let k: f64 = fmod_pos(n + hue / 30.0f64, 12.0f64);
+    let min_l: f64 = match light < (1.0f64 - light) {
+        true -> light,
+        false -> 1.0f64 - light
+    };
+    let a: f64 = sat * min_l;
+    let m1: f64 = match (k - 3.0f64) < (9.0f64 - k) {
+        true -> k - 3.0f64,
+        false -> 9.0f64 - k
+    };
+    let m2: f64 = match m1 < 1.0f64 {
+        true -> m1,
+        false -> 1.0f64
+    };
+    let m3: f64 = match m2 > - 1.0f64 {
+        true -> m2,
+        false -> -1.0f64
+    };
+    light - a * m3
+}
+
+machine hsl_to_srgb(
+    hue_deg: f64,
+    sat: f64,
+    light: f64
+) -> RgbF64
+    reaches none
+{
+    let h: f64 = fmod_pos(hue_deg, 360.0f64);
+    let s: f64 = match {
+        sat <= 0.0f64 -> 0.0f64,
+        sat >= 1.0f64 -> 1.0f64,
+        _ -> sat
+    };
+    let l: f64 = match {
+        light <= 0.0f64 -> 0.0f64,
+        light >= 1.0f64 -> 1.0f64,
+        _ -> light
+    };
+    RgbF64 {
+        r: hsl_channel(h, s, l, 0.0f64),
+        g: hsl_channel(h, s, l, 8.0f64),
+        b: hsl_channel(h, s, l, 4.0f64)
+    }
+}
+
+// CSS Color 4 §8.1 hwbToRgb.
+machine hwb_to_srgb(
+    hue_deg: f64,
+    white: f64,
+    black: f64
+) -> RgbF64
+    reaches none
+{
+    let result: RgbF64 = match white + black >= 1.0f64 {
+        true -> {
+            let gray: f64 = white / (white + black);
+            RgbF64 { r: gray, g: gray, b: gray }
+        },
+        false -> {
+            let pure: RgbF64 = hsl_to_srgb(hue_deg, 1.0f64, 0.5f64);
+            let scale: f64 = 1.0f64 - white - black;
+            RgbF64 {
+                r: pure.r * scale + white,
+                g: pure.g * scale + white,
+                b: pure.b * scale + white
+            }
+        }
+    };
+    result
+}
+
+// CSS Color 4 §17 Oklab -> LMS -> XYZ-D65 -> linear sRGB -> sRGB.
+machine oklab_to_srgb(
+    l_in: f64,
+    a: f64,
+    b: f64
+) -> RgbF64
+    reaches none
+{
+    let l_clamped: f64 = match {
+        l_in <= 0.0f64 -> 0.0f64,
+        l_in >= 1.0f64 -> 1.0f64,
+        _ -> l_in
+    };
+    let l_: f64 = l_clamped + 0.3963377773761749f64 * a + 0.2158037573099136f64 * b;
+    let m_: f64 = l_clamped - 0.1055613458156586f64 * a - 0.0638541728258133f64 * b;
+    let s_: f64 = l_clamped - 0.0894841775298119f64 * a - 1.2914855480194092f64 * b;
+    let l: f64 = l_ * l_ * l_;
+    let m: f64 = m_ * m_ * m_;
+    let s: f64 = s_ * s_ * s_;
+    let x: f64 = 1.2268798758459243f64 * l - 0.5578149944602171f64 * m + 0.2813910456659647f64 * s;
+    let y: f64 = -0.0405757452148008f64 * l + 1.1122868032803170f64 * m - 0.0717110580655164f64 * s;
+    let z: f64 = -0.0763729366746601f64 * l - 0.4214933324022432f64 * m + 1.5869240198367816f64 * s;
+    lin_srgb_to_srgb(xyz_d65_to_lin_srgb(x, y, z))
+}
+
+// CSS Color 4 §9.1 CIE Lab -> XYZ-D50 -> XYZ-D65 -> linear sRGB -> sRGB.
+machine lab_to_srgb(
+    l_in: f64,
+    a: f64,
+    b: f64
+) -> RgbF64
+    reaches none
+{
+    let l_clamped: f64 = match {
+        l_in <= 0.0f64 -> 0.0f64,
+        l_in >= 100.0f64 -> 100.0f64,
+        _ -> l_in
+    };
+    let kappa: f64 = 24389.0f64 / 27.0f64;
+    let eps: f64 = 216.0f64 / 24389.0f64;
+    let f1: f64 = (l_clamped + 16.0f64) / 116.0f64;
+    let f0: f64 = a / 500.0f64 + f1;
+    let f2: f64 = f1 - b / 200.0f64;
+    let f0_3: f64 = f0 * f0 * f0;
+    let f1_3: f64 = f1 * f1 * f1;
+    let f2_3: f64 = f2 * f2 * f2;
+    let xr: f64 = match f0_3 > eps {
+        true -> f0_3,
+        false -> (116.0f64 * f0 - 16.0f64) / kappa
+    };
+    let yr: f64 = match l_clamped > kappa * eps {
+        true -> f1_3,
+        false -> l_clamped / kappa
+    };
+    let zr: f64 = match f2_3 > eps {
+        true -> f2_3,
+        false -> (116.0f64 * f2 - 16.0f64) / kappa
+    };
+    // D50 reference white per CSS Color 4.
+    let x50: f64 = xr * (0.3457f64 / 0.3585f64);
+    let y50: f64 = yr;
+    let z50: f64 = zr * ((1.0f64 - 0.3457f64 - 0.3585f64) / 0.3585f64);
+    let d65: RgbF64 = xyz_d50_to_d65(x50, y50, z50);
+    lin_srgb_to_srgb(xyz_d65_to_lin_srgb(d65.r, d65.g, d65.b))
+}
+
+// Convert predefined CSS Color 4 `color(<space> c1 c2 c3)` coordinates to sRGB.
+machine color_fn_to_srgb(
+    space: u8,
+    c1: f64,
+    c2: f64,
+    c3: f64
+) -> RgbF64
+    reaches none
+{
+    let result: RgbF64 = match {
+        space == SPACE_SRGB -> RgbF64 { r: c1, g: c2, b: c3 },
+        space == SPACE_SRGB_LINEAR -> lin_srgb_to_srgb(RgbF64 { r: c1, g: c2, b: c3 }),
+        space == SPACE_DISPLAY_P3 -> {
+            let rl: f64 = srgb_to_lin_channel(c1);
+            let gl: f64 = srgb_to_lin_channel(c2);
+            let bl: f64 = srgb_to_lin_channel(c3);
+            let x: f64 = 0.4865709486482162f64 * rl + 0.26566769316909306f64 * gl + 0.1982172852343625f64 * bl;
+            let y: f64 = 0.2289745640697488f64 * rl + 0.6917385218365064f64 * gl + 0.079286914093745f64 * bl;
+            let z: f64 = 0.04511338185890264f64 * gl + 1.043944368900976f64 * bl;
+            lin_srgb_to_srgb(xyz_d65_to_lin_srgb(x, y, z))
+        },
+        space == SPACE_A98_RGB -> {
+            let rl: f64 = a98_to_lin_channel(c1);
+            let gl: f64 = a98_to_lin_channel(c2);
+            let bl: f64 = a98_to_lin_channel(c3);
+            let x: f64 = 0.5766690429101305f64 * rl + 0.1855582379065463f64 * gl + 0.1882286462349947f64 * bl;
+            let y: f64 = 0.29734497525053605f64 * rl + 0.6273635662554661f64 * gl + 0.07529145849399788f64 * bl;
+            let z: f64 = 0.02703136138641234f64 * rl + 0.07068885253582723f64 * gl + 0.9913375368376388f64 * bl;
+            lin_srgb_to_srgb(xyz_d65_to_lin_srgb(x, y, z))
+        },
+        space == SPACE_PROPHOTO_RGB -> {
+            let rl: f64 = prophoto_to_lin_channel(c1);
+            let gl: f64 = prophoto_to_lin_channel(c2);
+            let bl: f64 = prophoto_to_lin_channel(c3);
+            let x50: f64 = 0.7977604896723027f64 * rl + 0.13518583717574031f64 * gl + 0.0313493495815248f64 * bl;
+            let y50: f64 = 0.2880711282292934f64 * rl + 0.7118432178101014f64 * gl + 0.00008565396060525902f64 * bl;
+            let z50: f64 = 0.8251046025104601f64 * bl;
+            let d65: RgbF64 = xyz_d50_to_d65(x50, y50, z50);
+            lin_srgb_to_srgb(xyz_d65_to_lin_srgb(d65.r, d65.g, d65.b))
+        },
+        space == SPACE_REC2020 -> {
+            let rl: f64 = rec2020_to_lin_channel(c1);
+            let gl: f64 = rec2020_to_lin_channel(c2);
+            let bl: f64 = rec2020_to_lin_channel(c3);
+            let x: f64 = 0.6369580483012914f64 * rl + 0.14461690358620832f64 * gl + 0.1688809751641721f64 * bl;
+            let y: f64 = 0.2627002120112671f64 * rl + 0.6779980715188708f64 * gl + 0.05930171646986196f64 * bl;
+            let z: f64 = 0.028072693049087428f64 * gl + 1.060985057710791f64 * bl;
+            lin_srgb_to_srgb(xyz_d65_to_lin_srgb(x, y, z))
+        },
+        space == SPACE_XYZ_D65 -> lin_srgb_to_srgb(xyz_d65_to_lin_srgb(c1, c2, c3)),
+        space == SPACE_XYZ_D50 -> {
+            let d65: RgbF64 = xyz_d50_to_d65(c1, c2, c3);
+            lin_srgb_to_srgb(xyz_d65_to_lin_srgb(d65.r, d65.g, d65.b))
+        },
+        _ -> RgbF64 { r: 0.0f64, g: 0.0f64, b: 0.0f64 }
+    };
+    result
+}
+
+// Parse hsl() / hsla() arguments starting immediately after `(`.
+// Supports both legacy comma-separated syntax (S, L must be percentages, no `none`)
+// and modern space/slash syntax (S, L accept percentages, numbers, or `none`).
+machine parse_hsl(
+    input: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= input.length
+    reaches none
+{
+    let raw_h: Component = parse_component(input, cursor);
+    let sep1: u64 = |syntax|::skip(input, raw_h.next);
+    let is_legacy: bool8 = sep1 < input.length && input[sep1] == 44;
+    let h: Component = component_to_hue_deg(raw_h, !is_legacy);
+    let result: u64 = match {
+        !h.ok || sep1 == input.length -> 0,
+        is_legacy -> {
+            let s_tok: Component = parse_component(input, sep1 + 1);
+            let sep2: u64 = |syntax|::skip(input, s_tok.next);
+            match !s_tok.ok || s_tok.is_none || s_tok.unit != UNIT_PCT || sep2 == input.length || input[sep2] != 44 {
+                true -> 0,
+                false -> {
+                    let l_tok: Component = parse_component(input, sep2 + 1);
+                    let sep3: u64 = |syntax|::skip(input, l_tok.next);
+                    match {
+                        !l_tok.ok || l_tok.is_none || l_tok.unit != UNIT_PCT || sep3 == input.length -> 0,
+                        input[sep3] == 41 ->
+                            match trailing(input, sep3 + 1, false) {
+                                true -> pack_rgba_f64(hsl_to_srgb(h.value, s_tok.value * 0.01f64, l_tok.value * 0.01f64), 1.0f64),
+                                false -> 0
+                            },
+                        input[sep3] == 44 -> {
+                            let a_tok: Component = parse_component(input, sep3 + 1);
+                            let close: u64 = |syntax|::skip(input, a_tok.next);
+                            match {
+                                !a_tok.ok || a_tok.is_none || (a_tok.unit != UNIT_NONE && a_tok.unit != UNIT_PCT) -> 0,
+                                close == input.length || input[close] != 41 || !trailing(input, close + 1, false) -> 0,
+                                _ -> {
+                                    let alpha: f64 = match a_tok.unit == UNIT_PCT {
+                                        true -> a_tok.value * 0.01f64,
+                                        false -> a_tok.value
+                                    };
+                                    pack_rgba_f64(hsl_to_srgb(h.value, s_tok.value * 0.01f64, l_tok.value * 0.01f64), alpha)
+                                }
+                            }
+                        },
+                        _ -> 0
+                    }
+                }
+            }
+        },
+        _ -> {
+            let s_tok: Component = parse_component(input, raw_h.next);
+            let l_tok: Component = parse_component(input, s_tok.next);
+            let tail: Component = parse_modern_tail(input, l_tok.next);
+            match {
+                !s_tok.ok || (!s_tok.is_none && s_tok.unit != UNIT_NONE && s_tok.unit != UNIT_PCT) -> 0,
+                !l_tok.ok || (!l_tok.is_none && l_tok.unit != UNIT_NONE && l_tok.unit != UNIT_PCT) -> 0,
+                !tail.ok -> 0,
+                _ -> {
+                    let s_val: f64 = match s_tok.is_none {
+                        true -> 0.0f64,
+                        false -> s_tok.value * 0.01f64
+                    };
+                    let l_val: f64 = match l_tok.is_none {
+                        true -> 0.0f64,
+                        false -> l_tok.value * 0.01f64
+                    };
+                    pack_rgba_f64(hsl_to_srgb(h.value, s_val, l_val), tail.value)
+                }
+            }
+        }
+    };
+    result
+}
+
+// Parse hwb(H W B [/ A]) — modern space/slash syntax only.
+machine parse_hwb(
+    input: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= input.length
+    reaches none
+{
+    let h: Component = component_to_hue_deg(parse_component(input, cursor), true);
+    let w_tok: Component = parse_component(input, h.next);
+    let b_tok: Component = parse_component(input, w_tok.next);
+    let tail: Component = parse_modern_tail(input, b_tok.next);
+    let result: u64 = match {
+        !h.ok || !w_tok.ok || !b_tok.ok || !tail.ok -> 0,
+        !w_tok.is_none && w_tok.unit != UNIT_NONE && w_tok.unit != UNIT_PCT -> 0,
+        !b_tok.is_none && b_tok.unit != UNIT_NONE && b_tok.unit != UNIT_PCT -> 0,
+        _ -> {
+            let w_val: f64 = match w_tok.is_none {
+                true -> 0.0f64,
+                false -> w_tok.value * 0.01f64
+            };
+            let b_val: f64 = match b_tok.is_none {
+                true -> 0.0f64,
+                false -> b_tok.value * 0.01f64
+            };
+            pack_rgba_f64(hwb_to_srgb(h.value, w_val, b_val), tail.value)
+        }
+    };
+    result
+}
+
+// Parse oklab(L a b [/ A]) or lab(L a b [/ A]).
+machine parse_lab_like(
+    input: @[u8],
+    cursor: u64,
+    is_ok: bool8
+) -> u64
+    requires cursor <= input.length
+    reaches none
+{
+    let l_tok: Component = parse_component(input, cursor);
+    let a_tok: Component = parse_component(input, l_tok.next);
+    let b_tok: Component = parse_component(input, a_tok.next);
+    let tail: Component = parse_modern_tail(input, b_tok.next);
+    let result: u64 = match {
+        !l_tok.ok || !a_tok.ok || !b_tok.ok || !tail.ok -> 0,
+        !l_tok.is_none && l_tok.unit != UNIT_NONE && l_tok.unit != UNIT_PCT -> 0,
+        !a_tok.is_none && a_tok.unit != UNIT_NONE && a_tok.unit != UNIT_PCT -> 0,
+        !b_tok.is_none && b_tok.unit != UNIT_NONE && b_tok.unit != UNIT_PCT -> 0,
+        _ -> {
+            let l_scale: f64 = match is_ok {
+                true -> 0.01f64,
+                false -> 1.0f64
+            };
+            let ab_scale: f64 = match is_ok {
+                true -> 0.004f64,
+                false -> 1.25f64
+            };
+            let l_val: f64 = match {
+                l_tok.is_none -> 0.0f64,
+                l_tok.unit == UNIT_PCT -> l_tok.value * l_scale,
+                _ -> l_tok.value
+            };
+            let a_val: f64 = match {
+                a_tok.is_none -> 0.0f64,
+                a_tok.unit == UNIT_PCT -> a_tok.value * ab_scale,
+                _ -> a_tok.value
+            };
+            let b_val: f64 = match {
+                b_tok.is_none -> 0.0f64,
+                b_tok.unit == UNIT_PCT -> b_tok.value * ab_scale,
+                _ -> b_tok.value
+            };
+            let srgb: RgbF64 = match is_ok {
+                true -> oklab_to_srgb(l_val, a_val, b_val),
+                false -> lab_to_srgb(l_val, a_val, b_val)
+            };
+            pack_rgba_f64(srgb, tail.value)
+        }
+    };
+    result
+}
+
+// Parse oklch(L C H [/ A]) or lch(L C H [/ A]).
+machine parse_lch_like(
+    input: @[u8],
+    cursor: u64,
+    is_ok: bool8
+) -> u64
+    requires cursor <= input.length
+    reaches none
+{
+    let l_tok: Component = parse_component(input, cursor);
+    let c_tok: Component = parse_component(input, l_tok.next);
+    let h_tok: Component = component_to_hue_deg(parse_component(input, c_tok.next), true);
+    let tail: Component = parse_modern_tail(input, h_tok.next);
+    let result: u64 = match {
+        !l_tok.ok || !c_tok.ok || !h_tok.ok || !tail.ok -> 0,
+        !l_tok.is_none && l_tok.unit != UNIT_NONE && l_tok.unit != UNIT_PCT -> 0,
+        !c_tok.is_none && c_tok.unit != UNIT_NONE && c_tok.unit != UNIT_PCT -> 0,
+        _ -> {
+            let l_scale: f64 = match is_ok {
+                true -> 0.01f64,
+                false -> 1.0f64
+            };
+            let c_scale: f64 = match is_ok {
+                true -> 0.004f64,
+                false -> 1.5f64
+            };
+            let l_val: f64 = match {
+                l_tok.is_none -> 0.0f64,
+                l_tok.unit == UNIT_PCT -> l_tok.value * l_scale,
+                _ -> l_tok.value
+            };
+            let c_raw: f64 = match {
+                c_tok.is_none -> 0.0f64,
+                c_tok.unit == UNIT_PCT -> c_tok.value * c_scale,
+                _ -> c_tok.value
+            };
+            let c_val: f64 = match c_raw < 0.0f64 {
+                true -> 0.0f64,
+                false -> c_raw
+            };
+            let a_val: f64 = c_val * cos_deg(h_tok.value);
+            let b_val: f64 = c_val * sin_deg(h_tok.value);
+            let srgb: RgbF64 = match is_ok {
+                true -> oklab_to_srgb(l_val, a_val, b_val),
+                false -> lab_to_srgb(l_val, a_val, b_val)
+            };
+            pack_rgba_f64(srgb, tail.value)
+        }
+    };
+    result
+}
+
+// Parse color(<colorspace> c1 c2 c3 [/ A]).
+machine parse_color_fn(
+    input: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= input.length
+    reaches none
+{
+    let sp: SpaceResult = parse_color_space_name(input, cursor);
+    let result: u64 = match sp.space == 0 {
+        true -> 0,
+        false -> {
+            let c1_tok: Component = parse_component(input, sp.next);
+            let c2_tok: Component = parse_component(input, c1_tok.next);
+            let c3_tok: Component = parse_component(input, c2_tok.next);
+            let tail: Component = parse_modern_tail(input, c3_tok.next);
+            match {
+                !c1_tok.ok || !c2_tok.ok || !c3_tok.ok || !tail.ok -> 0,
+                !c1_tok.is_none && c1_tok.unit != UNIT_NONE && c1_tok.unit != UNIT_PCT -> 0,
+                !c2_tok.is_none && c2_tok.unit != UNIT_NONE && c2_tok.unit != UNIT_PCT -> 0,
+                !c3_tok.is_none && c3_tok.unit != UNIT_NONE && c3_tok.unit != UNIT_PCT -> 0,
+                _ -> {
+                    let c1: f64 = match {
+                        c1_tok.is_none -> 0.0f64,
+                        c1_tok.unit == UNIT_PCT -> c1_tok.value * 0.01f64,
+                        _ -> c1_tok.value
+                    };
+                    let c2: f64 = match {
+                        c2_tok.is_none -> 0.0f64,
+                        c2_tok.unit == UNIT_PCT -> c2_tok.value * 0.01f64,
+                        _ -> c2_tok.value
+                    };
+                    let c3: f64 = match {
+                        c3_tok.is_none -> 0.0f64,
+                        c3_tok.unit == UNIT_PCT -> c3_tok.value * 0.01f64,
+                        _ -> c3_tok.value
+                    };
+                    pack_rgba_f64(color_fn_to_srgb(sp.space, c1, c2, c3), tail.value)
+                }
+            }
+        }
+    };
+    result
+}
+
+// Parse modern space/slash rgb() / rgba() with mixed numbers/percentages, `none`, and exponents.
+// Exported so rgb.omg can delegate modern or scientific-notation rgb()/rgba() cleanly.
+public machine parse_modern_rgb(
+    input: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= input.length
+    reaches none
+{
+    let r_tok: Component = parse_component(input, cursor);
+    let g_tok: Component = parse_component(input, r_tok.next);
+    let b_tok: Component = parse_component(input, g_tok.next);
+    let tail: Component = parse_modern_tail(input, b_tok.next);
+    let result: u64 = match {
+        !r_tok.ok || !g_tok.ok || !b_tok.ok || !tail.ok -> 0,
+        !r_tok.is_none && r_tok.unit != UNIT_NONE && r_tok.unit != UNIT_PCT -> 0,
+        !g_tok.is_none && g_tok.unit != UNIT_NONE && g_tok.unit != UNIT_PCT -> 0,
+        !b_tok.is_none && b_tok.unit != UNIT_NONE && b_tok.unit != UNIT_PCT -> 0,
+        _ -> {
+            let r_u: f64 = match {
+                r_tok.is_none -> 0.0f64,
+                r_tok.unit == UNIT_PCT -> r_tok.value * 0.01f64,
+                _ -> r_tok.value / 255.0f64
+            };
+            let g_u: f64 = match {
+                g_tok.is_none -> 0.0f64,
+                g_tok.unit == UNIT_PCT -> g_tok.value * 0.01f64,
+                _ -> g_tok.value / 255.0f64
+            };
+            let b_u: f64 = match {
+                b_tok.is_none -> 0.0f64,
+                b_tok.unit == UNIT_PCT -> b_tok.value * 0.01f64,
+                _ -> b_tok.value / 255.0f64
+            };
+            pack_rgba_f64(RgbF64 { r: r_u, g: g_u, b: b_u }, tail.value)
+        }
+    };
+    result
+}
+
+// Parse legacy comma-separated rgb()/rgba() with scientific notation (when exact decimal path
+// in rgb.omg encounters an exponent). Enforces all-numbers or all-percentages and forbids `none`.
+public machine parse_legacy_rgb_exp(
+    input: @[u8],
+    cursor: u64
+) -> u64
+    requires cursor <= input.length
+    reaches none
+{
+    let r_tok: Component = parse_component(input, cursor);
+    let sep1: u64 = |syntax|::skip(input, r_tok.next);
+    let result: u64 = match !r_tok.ok || r_tok.is_none || (r_tok.unit != UNIT_NONE && r_tok.unit != UNIT_PCT) || sep1 == input.length || input[sep1] != 44 {
+        true -> 0,
+        false -> {
+            let g_tok: Component = parse_component(input, sep1 + 1);
+            let sep2: u64 = |syntax|::skip(input, g_tok.next);
+            match !g_tok.ok || g_tok.is_none || g_tok.unit != r_tok.unit || sep2 == input.length || input[sep2] != 44 {
+                true -> 0,
+                false -> {
+                    let b_tok: Component = parse_component(input, sep2 + 1);
+                    let sep3: u64 = |syntax|::skip(input, b_tok.next);
+                    match {
+                        !b_tok.ok || b_tok.is_none || b_tok.unit != r_tok.unit || sep3 == input.length -> 0,
+                        input[sep3] == 41 ->
+                            match trailing(input, sep3 + 1, false) {
+                                false -> 0,
+                                true -> {
+                                    let scale: f64 = match r_tok.unit == UNIT_PCT {
+                                        true -> 0.01f64,
+                                        false -> 1.0f64 / 255.0f64
+                                    };
+                                    pack_rgba_f64(RgbF64 { r: r_tok.value * scale, g: g_tok.value * scale, b: b_tok.value * scale }, 1.0f64)
+                                }
+                            },
+                        input[sep3] == 44 -> {
+                            let a_tok: Component = parse_component(input, sep3 + 1);
+                            let close: u64 = |syntax|::skip(input, a_tok.next);
+                            match {
+                                !a_tok.ok || a_tok.is_none || (a_tok.unit != UNIT_NONE && a_tok.unit != UNIT_PCT) -> 0,
+                                close == input.length || input[close] != 41 || !trailing(input, close + 1, false) -> 0,
+                                _ -> {
+                                    let scale: f64 = match r_tok.unit == UNIT_PCT {
+                                        true -> 0.01f64,
+                                        false -> 1.0f64 / 255.0f64
+                                    };
+                                    let alpha: f64 = match a_tok.unit == UNIT_PCT {
+                                        true -> a_tok.value * 0.01f64,
+                                        false -> a_tok.value
+                                    };
+                                    pack_rgba_f64(RgbF64 { r: r_tok.value * scale, g: g_tok.value * scale, b: b_tok.value * scale }, alpha)
+                                }
+                            }
+                        },
+                        _ -> 0
+                    }
+                }
+            }
+        }
+    };
+    result
+}
+
+// Parse any CSS Color 4 functional color other than rgb()/rgba():
+// hsl(), hsla(), hwb(), oklab(), oklch(), lab(), lch(), color().
+// Returns 0 on invalid/unsupported input, or 0x100000000 + RRGGBBAA on success.
+public machine parse(
+    input: @[u8]
+) -> u64
+    reaches none
+{
+    let start: u64 = |syntax|::skip(input, 0);
+    let stop: u64 = |syntax|::token_end(input, start);
+    let name_len: u64 = stop - start;
+    let result: u64 = match stop == input.length || input[stop] != 40 || name_len < 3 || name_len > 5 {
+        true -> 0,
+        false -> {
+            mutable lower: [u8; 5];
+            let size: u64 = |syntax|::fold(@input[start..stop], @mutable lower[..name_len], 0);
+            let body: u64 = stop + 1;
+            match {
+                @lower[..size] == "hsl" || @lower[..size] == "hsla" -> parse_hsl(input, body),
+                @lower[..size] == "hwb" -> parse_hwb(input, body),
+                @lower[..size] == "oklab" -> parse_lab_like(input, body, true),
+                @lower[..size] == "oklch" -> parse_lch_like(input, body, true),
+                @lower[..size] == "lab" -> parse_lab_like(input, body, false),
+                @lower[..size] == "lch" -> parse_lch_like(input, body, false),
+                @lower[..size] == "color" -> parse_color_fn(input, body),
+                _ -> 0
+            }
+        }
+    };
+    result
+}

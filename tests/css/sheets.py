@@ -1,5 +1,5 @@
 """Trusted embedded CSS fixtures, independent of a browser installation."""
-from subprocess import run, PIPE
+from subprocess import CalledProcessError, run, PIPE
 import unittest
 
 from ..rendering import DOCTYPE
@@ -735,6 +735,39 @@ class EmbeddedRules(unittest.TestCase):
         for psi in (False, True):
             with self.subTest(psi=psi):
                 self.assertEqual(styles(source, psi=psi)[5], row("div", "#008080ff"))
+
+    def test_css_color_4_functions(self):
+        source = DOCTYPE + """
+            <style>
+              :root { --brand: oklch(0.65 0.15 260); }
+              .a { color: rgb(255 0 128 / 50%); background-color: hsl(0.5turn 100 50) }
+              .b { color: hwb(120 20% 30%); background-color: oklab(0.6 0.1 -0.1) }
+              .c { color: lab(50 40 30); background-color: lch(50 50 45) }
+              .d { color: color(display-p3 0.8 0.4 0.2); background-color: color(srgb-linear 0.5 0.25 0.75) }
+              .e { color: var(--brand); border: 2px solid color(xyz-d65 0.4 0.3 0.2) }
+              @supports (color: oklch(0.65 0.15 260)) {
+                .f { color: color(srgb none 0.5 1) }
+              }
+            </style>
+            <div class=a></div><div class=b></div><div class=c></div>
+            <div class=d></div><div class=e></div><div class=f></div>"""
+        for psi in (False, True):
+            with self.subTest(psi=psi):
+                rows = styles(source, psi=psi)
+                divs = [r for r in rows if r[0] == "div"]
+                self.assertEqual(divs[0], row("div", "#ff008080", "#00ffffff"))
+                self.assertEqual(divs[1], row("div", "#33b333ff", "#9f63baff"))
+                self.assertEqual(divs[2], row("div", "#bb5846ff", "#b65c3dff"))
+                self.assertEqual(divs[3], row("div", "#db5e1fff", "#bc89e1ff"))
+                self.assertEqual(divs[4], row("div", "#568de9ff"))
+                self.assertEqual(divs[5], row("div", "#0080ffff"))
+        # Invalid CSS Color 4 declarations fail closed with exit 65.
+        for bad in ("hwb(120, 20%, 30%)", "color(unknown 1 0 0)", "hsl(120, 100, 50)"):
+            with self.subTest(invalid=bad):
+                bad_doc = DOCTYPE + f"<style>div {{ color: {bad} }}</style><div></div>"
+                with self.assertRaises(CalledProcessError) as ctx:
+                    styles(bad_doc, psi=False)
+                self.assertEqual(ctx.exception.returncode, 65)
 
 
 if __name__ == "__main__":
