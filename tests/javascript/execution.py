@@ -1651,15 +1651,16 @@ def controls():
         yield source, pack(">d", number).hex()
     for source, offset in [
         ('RegExp("a", "gg")', 6),
+        ('RegExp("a", "dd")', 6),
         ('RegExp("a", "z")', 6),
-        ('RegExp("a", "d")', 6),
         ('RegExp("a", "v")', 6),
         ('RegExp("[")', 6),
         ('RegExp("(a")', 6),
         ('RegExp("*a")', 6),
         ('RegExp("[z-a]")', 6),
         ('RegExp("a{3,2}")', 6),
-        ('RegExp("(?<=a)b")', 6),
+        ('RegExp("(?<=a)+")', 6),
+        ('RegExp("(?<!a)*")', 6),
         ('RegExp("(?<a>a)(?<a>b)")', 6),
         (r'RegExp("(?<a>a)\\k<b>")', 6),
         (r'RegExp("\\k<a>", "u")', 6),
@@ -1673,6 +1674,55 @@ def controls():
     ]:
         yield source, ["unsupported", offset]
     yield '/(a+)+b/.test("aaaaaaaaaaaaaaaaaaaaaaaaa")', ["limit", 0]
+    # ES2018 RegExp lookbehind assertions ((?<=...), (?<!...)) and ES2022 /d match indices
+    for source, text in [
+        (r'/(?<=a)b/.exec("ab")[0]', "b"),
+        (r'/(?<!a)b/.exec("cb")[0]', "b"),
+        (r'/(?<=foo)bar/.exec("foobar")[0]', "bar"),
+        (r'/(?<=\$)\d+/.exec("price: $42")[0]', "42"),
+        (r'/(?<!\$)\d+/.exec("$10 and 25")[0]', "0"),
+        (r'let m = /(?<=(\d+)(\d+))$/.exec("1234"); m[1] + ":" + m[2]', "1:234"),
+        (r'let m = /(?<=(\d+?)(\d+))$/.exec("1234"); m[1] + ":" + m[2]', "1:234"),
+        (r'let m = /(?<=(\d+))(\d+)/.exec("1234"); m[0] + ":" + m[1] + ":" + m[2]', "234:1:234"),
+        (r'let m = new RegExp("(?<=\\1(\\w))").exec("aa"); m.index + ":" + m[1]', "2:a"),
+        (r'let m = new RegExp("(?<=(\\w))\\1").exec("abba"); m[0] + ":" + m[1] + ":" + m.index', "b:b:2"),
+        (r'let m = /(?<=\k<ch>(?<ch>\w))/.exec("aa"); m.index + ":" + m.groups.ch', "2:a"),
+        (r'let m = /(?<=(a|ab))c/.exec("abc"); m[1]', "ab"),
+        (r'let m = /(?<=(ab|b))c/.exec("abc"); m[1]', "ab"),
+        (r'/(?<!foo|bar)baz/.exec("quxbaz")[0]', "baz"),
+        (r'let m = /(?<=(?<prefix>[a-z]+)-)(?<num>\d+)/i.exec("ID-99"); m.groups.prefix + ":" + m.groups.num', "ID:99"),
+        (r'/(?<=^a)b/.exec("ab")[0]', "b"),
+        (r'/(?<=\bfoo )bar/.exec("foo bar")[0]', "bar"),
+        (r'"a1 b2 a3".replace(/(?<=a)\d/g, "X")', "aX b2 aX"),
+        (r'"foo1 bar2 foo3".match(/(?<=foo)\d/g).join(",")', "1,3"),
+        (r'/a/ygusmid.flags', "dgimsuy"),
+        (r'/a/ygusmid.toString()', "/a/dgimsuy"),
+        (r'new RegExp("a", "ygd").flags', "dgy"),
+        (r'let m = /(a)(b)?/d.exec("xxa"); m.indices[0][0] + "," + m.indices[0][1] + "|" + m.indices[1][0] + "," + m.indices[1][1] + "|" + (m.indices[2] === undefined) + "|" + (m.indices.groups === undefined)', "2,3|2,3|true|true"),
+        (r'let m = /(?<first>a)(?<opt>b)?/d.exec("xxa"); m.indices.groups.first[0] + "," + m.indices.groups.first[1] + "|" + (m.indices.groups.opt === undefined) + "|" + (m.indices.groups.first === m.indices[1]) + "|" + (Object.getPrototypeOf(m.indices.groups) === null)', "2,3|true|true|true"),
+        (r'let m = "hello 123 world".match(/(?<w>\w+)\s+(?<n>\d+)/d); m.indices[0][0] + "," + m.indices[0][1] + "|" + m.indices.groups.w[0] + "," + m.indices.groups.w[1] + "|" + m.indices.groups.n[0] + "," + m.indices.groups.n[1]', "0,9|0,5|6,9"),
+        (r'let m = /(?<=(?<cur>[$#]))(?<amt>\d+)/d.exec("cost: $450!"); m.indices[0][0] + "," + m.indices[0][1] + "|" + m.indices.groups.cur[0] + "," + m.indices.groups.cur[1] + "|" + m.indices.groups.amt[0] + "," + m.indices.groups.amt[1]', "7,10|6,7|7,10"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    for source, number in [
+        (r'/(?<=foo)bar/.exec("foobar").index', 3.0),
+        (r'/(?<!foo)bar/.exec("foobar bazbar").index', 10.0),
+        (r'/(?<=a|ab)c/.exec("abc").index', 2.0),
+    ]:
+        yield source, pack(">d", number).hex()
+    for source, expected in [
+        (r'/(?<=a)b/.exec("cb") === null', "true"),
+        (r'/(?<!a)b/.exec("ab") === null', "true"),
+        (r'/(?<!foo|foobar)baz/.exec("foobarbaz") === null', "true"),
+        (r'/(?<=^a)b/.exec("xab") === null', "true"),
+        (r'/(?<=\bfoo )bar/.exec("xfoo bar") === null', "true"),
+        (r'let m = /(?<!(a))b/.exec("cb"); m[1] === undefined', "true"),
+        (r'/a/d.hasIndices', "true"),
+        (r'/a/.hasIndices', "false"),
+        (r'new RegExp("a", "dg").hasIndices', "true"),
+        (r'let m = /(a)(b)?/.exec("a"); m.indices === undefined', "true"),
+    ]:
+        yield source, expected
     # ES6 destructuring assignment expressions & bare for-in / for-of patterns.
     for source, text in [
         ("let a = 1, b = 2; [a, b] = [b, a]; `${a},${b}`", "2,1"),
