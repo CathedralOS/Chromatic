@@ -7,14 +7,15 @@ use {omega}/language/core/float/float_operations.omg;
 
 // Pure, bounded ECMA-262 RegExp bytecode compiler, iterative backtracking VM,
 // and RegExp / String.prototype RegExp methods.
-// Fails closed with Unsupported on unsupported syntax/flags (lookbehind, named
-// groups, \p{...}, d/v flags, non-ASCII case-folding, non-BMP u-flag) and with
+// Fails closed with Unsupported on unsupported syntax/flags (lookbehind,
+// \p{...}, d/v flags, non-ASCII case-folding, non-BMP u-flag) and with
 // Limit on bounded instruction, capture, backtrack, or step exhaustion.
 
 const MAX_INST: u64 = 256;
 const MAX_CLASSES: u64 = 32;
 const MAX_RANGES: u64 = 256;
 const MAX_GROUPS: u64 = 16;
+const MAX_GROUP_NAME_LEN: u64 = 32;
 const MAX_LOOPS: u64 = 8;
 const MAX_GROUP_DEPTH: u64 = 16;
 const MAX_BT: u64 = 128;
@@ -37,6 +38,12 @@ data CharClass [copy] {
     range_start: u16;
     range_stop: u16;
     flags: u8; // bit 0 = \d, 1 = \D, 2 = \w, 3 = \W, 4 = \s, 5 = \S
+}
+
+data GroupNameEntry [copy] {
+    group_num: u8;
+    len: u8;
+    units: [u16; 32];
 }
 
 data Op [copy] {
@@ -64,6 +71,8 @@ data Program {
     class_count: u64;
     ranges: [CharRange; 256];
     range_count: u64;
+    named_groups: [GroupNameEntry; 16];
+    named_count: u8;
     num_groups: u8; // number of capturing groups (excluding group 0)
     num_loops: u8;
     flags: u8;
@@ -380,43 +389,287 @@ machine decode_utf8_loop(
 
 // --- Pattern compiler ---
 
-// Count total capturing groups in pattern so backreferences \1..\15 know valid max group index.
-machine count_captures_loop(
+data RuntimeNameParse [copy] {
+    case Ok(next_pos: u64, len: u8, units: [u16; 32]);
+    case Unsupported;
+    case Limit;
+}
+
+data CaptureScan [copy] {
+    case Ok(total: u64);
+    case Unsupported;
+    case Limit;
+}
+
+machine is_runtime_id_start(
+    ch: u32
+) -> bool8
+    reaches none
+{
+    ch == 36 || ch == 95 || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+}
+
+machine is_runtime_id_part(
+    ch: u32
+) -> bool8
+    reaches none
+{
+    is_runtime_id_start(ch) || (ch >= 48 && ch <= 57) || ch == 0x200c || ch == 0x200d
+}
+
+data BracedHex [copy] {
+    valid: bool8;
+    value: u32;
+    next_pos: u64;
+}
+
+machine read_braced_hex(
+    pat: @[u16],
+    pos: u64,
+    acc: u32,
+    has_digit: bool8
+) -> BracedHex
+    requires pos <= pat.length
+    terminates by pat.length - pos
+    reaches none
+{
+    let res: BracedHex = match pos == pat.length {
+        true -> BracedHex { valid: false, value: 0, next_pos: pos },
+        false -> {
+            let ch: u16 = pat[pos];
+            match ch == 125 {
+                true -> BracedHex {
+                        valid: has_digit && acc <= 0x10ffff,
+                        value: acc,
+                        next_pos: pos + 1
+                    },
+                false -> {
+                    let nib: u32 = hex_nibble(ch);
+                    match nib >= 16 || acc > 0x10ffff {
+                        true -> BracedHex { valid: false, value: 0, next_pos: pos },
+                        false -> read_braced_hex(pat, pos + 1, acc * 16u32 + nib, true)
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+machine parse_runtime_name_loop(
+    pat: @[u16],
+    pos: u64,
+    first_char: bool8,
+    len: u64,
+    buf: [u16; 32]
+) -> RuntimeNameParse
+    requires pos <= pat.length, len <= MAX_GROUP_NAME_LEN
+    terminates by pat.length - pos
+    reaches none
+{
+    let res: RuntimeNameParse = match pos == pat.length {
+        true -> RuntimeNameParse::Unsupported,
+        false -> {
+            let ch: u16 = pat[pos];
+            match {
+                ch == 62 ->
+                    match first_char {
+                        true -> RuntimeNameParse::Unsupported,
+                        false -> RuntimeNameParse::Ok { next_pos: pos + 1, len: len as u8, units: buf }
+                    },
+                ch == 92 ->
+                    match pat.length - pos < 2 || pat[pos + 1] != 117 {
+                        true -> RuntimeNameParse::Unsupported,
+                        false ->
+                            match pat.length - pos >= 3 && pat[pos + 2] == 123 {
+                                true -> {
+                                    let bh: BracedHex = read_braced_hex(pat, pos + 3, 0, false);
+                                    let ok_char: bool8 = bh.valid && bh.value <= 0xffff && bh.next_pos > pos && bh.next_pos <= pat.length && (
+                                        match first_char {
+                                            true -> is_runtime_id_start(bh.value),
+                                            false -> is_runtime_id_part(bh.value)
+                                        }
+                                    );
+                                    match {
+                                        !ok_char -> RuntimeNameParse::Unsupported,
+                                        len >= MAX_GROUP_NAME_LEN -> RuntimeNameParse::Limit,
+                                        _ -> {
+                                            mutable next_buf: [u16; 32] = buf;
+                                            next_buf[len] = bh.value as u16;
+                                            parse_runtime_name_loop(pat, bh.next_pos, false, len + 1, next_buf)
+                                        }
+                                    }
+                                },
+                                false ->
+                                    match pat.length - pos < 6 {
+                                        true -> RuntimeNameParse::Unsupported,
+                                        false -> {
+                                            let n0: u32 = hex_nibble(pat[pos + 2]);
+                                            let n1: u32 = hex_nibble(pat[pos + 3]);
+                                            let n2: u32 = hex_nibble(pat[pos + 4]);
+                                            let n3: u32 = hex_nibble(pat[pos + 5]);
+                                            match n0 >= 16 || n1 >= 16 || n2 >= 16 || n3 >= 16 {
+                                                true -> RuntimeNameParse::Unsupported,
+                                                false -> {
+                                                    let cp: u32 = n0 * 4096u32 + n1 * 256u32 + n2 * 16u32 + n3;
+                                                    let ok_char: bool8 = match first_char {
+                                                        true -> is_runtime_id_start(cp),
+                                                        false -> is_runtime_id_part(cp)
+                                                    };
+                                                    match {
+                                                        !ok_char -> RuntimeNameParse::Unsupported,
+                                                        len >= MAX_GROUP_NAME_LEN -> RuntimeNameParse::Limit,
+                                                        _ -> {
+                                                            mutable next_buf: [u16; 32] = buf;
+                                                            next_buf[len] = cp as u16;
+                                                            parse_runtime_name_loop(pat, pos + 6, false, len + 1, next_buf)
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                            }
+                    },
+                _ -> {
+                    let cp: u32 = ch as u32;
+                    let ok_char: bool8 = match first_char {
+                        true -> is_runtime_id_start(cp),
+                        false -> is_runtime_id_part(cp)
+                    };
+                    match {
+                        !ok_char -> RuntimeNameParse::Unsupported,
+                        len >= MAX_GROUP_NAME_LEN -> RuntimeNameParse::Limit,
+                        _ -> {
+                            mutable next_buf: [u16; 32] = buf;
+                            next_buf[len] = ch;
+                            parse_runtime_name_loop(pat, pos + 1, false, len + 1, next_buf)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+machine parse_runtime_group_name(
+    pat: @[u16],
+    open_angle: u64
+) -> RuntimeNameParse
+    requires open_angle <= pat.length
+    reaches none
+{
+    let res: RuntimeNameParse = match open_angle >= pat.length || pat[open_angle] != 60 {
+        true -> RuntimeNameParse::Unsupported,
+        false -> {
+            mutable empty: [u16; 32];
+            parse_runtime_name_loop(pat, open_angle + 1, true, 0, empty)
+        }
+    };
+    res
+}
+
+machine find_named_group_loop(
+    named: @[GroupNameEntry; 16],
+    count: u64,
+    target: @[u16],
+    idx: u64
+) -> u8
+    requires count <= MAX_GROUPS, idx <= count
+    terminates by count - idx
+    reaches none
+{
+    let found: u8 = match idx == count {
+        true -> 0,
+        false -> {
+            let entry: GroupNameEntry = named[idx];
+            let elen: u64 = entry.len as u64;
+            match elen == target.length && elen <= MAX_GROUP_NAME_LEN && |heap|::units_eq(@entry.units[..elen], target, 0) {
+                true -> entry.group_num,
+                false -> find_named_group_loop(named, count, target, idx + 1)
+            }
+        }
+    };
+    found
+}
+
+machine find_named_group(
+    named: @[GroupNameEntry; 16],
+    count: u8,
+    target: @[u16]
+) -> u8
+    reaches none
+{
+    let c: u64 = count as u64;
+    transition c <= MAX_GROUPS {
+        true -> find_named_group_loop(named, c, target, 0),
+        false -> 0
+    }
+}
+
+// Count total capturing groups and collect all (?<name>...) entries so numbered
+// and named backreferences (including forward references) resolve in compile_loop.
+machine scan_captures_loop(
     pat: @[u16],
     pos: u64,
     in_class: bool8,
-    count: u64
-) -> u64
+    count: u64,
+    prog: @mutable Program
+) -> CaptureScan
     requires pos <= pat.length, count <= pos
     terminates by pat.length - pos
     reaches none
 {
-    let total: u64 = match pos == pat.length {
-        true -> count,
+    let res: CaptureScan = match pos == pat.length {
+        true -> CaptureScan::Ok { total: count },
         false -> {
             let ch: u16 = pat[pos];
             match {
                 ch == 92 ->
                     match pos + 1 < pat.length {
-                        true -> count_captures_loop(pat, pos + 2, in_class, count),
-                        false -> count
+                        true -> scan_captures_loop(pat, pos + 2, in_class, count, prog),
+                        false -> CaptureScan::Ok { total: count }
                     },
                 in_class ->
                     match ch == 93 {
-                        true -> count_captures_loop(pat, pos + 1, false, count),
-                        false -> count_captures_loop(pat, pos + 1, true, count)
+                        true -> scan_captures_loop(pat, pos + 1, false, count, prog),
+                        false -> scan_captures_loop(pat, pos + 1, true, count, prog)
                     },
-                ch == 91 -> count_captures_loop(pat, pos + 1, true, count),
+                ch == 91 -> scan_captures_loop(pat, pos + 1, true, count, prog),
                 ch == 40 ->
                     match pos + 1 < pat.length && pat[pos + 1] == 63 {
-                        true -> count_captures_loop(pat, pos + 1, false, count),
-                        false -> count_captures_loop(pat, pos + 1, false, count + 1)
+                        true ->
+                            match pos + 2 < pat.length && pat[pos + 2] == 60 && !(pos + 3 < pat.length && (pat[pos + 3] == 61 || pat[pos + 3] == 33)) {
+                                false -> scan_captures_loop(pat, pos + 1, false, count, prog),
+                                true ->
+                                    match parse_runtime_group_name(pat, pos + 2) {
+                                        RuntimeNameParse::Unsupported -> CaptureScan::Unsupported,
+                                        RuntimeNameParse::Limit -> CaptureScan::Limit,
+                                        RuntimeNameParse::Ok { next_pos, len, units } -> {
+                                            let next_count: u64 = count + 1;
+                                            let nlen: u64 = len as u64;
+                                            match {
+                                                next_pos <= pos || next_pos > pat.length || nlen > MAX_GROUP_NAME_LEN -> CaptureScan::Unsupported,
+                                                next_count >= MAX_GROUPS || (prog.named_count as u64) >= MAX_GROUPS -> CaptureScan::Limit,
+                                                find_named_group(@prog.named_groups, prog.named_count, @units[..nlen]) != 0 -> CaptureScan::Unsupported,
+                                                _ -> {
+                                                    let nidx: u64 = prog.named_count as u64;
+                                                    prog.named_groups[nidx] = GroupNameEntry { group_num: next_count as u8, len: len, units: units };
+                                                    prog.named_count = prog.named_count + 1;
+                                                    scan_captures_loop(pat, next_pos, false, next_count, prog)
+                                                }
+                                            }
+                                        }
+                                    }
+                            },
+                        false -> scan_captures_loop(pat, pos + 1, false, count + 1, prog)
                     },
-                _ -> count_captures_loop(pat, pos + 1, false, count)
+                _ -> scan_captures_loop(pat, pos + 1, false, count, prog)
             }
         }
     };
-    total
+    res
 }
 
 machine emit_op(
@@ -740,6 +993,7 @@ machine parse_escape(
                         true -> EscAtom::Char { ch: (pat[pos + 2] % 32u16), next_pos: pos + 3 },
                         false -> EscAtom::Unsupported
                     },
+                ch == 107 && in_class && !unicode_flag -> EscAtom::Char { ch: 107, next_pos: pos + 2 },
                 ch == 112 || ch == 80 || ch == 107 -> EscAtom::Unsupported, // \p \P \k
                 ch >= 49 && ch <= 57 ->
                     match in_class {
@@ -1262,7 +1516,46 @@ machine compile_loop(
                                                     stack[depth + 1] = make_group_frame(gkind, 0, gstart, prog.num_groups + 1, gstart);
                                                     compile_loop(pat, pos + 3, total_caps, prog, stack, depth + 1, false, 0, 0, 0)
                                                 },
-                                                _ -> CompileStatus::Unsupported // lookbehind / named / modifiers
+                                                pat[pos + 2] == 60 && !(pos + 3 < pat.length && (pat[pos + 3] == 61 || pat[pos + 3] == 33)) ->
+                                                    // (?<name>...)
+                                                    match parse_runtime_group_name(pat, pos + 2) {
+                                                        RuntimeNameParse::Unsupported -> CompileStatus::Unsupported,
+                                                        RuntimeNameParse::Limit -> CompileStatus::Limit,
+                                                        RuntimeNameParse::Ok { next_pos, len as _, units as _ } ->
+                                                            match {
+                                                                next_pos <= pos || next_pos > pat.length -> CompileStatus::Unsupported,
+                                                                (prog.num_groups as u64) + 1 >= MAX_GROUPS -> CompileStatus::Limit,
+                                                                _ -> {
+                                                                    let gnum: u8 = prog.num_groups + 1;
+                                                                    prog.num_groups = gnum;
+                                                                    let gstart: u16 = prog.op_count as u16;
+                                                                    match emit_op(prog, Op::SaveStart { group: gnum }) {
+                                                                        CompileStatus::Ok ->
+                                                                            match prog.op_count > MAX_INST {
+                                                                                true -> CompileStatus::Limit,
+                                                                                false -> {
+                                                                                    let body_start: u16 = prog.op_count as u16;
+                                                                                    stack[depth + 1] = make_group_frame(1, gnum, gstart, gnum, body_start);
+                                                                                    compile_loop(
+                                                                                        pat,
+                                                                                        next_pos,
+                                                                                        total_caps,
+                                                                                        prog,
+                                                                                        stack,
+                                                                                        depth + 1,
+                                                                                        false,
+                                                                                        0,
+                                                                                        0,
+                                                                                        0
+                                                                                    )
+                                                                                }
+                                                                            },
+                                                                        err -> err
+                                                                    }
+                                                                }
+                                                            }
+                                                    },
+                                                _ -> CompileStatus::Unsupported // lookbehind / modifiers
                                             },
                                         false ->
                                             match (prog.num_groups as u64) + 1 >= MAX_GROUPS {
@@ -1435,47 +1728,81 @@ machine compile_loop(
                         },
                         ch == 92 -> {
                             let astart: u16 = prog.op_count as u16;
-                            match parse_escape(pat, pos, false, total_caps, unicode_flag) {
-                                EscAtom::Unsupported -> CompileStatus::Unsupported,
-                                EscAtom::Boundary { negated, next_pos } ->
-                                    match next_pos <= pat.length && next_pos > pos {
-                                        false -> CompileStatus::Unsupported,
-                                        true ->
-                                            match emit_op(prog, Op::WordBoundary { negated: negated }) {
-                                                CompileStatus::Ok -> compile_loop(pat, next_pos, total_caps, prog, stack, depth, false, 0, 0, 0),
+                            match pos + 1 < pat.length && pat[pos + 1] == 107 {
+                                true ->
+                                    match prog.named_count > 0 || unicode_flag {
+                                        false ->
+                                            match emit_op(prog, Op::Char { ch: 107, icase: icase }) {
+                                                CompileStatus::Ok -> compile_loop(pat, pos + 2, total_caps, prog, stack, depth, true, astart, 1, 0),
                                                 err -> err
+                                            },
+                                        true ->
+                                            match parse_runtime_group_name(pat, pos + 2) {
+                                                RuntimeNameParse::Unsupported -> CompileStatus::Unsupported,
+                                                RuntimeNameParse::Limit -> CompileStatus::Limit,
+                                                RuntimeNameParse::Ok { next_pos, len, units } -> {
+                                                    let nlen: u64 = len as u64;
+                                                    match next_pos > pos && next_pos <= pat.length && nlen <= MAX_GROUP_NAME_LEN {
+                                                        false -> CompileStatus::Unsupported,
+                                                        true -> {
+                                                            let gnum: u8 = find_named_group(@prog.named_groups, prog.named_count, @units[..nlen]);
+                                                            match gnum == 0 {
+                                                                true -> CompileStatus::Unsupported,
+                                                                false ->
+                                                                    match emit_op(prog, Op::Backref { group: gnum, icase: icase }) {
+                                                                        CompileStatus::Ok ->
+                                                                            compile_loop(pat, next_pos, total_caps, prog, stack, depth, true, astart, 1, 0),
+                                                                        err -> err
+                                                                    }
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                             }
                                     },
-                                EscAtom::Char { ch as ec, next_pos } ->
-                                    match next_pos <= pat.length && next_pos > pos {
-                                        false -> CompileStatus::Unsupported,
-                                        true ->
-                                            match emit_op(prog, Op::Char { ch: ec, icase: icase }) {
-                                                CompileStatus::Ok -> compile_loop(pat, next_pos, total_caps, prog, stack, depth, true, astart, 1, 0),
-                                                err -> err
-                                            }
-                                    },
-                                EscAtom::Shorthand { flag_bit, next_pos } ->
-                                    match {
-                                        next_pos > pat.length || next_pos <= pos -> CompileStatus::Unsupported,
-                                        prog.class_count >= MAX_CLASSES -> CompileStatus::Limit,
-                                        _ -> {
-                                            let cid: u64 = prog.class_count;
-                                            prog.classes[cid] = CharClass { range_start: 0, range_stop: 0, flags: flag_bit };
-                                            prog.class_count = cid + 1;
-                                            match emit_op(prog, Op::Class { class_id: cid as u16, negated: false, icase: icase }) {
-                                                CompileStatus::Ok -> compile_loop(pat, next_pos, total_caps, prog, stack, depth, true, astart, 1, 0),
-                                                err -> err
-                                            }
-                                        }
-                                    },
-                                EscAtom::Backref { group, next_pos } ->
-                                    match next_pos <= pat.length && next_pos > pos {
-                                        false -> CompileStatus::Unsupported,
-                                        true ->
-                                            match emit_op(prog, Op::Backref { group: group, icase: icase }) {
-                                                CompileStatus::Ok -> compile_loop(pat, next_pos, total_caps, prog, stack, depth, true, astart, 1, 0),
-                                                err -> err
+                                false ->
+                                    match parse_escape(pat, pos, false, total_caps, unicode_flag) {
+                                        EscAtom::Unsupported -> CompileStatus::Unsupported,
+                                        EscAtom::Boundary { negated, next_pos } ->
+                                            match next_pos <= pat.length && next_pos > pos {
+                                                false -> CompileStatus::Unsupported,
+                                                true ->
+                                                    match emit_op(prog, Op::WordBoundary { negated: negated }) {
+                                                        CompileStatus::Ok -> compile_loop(pat, next_pos, total_caps, prog, stack, depth, false, 0, 0, 0),
+                                                        err -> err
+                                                    }
+                                            },
+                                        EscAtom::Char { ch as ec, next_pos } ->
+                                            match next_pos <= pat.length && next_pos > pos {
+                                                false -> CompileStatus::Unsupported,
+                                                true ->
+                                                    match emit_op(prog, Op::Char { ch: ec, icase: icase }) {
+                                                        CompileStatus::Ok -> compile_loop(pat, next_pos, total_caps, prog, stack, depth, true, astart, 1, 0),
+                                                        err -> err
+                                                    }
+                                            },
+                                        EscAtom::Shorthand { flag_bit, next_pos } ->
+                                            match {
+                                                next_pos > pat.length || next_pos <= pos -> CompileStatus::Unsupported,
+                                                prog.class_count >= MAX_CLASSES -> CompileStatus::Limit,
+                                                _ -> {
+                                                    let cid: u64 = prog.class_count;
+                                                    prog.classes[cid] = CharClass { range_start: 0, range_stop: 0, flags: flag_bit };
+                                                    prog.class_count = cid + 1;
+                                                    match emit_op(prog, Op::Class { class_id: cid as u16, negated: false, icase: icase }) {
+                                                        CompileStatus::Ok -> compile_loop(pat, next_pos, total_caps, prog, stack, depth, true, astart, 1, 0),
+                                                        err -> err
+                                                    }
+                                                }
+                                            },
+                                        EscAtom::Backref { group, next_pos } ->
+                                            match next_pos <= pat.length && next_pos > pos {
+                                                false -> CompileStatus::Unsupported,
+                                                true ->
+                                                    match emit_op(prog, Op::Backref { group: group, icase: icase }) {
+                                                        CompileStatus::Ok -> compile_loop(pat, next_pos, total_caps, prog, stack, depth, true, astart, 1, 0),
+                                                        err -> err
+                                                    }
                                             }
                                     }
                             }
@@ -1511,17 +1838,22 @@ machine compile_pattern(
             prog.op_count = 0;
             prog.class_count = 0;
             prog.range_count = 0;
+            prog.named_count = 0;
             prog.num_groups = 0;
             prog.num_loops = 0;
             prog.flags = flags;
-            let total_caps: u64 = count_captures_loop(pat, 0, false, 0);
-            match emit_op(prog, Op::SaveStart { group: 0 }) {
-                CompileStatus::Ok -> {
-                    mutable stack: [GroupFrame; 16];
-                    stack[0] = make_group_frame(0, 0, 0, 1, 1);
-                    compile_loop(pat, 0, total_caps, prog, @mutable stack, 0, false, 0, 0, 0)
-                },
-                err -> err
+            match scan_captures_loop(pat, 0, false, 0, prog) {
+                CaptureScan::Unsupported -> CompileStatus::Unsupported,
+                CaptureScan::Limit -> CompileStatus::Limit,
+                CaptureScan::Ok { total as total_caps } ->
+                    match emit_op(prog, Op::SaveStart { group: 0 }) {
+                        CompileStatus::Ok -> {
+                            mutable stack: [GroupFrame; 16];
+                            stack[0] = make_group_frame(0, 0, 0, 1, 1);
+                            compile_loop(pat, 0, total_caps, prog, @mutable stack, 0, false, 0, 0, 0)
+                        },
+                        err -> err
+                    }
             }
         }
     };
@@ -3146,6 +3478,113 @@ machine populate_exec_array(
     res
 }
 
+machine populate_match_groups_loop(
+    prog: @Program,
+    groups_obj: u64,
+    input: @[u16],
+    cap_start: @[u64; 16],
+    cap_end: @[u64; 16],
+    total: u64,
+    idx: u64,
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16]
+) -> RegExpResult
+    requires total <= MAX_GROUPS, idx <= total
+    terminates by total - idx
+    reaches none
+{
+    let res: RegExpResult = match idx == total {
+        true -> RegExpResult::Value { value: |primitive|::Value::Object { id: groups_obj } },
+        false -> {
+            let entry: GroupNameEntry = prog.named_groups[idx];
+            let elen: u64 = entry.len as u64;
+            let gnum: u64 = entry.group_num as u64;
+            match elen > MAX_GROUP_NAME_LEN || gnum >= MAX_GROUPS {
+                true -> RegExpResult::Limit,
+                false -> {
+                    let cs: u64 = cap_start[gnum];
+                    let ce: u64 = cap_end[gnum];
+                    match cs == NO_POS || ce == NO_POS {
+                        true ->
+                            match |heap|::object_set(@mutable env.heap, groups_obj, @entry.units[..elen], |primitive|::Value::Undefined) {
+                                |heap|::Outcome::Ready ->
+                                    populate_match_groups_loop(prog, groups_obj, input, cap_start, cap_end, total, idx + 1, env, env_units),
+                                |heap|::Outcome::Limit -> RegExpResult::Limit,
+                                |heap|::Outcome::Unsupported -> RegExpResult::Unsupported
+                            },
+                        false ->
+                            match cs <= ce && ce <= input.length {
+                                false -> RegExpResult::Unsupported,
+                                true ->
+                                    match intern_env_units(@input[cs..ce], env, env_units) {
+                                        EnvStrResult::Limit -> RegExpResult::Limit,
+                                        EnvStrResult::Ok { start, stop } ->
+                                            match |heap|::object_set(
+                                                    @mutable env.heap,
+                                                    groups_obj,
+                                                    @entry.units[..elen],
+                                                    |primitive|::Value::String { start: start, stop: stop }
+                                                ) {
+                                                |heap|::Outcome::Ready ->
+                                                    populate_match_groups_loop(prog, groups_obj, input, cap_start, cap_end, total, idx + 1, env, env_units),
+                                                |heap|::Outcome::Limit -> RegExpResult::Limit,
+                                                |heap|::Outcome::Unsupported -> RegExpResult::Unsupported
+                                            }
+                                    }
+                            }
+                    }
+                }
+            }
+        }
+    };
+    res
+}
+
+machine finalize_exec_array(
+    prog: @Program,
+    arr_id: u64,
+    input: @[u16],
+    cap_start: @[u64; 16],
+    cap_end: @[u64; 16],
+    total: u64,
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16]
+) -> RegExpResult
+    requires total <= MAX_GROUPS
+    reaches none
+{
+    let res: RegExpResult = match populate_exec_array(arr_id, input, cap_start, cap_end, total, 0, env, env_units) {
+        RegExpResult::Limit -> RegExpResult::Limit,
+        RegExpResult::Unsupported -> RegExpResult::Unsupported,
+        RegExpResult::Value { value as arr_val } ->
+            match prog.named_count == 0 {
+                true -> RegExpResult::Value { value: arr_val },
+                false -> {
+                    let nc: u64 = prog.named_count as u64;
+                    match nc > MAX_GROUPS {
+                        true -> RegExpResult::Limit,
+                        false ->
+                            match |heap|::alloc_object_with_proto(@mutable env.heap, |heap|::Proto::Null) {
+                                |heap|::AllocResult::Limit -> RegExpResult::Limit,
+                                |heap|::AllocResult::Ready { id as groups_obj } ->
+                                    match populate_match_groups_loop(prog, groups_obj, input, cap_start, cap_end, nc, 0, env, env_units) {
+                                        RegExpResult::Limit -> RegExpResult::Limit,
+                                        RegExpResult::Unsupported -> RegExpResult::Unsupported,
+                                        RegExpResult::Value { value as groups_val } ->
+                                            match |heap|::array_set_match_groups(@mutable env.heap, arr_id, groups_val) {
+                                                |heap|::Outcome::Ready -> RegExpResult::Value { value: arr_val },
+                                                |heap|::Outcome::Limit -> RegExpResult::Limit,
+                                                |heap|::Outcome::Unsupported -> RegExpResult::Unsupported
+                                            }
+                                    }
+                            }
+                    }
+                }
+            }
+    };
+    res
+}
+
 machine exec_on_units(
     re_id: u64,
     input: @[u16],
@@ -3201,7 +3640,7 @@ machine exec_on_units(
                                         input_env_start,
                                         input_env_stop
                                     );
-                                    populate_exec_array(arr_id, input, @cap_start, @cap_end, total, 0, env, env_units)
+                                    finalize_exec_array(@prog, arr_id, input, @cap_start, @cap_end, total, env, env_units)
                                 }
                             }
                     }
@@ -3534,13 +3973,13 @@ public machine str_match(
                                                                         start,
                                                                         stop
                                                                     );
-                                                                    populate_exec_array(
+                                                                    finalize_exec_array(
+                                                                        @prog,
                                                                         arr_id,
                                                                         @input_buf[..len],
                                                                         @cap_start,
                                                                         @cap_end,
                                                                         total,
-                                                                        0,
                                                                         env,
                                                                         env_units
                                                                     )
@@ -3561,7 +4000,24 @@ public machine str_match(
     res
 }
 
-// Expand ECMA-262 GetSubstitution ($$, $&, $`, $', $1..$15) into out[out_pos..].
+machine find_u16_char(
+    units: @[u16],
+    pos: u64,
+    needle: u16
+) -> u64
+    requires pos <= units.length
+    terminates by units.length - pos
+    reaches none
+{
+    let found: u64 = match {
+        pos == units.length -> NO_POS,
+        units[pos] == needle -> pos,
+        _ -> find_u16_char(units, pos + 1, needle)
+    };
+    found
+}
+
+// Expand ECMA-262 GetSubstitution ($$, $&, $`, $', $1..$15, $<name>) into out[out_pos..].
 machine write_substitution(
     repl: @[u16],
     rpos: u64,
@@ -3571,6 +4027,8 @@ machine write_substitution(
     cap_start: @[u64; 16],
     cap_end: @[u64; 16],
     num_groups: u8,
+    named_groups: @[GroupNameEntry; 16],
+    named_count: u8,
     out: @mutable [u16],
     out_pos: u64
 ) -> WriteRes
@@ -3588,7 +4046,7 @@ machine write_substitution(
                         true -> WriteRes::Limit,
                         false -> {
                             out[out_pos] = ch;
-                            write_substitution(repl, rpos + 1, input, ms, me, cap_start, cap_end, num_groups, out, out_pos + 1)
+                            write_substitution(repl, rpos + 1, input, ms, me, cap_start, cap_end, num_groups, named_groups, named_count, out, out_pos + 1)
                         }
                     },
                 true -> {
@@ -3599,7 +4057,20 @@ machine write_substitution(
                                 true -> WriteRes::Limit,
                                 false -> {
                                     out[out_pos] = 36;
-                                    write_substitution(repl, rpos + 2, input, ms, me, cap_start, cap_end, num_groups, out, out_pos + 1)
+                                    write_substitution(
+                                        repl,
+                                        rpos + 2,
+                                        input,
+                                        ms,
+                                        me,
+                                        cap_start,
+                                        cap_end,
+                                        num_groups,
+                                        named_groups,
+                                        named_count,
+                                        out,
+                                        out_pos + 1
+                                    )
                                 }
                             },
                         nx == 38 -> {
@@ -3608,7 +4079,20 @@ machine write_substitution(
                                 true -> WriteRes::Limit,
                                 false -> {
                                     copy_u16(@input[ms..me], @mutable out[out_pos..out_pos + mlen], 0);
-                                    write_substitution(repl, rpos + 2, input, ms, me, cap_start, cap_end, num_groups, out, out_pos + mlen)
+                                    write_substitution(
+                                        repl,
+                                        rpos + 2,
+                                        input,
+                                        ms,
+                                        me,
+                                        cap_start,
+                                        cap_end,
+                                        num_groups,
+                                        named_groups,
+                                        named_count,
+                                        out,
+                                        out_pos + mlen
+                                    )
                                 }
                             }
                         },
@@ -3617,7 +4101,20 @@ machine write_substitution(
                                 true -> WriteRes::Limit,
                                 false -> {
                                     copy_u16(@input[..ms], @mutable out[out_pos..out_pos + ms], 0);
-                                    write_substitution(repl, rpos + 2, input, ms, me, cap_start, cap_end, num_groups, out, out_pos + ms)
+                                    write_substitution(
+                                        repl,
+                                        rpos + 2,
+                                        input,
+                                        ms,
+                                        me,
+                                        cap_start,
+                                        cap_end,
+                                        num_groups,
+                                        named_groups,
+                                        named_count,
+                                        out,
+                                        out_pos + ms
+                                    )
                                 }
                             },
                         nx == 39 -> {
@@ -3626,10 +4123,139 @@ machine write_substitution(
                                 true -> WriteRes::Limit,
                                 false -> {
                                     copy_u16(@input[me..], @mutable out[out_pos..out_pos + slen], 0);
-                                    write_substitution(repl, rpos + 2, input, ms, me, cap_start, cap_end, num_groups, out, out_pos + slen)
+                                    write_substitution(
+                                        repl,
+                                        rpos + 2,
+                                        input,
+                                        ms,
+                                        me,
+                                        cap_start,
+                                        cap_end,
+                                        num_groups,
+                                        named_groups,
+                                        named_count,
+                                        out,
+                                        out_pos + slen
+                                    )
                                 }
                             }
                         },
+                        nx == 60 ->
+                            match named_count == 0 {
+                                true ->
+                                    match out.length - out_pos < 2 {
+                                        true -> WriteRes::Limit,
+                                        false -> {
+                                            out[out_pos] = 36;
+                                            out[out_pos + 1] = 60;
+                                            write_substitution(
+                                                repl,
+                                                rpos + 2,
+                                                input,
+                                                ms,
+                                                me,
+                                                cap_start,
+                                                cap_end,
+                                                num_groups,
+                                                named_groups,
+                                                named_count,
+                                                out,
+                                                out_pos + 2
+                                            )
+                                        }
+                                    },
+                                false -> {
+                                    let gt: u64 = find_u16_char(repl, rpos + 2, 62);
+                                    match gt == NO_POS || gt < rpos + 2 || gt >= repl.length {
+                                        true ->
+                                            match out.length - out_pos < 2 {
+                                                true -> WriteRes::Limit,
+                                                false -> {
+                                                    out[out_pos] = 36;
+                                                    out[out_pos + 1] = 60;
+                                                    write_substitution(
+                                                        repl,
+                                                        rpos + 2,
+                                                        input,
+                                                        ms,
+                                                        me,
+                                                        cap_start,
+                                                        cap_end,
+                                                        num_groups,
+                                                        named_groups,
+                                                        named_count,
+                                                        out,
+                                                        out_pos + 2
+                                                    )
+                                                }
+                                            },
+                                        false -> {
+                                            let gnum: u8 = find_named_group(named_groups, named_count, @repl[rpos + 2..gt]);
+                                            let gidx: u64 = gnum as u64;
+                                            match gidx == 0 || gidx >= MAX_GROUPS {
+                                                true ->
+                                                    write_substitution(
+                                                        repl,
+                                                        gt + 1,
+                                                        input,
+                                                        ms,
+                                                        me,
+                                                        cap_start,
+                                                        cap_end,
+                                                        num_groups,
+                                                        named_groups,
+                                                        named_count,
+                                                        out,
+                                                        out_pos
+                                                    ),
+                                                false -> {
+                                                    let cs: u64 = cap_start[gidx];
+                                                    let ce: u64 = cap_end[gidx];
+                                                    match cs == NO_POS || ce == NO_POS {
+                                                        true ->
+                                                            write_substitution(
+                                                                repl,
+                                                                gt + 1,
+                                                                input,
+                                                                ms,
+                                                                me,
+                                                                cap_start,
+                                                                cap_end,
+                                                                num_groups,
+                                                                named_groups,
+                                                                named_count,
+                                                                out,
+                                                                out_pos
+                                                            ),
+                                                        false ->
+                                                            match cs <= ce && ce <= input.length && ce - cs <= out.length - out_pos {
+                                                                false -> WriteRes::Limit,
+                                                                true -> {
+                                                                    let glen: u64 = ce - cs;
+                                                                    copy_u16(@input[cs..ce], @mutable out[out_pos..out_pos + glen], 0);
+                                                                    write_substitution(
+                                                                        repl,
+                                                                        gt + 1,
+                                                                        input,
+                                                                        ms,
+                                                                        me,
+                                                                        cap_start,
+                                                                        cap_end,
+                                                                        num_groups,
+                                                                        named_groups,
+                                                                        named_count,
+                                                                        out,
+                                                                        out_pos + glen
+                                                                    )
+                                                                }
+                                                            }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            },
                         nx >= 48 && nx <= 57 -> {
                             let d1: u64 = (nx - 48) as u64;
                             let has_d2: bool8 = rpos + 2 < repl.length && repl[rpos + 2] >= 48 && repl[rpos + 2] <= 57;
@@ -3646,7 +4272,20 @@ machine write_substitution(
                                         true -> WriteRes::Limit,
                                         false -> {
                                             out[out_pos] = 36;
-                                            write_substitution(repl, rpos + 1, input, ms, me, cap_start, cap_end, num_groups, out, out_pos + 1)
+                                            write_substitution(
+                                                repl,
+                                                rpos + 1,
+                                                input,
+                                                ms,
+                                                me,
+                                                cap_start,
+                                                cap_end,
+                                                num_groups,
+                                                named_groups,
+                                                named_count,
+                                                out,
+                                                out_pos + 1
+                                            )
                                         }
                                     },
                                 true -> {
@@ -3661,14 +4300,41 @@ machine write_substitution(
                                     let cs: u64 = cap_start[gidx];
                                     let ce: u64 = cap_end[gidx];
                                     match cs == NO_POS || ce == NO_POS {
-                                        true -> write_substitution(repl, rpos + step, input, ms, me, cap_start, cap_end, num_groups, out, out_pos),
+                                        true ->
+                                            write_substitution(
+                                                repl,
+                                                rpos + step,
+                                                input,
+                                                ms,
+                                                me,
+                                                cap_start,
+                                                cap_end,
+                                                num_groups,
+                                                named_groups,
+                                                named_count,
+                                                out,
+                                                out_pos
+                                            ),
                                         false ->
                                             match cs <= ce && ce <= input.length && ce - cs <= out.length - out_pos {
                                                 false -> WriteRes::Limit,
                                                 true -> {
                                                     let glen: u64 = ce - cs;
                                                     copy_u16(@input[cs..ce], @mutable out[out_pos..out_pos + glen], 0);
-                                                    write_substitution(repl, rpos + step, input, ms, me, cap_start, cap_end, num_groups, out, out_pos + glen)
+                                                    write_substitution(
+                                                        repl,
+                                                        rpos + step,
+                                                        input,
+                                                        ms,
+                                                        me,
+                                                        cap_start,
+                                                        cap_end,
+                                                        num_groups,
+                                                        named_groups,
+                                                        named_count,
+                                                        out,
+                                                        out_pos + glen
+                                                    )
                                                 }
                                             }
                                     }
@@ -3680,7 +4346,20 @@ machine write_substitution(
                                 true -> WriteRes::Limit,
                                 false -> {
                                     out[out_pos] = 36;
-                                    write_substitution(repl, rpos + 1, input, ms, me, cap_start, cap_end, num_groups, out, out_pos + 1)
+                                    write_substitution(
+                                        repl,
+                                        rpos + 1,
+                                        input,
+                                        ms,
+                                        me,
+                                        cap_start,
+                                        cap_end,
+                                        num_groups,
+                                        named_groups,
+                                        named_count,
+                                        out,
+                                        out_pos + 1
+                                    )
                                 }
                             }
                     }
@@ -3759,7 +4438,8 @@ machine replace_string_loop(
                             let p1: u64 = out_pos + pre;
                             let me: u64 = found + needle.length;
                             mutable empty_caps: [u64; 16];
-                            match write_substitution(repl, 0, input, found, me, @empty_caps, @empty_caps, 0, out, p1) {
+                            mutable empty_named: [GroupNameEntry; 16];
+                            match write_substitution(repl, 0, input, found, me, @empty_caps, @empty_caps, 0, @empty_named, 0, out, p1) {
                                 WriteRes::Limit -> WriteRes::Limit,
                                 WriteRes::Ok { written as p2 } ->
                                     match p2 > out.length {
@@ -3853,7 +4533,20 @@ machine replace_regexp_loop(
                                 false -> {
                                     copy_u16(@input[last_copied..ms], @mutable out[out_pos..out_pos + pre], 0);
                                     let p1: u64 = out_pos + pre;
-                                    match write_substitution(repl, 0, input, ms, me, @cap_start, @cap_end, prog.num_groups, out, p1) {
+                                    match write_substitution(
+                                            repl,
+                                            0,
+                                            input,
+                                            ms,
+                                            me,
+                                            @cap_start,
+                                            @cap_end,
+                                            prog.num_groups,
+                                            @prog.named_groups,
+                                            prog.named_count,
+                                            out,
+                                            p1
+                                        ) {
                                         WriteRes::Limit -> WriteRes::Limit,
                                         WriteRes::Ok { written as p2 } ->
                                             match p2 > out.length {
@@ -3967,6 +4660,8 @@ machine run_replace_with_repl(
                                                                     @cap_start,
                                                                     @cap_end,
                                                                     prog.num_groups,
+                                                                    @prog.named_groups,
+                                                                    prog.named_count,
                                                                     @mutable units[base..],
                                                                     ms
                                                                 ) {
