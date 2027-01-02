@@ -33,6 +33,7 @@ data FunctionFrame [copy] {
     is_expr: bool8;
     is_arrow: bool8;
     is_generator: bool8;
+    is_async: bool8;
     is_concise: bool8;
     is_class_method: bool8;
     is_obj_method: bool8;
@@ -53,6 +54,7 @@ data PendingFuncMeta [copy] {
     is_expr: bool8;
     is_arrow: bool8;
     is_generator: bool8;
+    is_async: bool8;
     is_class_method: bool8;
     is_obj_method: bool8;
     accessor: u8;
@@ -245,7 +247,7 @@ machine in_non_arrow_func_header(
     reaches none
 {
     current.pending_func_count > 0 && current.pending_func_count <= stack.pending_funcs.length && !stack.pending_funcs[current.pending_func_count - 1].is_arrow
-        && !(phase in |grammar|::Phase::FunctionName) && !(phase in |grammar|::Phase::GenDeclName)
+        && !(phase in |grammar|::Phase::FunctionName) && !(phase in |grammar|::Phase::GenDeclName) && !(phase in |grammar|::Phase::AsyncDeclName)
 }
 
 public machine forbid_arguments(
@@ -275,7 +277,7 @@ public machine allow_yield_expr(
     reaches none
 {
     let in_any_header: bool8 = current.pending_func_count > 0 && current.pending_func_count <= stack.pending_funcs.length && !(phase in |grammar|::Phase::FunctionName)
-        && !(phase in |grammar|::Phase::GenDeclName);
+        && !(phase in |grammar|::Phase::GenDeclName) && !(phase in |grammar|::Phase::AsyncDeclName);
     let in_field: bool8 = current.used <= stack.frames.length && current.frame_base <= current.used && has_class_field_init_in_range(
         stack,
         current.frame_base,
@@ -298,7 +300,7 @@ public machine forbid_yield(
         current.used
     );
     let in_any_header: bool8 = current.pending_func_count > 0 && current.pending_func_count <= stack.pending_funcs.length && !(phase in |grammar|::Phase::FunctionName)
-        && !(phase in |grammar|::Phase::GenDeclName);
+        && !(phase in |grammar|::Phase::GenDeclName) && !(phase in |grammar|::Phase::AsyncDeclName);
     let res: bool8 = match {
         in_field -> false,
         in_any_header -> {
@@ -310,6 +312,24 @@ public machine forbid_yield(
     res
 }
 
+public machine allow_await_expr(
+    stack: @Stack,
+    current: Cursor,
+    phase: |grammar|::Phase
+) -> bool8
+    reaches none
+{
+    let in_any_header: bool8 = current.pending_func_count > 0 && current.pending_func_count <= stack.pending_funcs.length && !(phase in |grammar|::Phase::FunctionName)
+        && !(phase in |grammar|::Phase::GenDeclName) && !(phase in |grammar|::Phase::AsyncDeclName);
+    let in_field: bool8 = current.used <= stack.frames.length && current.frame_base <= current.used && has_class_field_init_in_range(
+        stack,
+        current.frame_base,
+        current.used
+    );
+    let from_func: bool8 = current.functions > 0 && current.functions <= stack.functions.length && stack.functions[current.functions - 1].is_async;
+    !in_any_header && !in_field && from_func
+}
+
 public machine forbid_await(
     stack: @Stack,
     current: Cursor,
@@ -317,14 +337,22 @@ public machine forbid_await(
 ) -> bool8
     reaches none
 {
-    let suppressed: bool8 = in_non_arrow_func_header(stack, current, phase);
     let in_field: bool8 = current.used <= stack.frames.length && current.frame_base <= current.used && has_class_field_init_in_range(
         stack,
         current.frame_base,
         current.used
     );
-    let from_func: bool8 = current.functions > 0 && current.functions <= stack.functions.length && stack.functions[current.functions - 1].forbid_await;
-    !suppressed && !in_field && from_func
+    let in_any_header: bool8 = current.pending_func_count > 0 && current.pending_func_count <= stack.pending_funcs.length && !(phase in |grammar|::Phase::FunctionName)
+        && !(phase in |grammar|::Phase::GenDeclName) && !(phase in |grammar|::Phase::AsyncDeclName);
+    let res: bool8 = match {
+        in_field -> false,
+        in_any_header -> {
+            let pf: PendingFuncMeta = stack.pending_funcs[current.pending_func_count - 1];
+            pf.is_async || (pf.is_arrow && pf.forbid_await)
+        },
+        _ -> current.functions > 0 && current.functions <= stack.functions.length && stack.functions[current.functions - 1].forbid_await
+    };
+    res
 }
 
 public machine in_loop(
@@ -699,13 +727,15 @@ public machine advance(
                 },
                 false -> {}
             },
-        next in |grammar|::Phase::FunctionName ->
+        (next in |grammar|::Phase::FunctionName) || (next in |grammar|::Phase::AsyncDeclName) ->
             match current.pending_func_count < stack.pending_funcs.length {
                 true -> {
+                    let decl_async: bool8 = next in |grammar|::Phase::AsyncDeclName;
                     stack.pending_funcs[current.pending_func_count] = PendingFuncMeta {
                         is_expr: false,
                         is_arrow: false,
                         is_generator: false,
+                        is_async: decl_async,
                         is_class_method: false,
                         is_obj_method: false,
                         accessor: 0,
@@ -713,7 +743,7 @@ public machine advance(
                         allow_super_prop: false,
                         forbid_arguments: false,
                         forbid_yield: false,
-                        forbid_await: false
+                        forbid_await: decl_async
                     };
                     after.pending_func_count = current.pending_func_count + 1;
                 },
@@ -721,13 +751,15 @@ public machine advance(
                     after.limit = true;
                 }
             },
-        next in |grammar|::Phase::FuncExprName ->
+        (next in |grammar|::Phase::FuncExprName) || (next in |grammar|::Phase::AsyncExprName) ->
             match current.pending_func_count < stack.pending_funcs.length {
                 true -> {
+                    let expr_async: bool8 = next in |grammar|::Phase::AsyncExprName;
                     stack.pending_funcs[current.pending_func_count] = PendingFuncMeta {
                         is_expr: true,
                         is_arrow: false,
                         is_generator: false,
+                        is_async: expr_async,
                         is_class_method: false,
                         is_obj_method: false,
                         accessor: 0,
@@ -735,7 +767,7 @@ public machine advance(
                         allow_super_prop: false,
                         forbid_arguments: false,
                         forbid_yield: false,
-                        forbid_await: false
+                        forbid_await: expr_async
                     };
                     after.pending_func_count = current.pending_func_count + 1;
                 },
@@ -755,6 +787,7 @@ public machine advance(
                         _ -> 0
                     };
                     let cls_gen: bool8 = cls_acc == 4;
+                    let cls_async: bool8 = cls_acc == 3;
                     let derived_ctor: bool8 = is_ctor && class_count > 0 && class_count <= stack.classes.length && stack.classes[class_count - 1].has_extends;
                     match is_ctor && class_count > 0 && class_count <= stack.classes.length {
                         true -> {
@@ -766,6 +799,7 @@ public machine advance(
                         is_expr: true,
                         is_arrow: false,
                         is_generator: cls_gen,
+                        is_async: cls_async,
                         is_class_method: true,
                         is_obj_method: false,
                         accessor: cls_acc,
@@ -773,7 +807,7 @@ public machine advance(
                         allow_super_prop: true,
                         forbid_arguments: false,
                         forbid_yield: cls_gen,
-                        forbid_await: false
+                        forbid_await: cls_async
                     };
                     after.pending_func_count = current.pending_func_count + 1;
                 },
@@ -790,10 +824,12 @@ public machine advance(
                         _ -> 0
                     };
                     let obj_gen: bool8 = obj_acc == 4;
+                    let obj_async: bool8 = obj_acc == 3;
                     stack.pending_funcs[current.pending_func_count] = PendingFuncMeta {
                         is_expr: true,
                         is_arrow: false,
                         is_generator: obj_gen,
+                        is_async: obj_async,
                         is_class_method: false,
                         is_obj_method: true,
                         accessor: obj_acc,
@@ -801,7 +837,7 @@ public machine advance(
                         allow_super_prop: true,
                         forbid_arguments: false,
                         forbid_yield: obj_gen,
-                        forbid_await: false
+                        forbid_await: obj_async
                     };
                     after.pending_func_count = current.pending_func_count + 1;
                 },
@@ -812,10 +848,12 @@ public machine advance(
         (next in |grammar|::Phase::ArrowParamFirst) || single_arrow ->
             match current.pending_func_count < stack.pending_funcs.length {
                 true -> {
+                    let arr_async: bool8 = (phase in |grammar|::Phase::AsyncArrowParenOpen) || (phase in |grammar|::Phase::AsyncArrowSingleParam);
                     stack.pending_funcs[current.pending_func_count] = PendingFuncMeta {
                         is_expr: true,
                         is_arrow: true,
                         is_generator: false,
+                        is_async: arr_async,
                         is_class_method: false,
                         is_obj_method: false,
                         accessor: 0,
@@ -823,7 +861,7 @@ public machine advance(
                         allow_super_prop: outer_super_prop,
                         forbid_arguments: outer_forbid_arguments,
                         forbid_yield: outer_forbid_yield,
-                        forbid_await: outer_forbid_await
+                        forbid_await: arr_async || outer_forbid_await
                     };
                     after.pending_func_count = current.pending_func_count + 1;
                 },
@@ -851,7 +889,8 @@ public machine advance(
         _ -> false
     };
     let catch_param: bool8 = (phase in |grammar|::Phase::Catch) || (phase in |grammar|::Phase::CatchParam) || (phase in |grammar|::Phase::CatchParamEnd);
-    let func_header: bool8 = (phase in |grammar|::Phase::FuncExprName) || (phase in |grammar|::Phase::GenExprName) || (phase in |grammar|::Phase::FunctionOpen)
+    let func_header: bool8 = (phase in |grammar|::Phase::FuncExprName) || (phase in |grammar|::Phase::GenExprName) || (phase in |grammar|::Phase::AsyncExprName)
+        || (phase in |grammar|::Phase::AsyncArrowSingleParam) || (phase in |grammar|::Phase::AsyncArrowParenOpen) || (phase in |grammar|::Phase::FunctionOpen)
         || (phase in |grammar|::Phase::FunctionParam) || (phase in |grammar|::Phase::FunctionParamSep) || (phase in |grammar|::Phase::FunctionRestParam)
         || (phase in |grammar|::Phase::FunctionRestClose) || (phase in |grammar|::Phase::ArrowParamFirst) || (phase in |grammar|::Phase::ArrowParam)
         || (phase in |grammar|::Phase::ArrowParamSep) || (phase in |grammar|::Phase::ArrowRestParam) || (phase in |grammar|::Phase::ArrowRestClose)
@@ -973,6 +1012,7 @@ public machine advance(
                         is_expr: true,
                         is_arrow: true,
                         is_generator: false,
+                        is_async: pf.is_async,
                         is_concise: true,
                         is_class_method: false,
                         is_obj_method: false,
@@ -980,7 +1020,7 @@ public machine advance(
                         allow_super_call: pf.allow_super_call,
                         allow_super_prop: pf.allow_super_prop,
                         forbid_arguments: pf.forbid_arguments,
-                        forbid_await: pf.forbid_await,
+                        forbid_await: pf.is_async,
                         saved_frame_base: current.frame_base,
                         saved_calls: current.calls,
                         saved_declaration: declaration,
@@ -1343,6 +1383,7 @@ public machine advance(
                                 is_expr: false,
                                 is_arrow: false,
                                 is_generator: false,
+                                is_async: false,
                                 is_concise: false,
                                 is_class_method: true,
                                 is_obj_method: false,
@@ -1422,6 +1463,7 @@ public machine advance(
                                 is_expr: pf.is_expr,
                                 is_arrow: pf.is_arrow,
                                 is_generator: pf.is_generator,
+                                is_async: pf.is_async,
                                 is_concise: false,
                                 is_class_method: pf.is_class_method,
                                 is_obj_method: pf.is_obj_method,
@@ -1429,7 +1471,7 @@ public machine advance(
                                 allow_super_call: pf.allow_super_call,
                                 allow_super_prop: pf.allow_super_prop,
                                 forbid_arguments: pf.forbid_arguments,
-                                forbid_await: pf.forbid_await,
+                                forbid_await: pf.is_async,
                                 saved_frame_base: current.frame_base,
                                 saved_calls: current.calls,
                                 saved_declaration: declaration,

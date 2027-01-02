@@ -207,6 +207,7 @@ public data Frame [copy] {
         argc: u64
     );
     case YieldWait(parent: u64, base: u64, is_star: bool8, offset: u64);
+    case AwaitWait(parent: u64, base: u64, offset: u64);
 }
 
 public data Result [copy] {
@@ -237,6 +238,7 @@ public data StepResult [copy] {
     );
     case BuildClass(class_pc: u64, has_extends: bool8, superclass_val: |primitive|::Value, node_count: u64, depth: u64, cursor: u64, offset: u64);
     case Yield(value: |primitive|::Value, is_star: bool8, node_count: u64, depth: u64, cursor: u64, offset: u64);
+    case Await(value: |primitive|::Value, node_count: u64, depth: u64, cursor: u64, offset: u64);
     case Invalid(offset: u64);
     case Unsupported(offset: u64);
     case Limit;
@@ -264,6 +266,7 @@ data Step [copy] {
     case SuspendKeepFrame(callee: |primitive|::Value, has_receiver: bool8, receiver: |primitive|::Value, arg_base: u64, argc: u64, offset: u64);
     case SuspendClass(class_pc: u64, has_extends: bool8, superclass_val: |primitive|::Value, offset: u64);
     case SuspendYield(value: |primitive|::Value, is_star: bool8, offset: u64);
+    case SuspendAwait(value: |primitive|::Value, offset: u64);
     case ShortCircuit;
     case Stop(result: Result);
 }
@@ -2879,13 +2882,22 @@ machine enter<const Read: |text|::Decode>(
                             };
                             let is_arrow: bool8 = (fn_flags & 1) != 0;
                             let is_generator: bool8 = (fn_flags & 2) != 0;
+                            let is_async: bool8 = (fn_flags & 4) != 0;
                             let has_name: bool8 = pc < pending.length && pc + 1 < pending.length && (pending[pc + 1].kind in |list|::Kind::FuncExprName);
                             match has_name {
                                 true -> {
                                     let ns: |list|::Span = pending[pc + 1];
                                     match ns.stop > ns.start && ns.stop <= full_source.length {
                                         true ->
-                                            match |bindings|::make_closure_gen(env, pc, true, @full_source[ns.start..ns.stop], is_arrow, is_generator) {
+                                            match |bindings|::make_closure_flags(
+                                                    env,
+                                                    pc,
+                                                    true,
+                                                    @full_source[ns.start..ns.stop],
+                                                    is_arrow,
+                                                    is_generator,
+                                                    is_async
+                                                ) {
                                                 |bindings|::ReadResult::Value { value as fn_val } -> Step::Return { value: fn_val },
                                                 |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
                                                 |bindings|::ReadResult::Limit -> limit
@@ -2894,7 +2906,7 @@ machine enter<const Read: |text|::Decode>(
                                     }
                                 },
                                 false ->
-                                    match |bindings|::make_closure_gen(env, pc, false, "", is_arrow, is_generator) {
+                                    match |bindings|::make_closure_flags(env, pc, false, "", is_arrow, is_generator, is_async) {
                                         |bindings|::ReadResult::Value { value as fn_val } -> Step::Return { value: fn_val },
                                         |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: node.start } },
                                         |bindings|::ReadResult::Limit -> limit
@@ -2927,6 +2939,14 @@ machine enter<const Read: |text|::Decode>(
                                     }
                             },
                         _ -> limit
+                    },
+                node.form in |tree|::Form::Await ->
+                    match index == 0 || depth >= frames.length {
+                        true -> limit,
+                        false -> {
+                            frames[depth] = Frame::AwaitWait { parent: index, base: $cursor, offset: node.start };
+                            Step::Enter { index: index - 1 }
+                        }
                     },
                 node.form in |tree|::Form::ClassExpr ->
                     match node.form {
@@ -4844,7 +4864,7 @@ machine dispatch_call_step(
             match callee {
                 |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } ->
                     match {
-                        |heap|::func_is_generator(@env.heap, fn_id) -> {
+                        |heap|::func_is_generator(@env.heap, fn_id) || |heap|::func_is_async(@env.heap, fn_id) -> {
                             $call_arg_count = arg_base;
                             throw_type_error(env)
                         },
@@ -5664,8 +5684,9 @@ public machine attach_one_class_method(
 ) -> |heap|::Outcome
     reaches none
 {
-    let is_static: bool8 = method_flags == 1 || method_flags == 5 || method_flags == 6 || method_flags == 8;
+    let is_static: bool8 = method_flags == 1 || method_flags == 5 || method_flags == 6 || method_flags == 8 || method_flags == 10;
     let is_gen: bool8 = method_flags == 7 || method_flags == 8;
+    let is_async: bool8 = method_flags == 9 || method_flags == 10;
     let outcome: |heap|::Outcome = match !is_sym && is_static && is_prototype_key(key) {
         true -> |heap|::Outcome::Unsupported,
         false -> {
@@ -5685,6 +5706,10 @@ public machine attach_one_class_method(
                 |heap|::Outcome::Ready -> {
                     match is_gen {
                         true -> |heap|::func_set_generator(@mutable env.heap, m_fn_id),
+                        false -> {}
+                    };
+                    match is_async {
+                        true -> |heap|::func_set_async(@mutable env.heap, m_fn_id),
                         false -> {}
                     };
                     let m_val: |primitive|::Value = |primitive|::Value::Function { pc: m_fn_pc, env_id: class_env, id: m_fn_id };
@@ -5767,8 +5792,9 @@ machine attach_private_class_method(
 ) -> |heap|::Outcome
     reaches none
 {
-    let is_static: bool8 = method_flags == 1 || method_flags == 5 || method_flags == 6 || method_flags == 8;
+    let is_static: bool8 = method_flags == 1 || method_flags == 5 || method_flags == 6 || method_flags == 8 || method_flags == 10;
     let is_gen: bool8 = method_flags == 7 || method_flags == 8;
+    let is_async: bool8 = method_flags == 9 || method_flags == 10;
     let priv_kind: u8 = match {
         method_flags == 3 || method_flags == 5 -> |heap|::PRIV_GETTER,
         method_flags == 4 || method_flags == 6 -> |heap|::PRIV_SETTER,
@@ -5785,6 +5811,10 @@ machine attach_private_class_method(
         |heap|::Outcome::Ready -> {
             match is_gen {
                 true -> |heap|::func_set_generator(@mutable env.heap, m_fn_id),
+                false -> {}
+            };
+            match is_async {
+                true -> |heap|::func_set_async(@mutable env.heap, m_fn_id),
                 false -> {}
             };
             let m_val: |primitive|::Value = |primitive|::Value::Function { pc: m_fn_pc, env_id: class_env, id: m_fn_id };
@@ -5972,7 +6002,7 @@ public machine init_class_shell(
                         |primitive|::Value::Null -> true,
                         |primitive|::Value::Function { pc as _, env_id as _, id as sp_id } ->
                             !|heap|::func_is_arrow(@env.heap, sp_id) && !|heap|::func_is_method(@env.heap, sp_id) && !|heap|::func_is_bound(@env.heap, sp_id)
-                                && !|heap|::func_is_generator(@env.heap, sp_id),
+                                && !|heap|::func_is_generator(@env.heap, sp_id) && !|heap|::func_is_async(@env.heap, sp_id),
                         |primitive|::Value::Builtin { kind } ->
                             kind == |primitive|::BUILTIN_OBJECT || |primitive|::is_builtin_error_ctor(kind) || kind == |primitive|::BUILTIN_MAP
                                 || kind == |primitive|::BUILTIN_SET || kind == |primitive|::BUILTIN_PROMISE,
@@ -6393,7 +6423,8 @@ machine eval_instanceof(
                         _ -> Step::Stop { result: Result::Unsupported { offset: offset } }
                     },
                 |primitive|::Value::Function { pc as _, env_id as _, id as fn_id } ->
-                    match |heap|::func_is_arrow(@env.heap, fn_id) || (|heap|::func_is_method(@env.heap, fn_id) && !|heap|::func_is_generator(@env.heap, fn_id)) {
+                    match |heap|::func_is_arrow(@env.heap, fn_id) || |heap|::func_is_async(@env.heap, fn_id) || (|heap|::func_is_method(@env.heap, fn_id)
+                            && !|heap|::func_is_generator(@env.heap, fn_id)) {
                         true -> Step::Stop { result: Result::Unsupported { offset: offset } },
                         false ->
                             match |heap|::get_or_init_func_proto(@mutable env.heap, unwrapped) {
@@ -10791,7 +10822,8 @@ machine resume<const Read: |text|::Decode>(
         Frame::DestructObject { parent,.. } -> parent,
         Frame::CollectIter { parent,.. } -> parent,
         Frame::IterArgResume { parent,.. } -> parent,
-        Frame::YieldWait { parent,.. } -> parent
+        Frame::YieldWait { parent,.. } -> parent,
+        Frame::AwaitWait { parent,.. } -> parent
     };
     let limit: Step = Step::Stop { result: Result::Limit };
     let step: Step = match {
@@ -10804,6 +10836,19 @@ machine resume<const Read: |text|::Decode>(
                         |bindings|::ReadResult::Value { value as saved_yield } -> {
                             $cursor = base;
                             Step::SuspendYield { value: saved_yield, is_star: is_star, offset: offset }
+                        }
+                    },
+                _ -> limit
+            },
+        saved in Frame::AwaitWait ->
+            match saved {
+                Frame::AwaitWait { parent as _, base, offset } ->
+                    match |bindings|::save_value(env, env_units, value, @units[..]) {
+                        |bindings|::ReadResult::Limit -> limit,
+                        |bindings|::ReadResult::Unsupported -> Step::Stop { result: Result::Unsupported { offset: offset } },
+                        |bindings|::ReadResult::Value { value as saved_await } -> {
+                            $cursor = base;
+                            Step::SuspendAwait { value: saved_await, offset: offset }
                         }
                     },
                 _ -> limit
@@ -10976,6 +11021,7 @@ machine resume<const Read: |text|::Decode>(
                     let op: @[u8] = @source[node.start..node.stop];
                     match saved {
                         Frame::YieldWait { .. } -> limit,
+                        Frame::AwaitWait { .. } -> limit,
                         Frame::SetterReturn { .. } -> limit,
                         Frame::CollectIter { .. } -> limit,
                         Frame::IterArgResume { .. } -> limit,
@@ -13063,13 +13109,11 @@ machine resume<const Read: |text|::Decode>(
                                                             $cursor = base;
                                                             match |heap|::units_eq_ascii(@kbuf[..klen], "prototype", 0) {
                                                                 true -> {
-                                                                    let has_p: bool8 = !|heap|::func_is_arrow(@env.heap, fn_id) && !|heap|::func_is_bound(
+                                                                    let has_p: bool8 = !|heap|::func_is_arrow(@env.heap, fn_id) && !|heap|::func_is_async(
                                                                         @env.heap,
                                                                         fn_id
-                                                                    ) && (!|heap|::func_is_method(@env.heap, fn_id) || |heap|::func_is_generator(
-                                                                        @env.heap,
-                                                                        fn_id
-                                                                    ));
+                                                                    ) && !|heap|::func_is_bound(@env.heap, fn_id) && (!|heap|::func_is_method(@env.heap, fn_id)
+                                                                        || |heap|::func_is_generator(@env.heap, fn_id));
                                                                     Step::Return { value: |primitive|::Value::Boolean { flag: has_p } }
                                                                 },
                                                                 false ->
@@ -13482,6 +13526,14 @@ machine run<const Read: |text|::Decode>(
                         cursor: $cursor,
                         offset: offset
                     },
+                Step::SuspendAwait { value, offset } ->
+                    StepResult::Await {
+                        value: value,
+                        node_count: nodes.length,
+                        depth: depth,
+                        cursor: $cursor,
+                        offset: offset
+                    },
                 Step::Enter { index } -> {
                     let next: Step = enter::<Read>(
                         env,
@@ -13711,7 +13763,7 @@ machine run<const Read: |text|::Decode>(
 
 // Start evaluating one expression from a validated Script, resolving any
 // embedded FunctionExpressions against the Script's statement spans.
-public machine start_expr_in_script_gen<const Read: |text|::Decode>(
+public machine start_expr_in_script_ctx<const Read: |text|::Decode>(
     env: @mutable |bindings|::Environment,
     env_units: @mutable [u16],
     full_source: @[u8],
@@ -13719,6 +13771,7 @@ public machine start_expr_in_script_gen<const Read: |text|::Decode>(
     expr_offset: u64,
     source: @[u8],
     in_generator: bool8,
+    in_async: bool8,
     nodes: @mutable [|tree|::Node],
     frames: @mutable [Frame],
     units: @mutable [u16],
@@ -13728,7 +13781,7 @@ public machine start_expr_in_script_gen<const Read: |text|::Decode>(
     reaches none
 {
     mutable cursor: u64 = 0;
-    let result: StepResult = match |lower|::expression_verified_gen(source, expr_offset, pending, in_generator, nodes) {
+    let result: StepResult = match |lower|::expression_verified_ctx(source, expr_offset, pending, in_generator, in_async, nodes) {
         |lower|::Result::Limit -> StepResult::Limit,
         |lower|::Result::Invalid { offset } -> StepResult::Invalid { offset: offset },
         |lower|::Result::Unsupported { offset } -> StepResult::Unsupported { offset: offset },
@@ -13757,6 +13810,39 @@ public machine start_expr_in_script_gen<const Read: |text|::Decode>(
     result
 }
 
+public machine start_expr_in_script_gen<const Read: |text|::Decode>(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    full_source: @[u8],
+    pending: @[|list|::Span],
+    expr_offset: u64,
+    source: @[u8],
+    in_generator: bool8,
+    nodes: @mutable [|tree|::Node],
+    frames: @mutable [Frame],
+    units: @mutable [u16],
+    call_args: @mutable [|primitive|::Value],
+    call_arg_count: @mutable u64
+) -> StepResult
+    reaches none
+{
+    start_expr_in_script_ctx::<Read>(
+        env,
+        env_units,
+        full_source,
+        pending,
+        expr_offset,
+        source,
+        in_generator,
+        false,
+        nodes,
+        frames,
+        units,
+        call_args,
+        call_arg_count
+    )
+}
+
 public machine start_expr_in_script<const Read: |text|::Decode>(
     env: @mutable |bindings|::Environment,
     env_units: @mutable [u16],
@@ -13772,12 +13858,12 @@ public machine start_expr_in_script<const Read: |text|::Decode>(
 ) -> StepResult
     reaches none
 {
-    start_expr_in_script_gen::<Read>(env, env_units, full_source, pending, expr_offset, source, false, nodes, frames, units, call_args, call_arg_count)
+    start_expr_in_script_ctx::<Read>(env, env_units, full_source, pending, expr_offset, source, false, false, nodes, frames, units, call_args, call_arg_count)
 }
 
 // Start assigning an env_units-backed value into a bare Array/Object
 // destructuring assignment pattern (used by for-in / for-of).
-public machine start_destruct_assign_in_script_gen<const Read: |text|::Decode>(
+public machine start_destruct_assign_in_script_ctx<const Read: |text|::Decode>(
     env: @mutable |bindings|::Environment,
     env_units: @mutable [u16],
     full_source: @[u8],
@@ -13785,6 +13871,7 @@ public machine start_destruct_assign_in_script_gen<const Read: |text|::Decode>(
     expr_offset: u64,
     source: @[u8],
     in_generator: bool8,
+    in_async: bool8,
     src_val: |primitive|::Value,
     nodes: @mutable [|tree|::Node],
     frames: @mutable [Frame],
@@ -13795,7 +13882,7 @@ public machine start_destruct_assign_in_script_gen<const Read: |text|::Decode>(
     reaches none
 {
     mutable cursor: u64 = 0;
-    let result: StepResult = match |lower|::expression_verified_gen(source, expr_offset, pending, in_generator, nodes) {
+    let result: StepResult = match |lower|::expression_verified_ctx(source, expr_offset, pending, in_generator, in_async, nodes) {
         |lower|::Result::Limit -> StepResult::Limit,
         |lower|::Result::Invalid { offset } -> StepResult::Invalid { offset: offset },
         |lower|::Result::Unsupported { offset } -> StepResult::Unsupported { offset: offset },
@@ -13829,6 +13916,41 @@ public machine start_destruct_assign_in_script_gen<const Read: |text|::Decode>(
             }
     };
     result
+}
+
+public machine start_destruct_assign_in_script_gen<const Read: |text|::Decode>(
+    env: @mutable |bindings|::Environment,
+    env_units: @mutable [u16],
+    full_source: @[u8],
+    pending: @[|list|::Span],
+    expr_offset: u64,
+    source: @[u8],
+    in_generator: bool8,
+    src_val: |primitive|::Value,
+    nodes: @mutable [|tree|::Node],
+    frames: @mutable [Frame],
+    units: @mutable [u16],
+    call_args: @mutable [|primitive|::Value],
+    call_arg_count: @mutable u64
+) -> StepResult
+    reaches none
+{
+    start_destruct_assign_in_script_ctx::<Read>(
+        env,
+        env_units,
+        full_source,
+        pending,
+        expr_offset,
+        source,
+        in_generator,
+        false,
+        src_val,
+        nodes,
+        frames,
+        units,
+        call_args,
+        call_arg_count
+    )
 }
 
 public machine start_destruct_assign_in_script<const Read: |text|::Decode>(
@@ -13993,6 +14115,7 @@ public machine evaluate_env<const Read: |text|::Decode>(
         StepResult::Call { offset,.. } -> Result::Unsupported { offset: offset },
         StepResult::BuildClass { offset,.. } -> Result::Unsupported { offset: offset },
         StepResult::Yield { offset,.. } -> Result::Unsupported { offset: offset },
+        StepResult::Await { offset,.. } -> Result::Unsupported { offset: offset },
         StepResult::Invalid { offset } -> Result::Invalid { offset: offset },
         StepResult::Unsupported { offset } -> Result::Unsupported { offset: offset },
         StepResult::Limit -> Result::Limit
