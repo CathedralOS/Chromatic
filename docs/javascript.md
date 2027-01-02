@@ -1398,6 +1398,20 @@ support nested ES6 array and object destructuring binding patterns:
     combinators, and `Limit` beyond `MAX_PROMISES = 64`, `MAX_GUARDS = 128`,
     `MAX_REACTIONS = 128`, `MAX_JOBS = 128`, `MAX_COMBINATORS = 16`,
     `MAX_FINALLYS = 32`).
+  - **ES2017 `async` functions, `async` arrows, `async` methods, and `await` (ECMA-262 §15.8 / §27.7)**:
+    hoisted `async function` declarations, anonymous and named `async function` expressions, single- and
+    multi-parameter `async` arrow functions (preserving `async => ...` as a synchronous arrow with parameter
+    `async`), `async` object and class methods (instance, `static`, computed, and private `#method`), and
+    unary `await` inside `async` bodies. Parser early errors reject `await` in `async` parameter lists and
+    nested arrow parameter lists, `await` as a named `async function` expression binding, `async` class
+    `constructor`, line breaks between `async` and `=>` heads, and `async function` in single-statement
+    positions. The runtime returns a capability `Promise`, converts synchronous throws (including parameter
+    default throws) into Promise rejections, rejects `new asyncFn()` with `TypeError`, reports
+    `[object AsyncFunction]` without an own `.prototype`, suspends and resumes full expression and control-flow
+    stacks (`try`/`catch`/`finally`, loops, `switch`, closures) across `await` using recyclable bounded slots
+    (`MAX_GENERATORS = 8`) with cached native resume callbacks, and preserves ES2019 single-tick microtask
+    ordering for native Promises. Async generators (`async function*`) and `for await (... of ...)` remain
+    explicitly `Unsupported` (fail closed).
 
 ## Verification
 

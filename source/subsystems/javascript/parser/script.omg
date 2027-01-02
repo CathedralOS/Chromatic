@@ -94,10 +94,11 @@ machine record_scope_step(
         (phase in |grammar|::Phase::ClassName) && (next in |grammar|::Phase::ClassHeritage) -> |scopes|::declare_lex(scopes, raw),
         opening_class_method || opening_obj_method -> |scopes|::stage_func_expr(scopes, false, raw, true),
         (phase in |grammar|::Phase::FunctionName) && (next in |grammar|::Phase::FunctionOpen) -> |scopes|::declare_function(scopes, raw, strict),
-        (phase in |grammar|::Phase::GenDeclName) && (next in |grammar|::Phase::FunctionOpen) -> |scopes|::declare_function(scopes, raw, true),
-        ((phase in |grammar|::Phase::FuncExprName) || (phase in |grammar|::Phase::GenExprName)) && (next in |grammar|::Phase::FunctionOpen) ->
+        ((phase in |grammar|::Phase::GenDeclName) || (phase in |grammar|::Phase::AsyncDeclName)) && (next in |grammar|::Phase::FunctionOpen) ->
+            |scopes|::declare_function(scopes, raw, true),
+        ((phase in |grammar|::Phase::FuncExprName) || (phase in |grammar|::Phase::GenExprName) || (phase in |grammar|::Phase::AsyncExprName)) && (next in |grammar|::Phase::FunctionOpen) ->
             |scopes|::stage_func_expr(scopes, true, raw, false),
-        ((phase in |grammar|::Phase::FuncExprName) || (phase in |grammar|::Phase::GenExprName)) && raw == "(" ->
+        ((phase in |grammar|::Phase::FuncExprName) || (phase in |grammar|::Phase::GenExprName) || (phase in |grammar|::Phase::AsyncExprName)) && raw == "(" ->
             |scopes|::stage_func_expr(scopes, false, raw, false),
         next in |grammar|::Phase::ArrowParamFirst -> |scopes|::stage_func_expr(scopes, false, raw, true),
         single_arrow -> {
@@ -236,7 +237,7 @@ machine scan_paren_arrow<const Read: |lex|::NameReader, const Check: |names|::Lo
         _ -> false
     };
     let next_re_expr: bool8 = raw == "[" || raw == "{" || raw == "(" || raw == "," || raw == "=" || raw == "?" || raw == ":" || |operators|::prefix(raw)
-        || |operators|::update(raw) || |operators|::precedence(raw) > 0;
+        || raw == "await" || |operators|::update(raw) || |operators|::precedence(raw) > 0;
     let nested: bool8 = paren_depth > 1 || bracket_depth > 0 || brace_depth > 0;
     let head: |grammar|::ArrowHead = match {
         (tok.kind in |lex|::Kind::End) || (tok.kind in |lex|::Kind::Invalid) || (tok.kind in |lex|::Kind::Unsupported) || tok.next <= cursor ->
@@ -530,7 +531,50 @@ machine peek_arrow_head<const Read: |lex|::NameReader, const Check: |names|::Loo
             let after_raw: @[u8] = @input[after.start..after.next];
             match (after.kind in |lex|::Kind::Punctuation) && after_raw == "=>" && !after.line {
                 true -> |grammar|::ArrowHead::Single,
-                false -> |grammar|::ArrowHead::None
+                false -> {
+                    let is_unescaped_async: bool8 = raw == "async" && match token.kind {
+                        |lex|::Kind::Identifier { escaped } -> !escaped,
+                        _ -> false
+                    };
+                    match is_unescaped_async && !after.line && after.next <= input.length {
+                        false -> |grammar|::ArrowHead::None,
+                        true ->
+                            match {
+                                after_raw == "function" && match after.kind { |lex|::Kind::Identifier { escaped } -> !escaped, _ -> false } -> {
+                                    let tok2: |lex|::Token = |lex|::scan_with::<Read, Check>(
+                                        input,
+                                        after.next,
+                                        |trivia|::Goal::Script,
+                                        |punct|::Goal::Div,
+                                        strict
+                                    );
+                                    let raw2: @[u8] = @input[tok2.start..tok2.next];
+                                    match (tok2.kind in |lex|::Kind::Punctuation) && raw2 == "*" {
+                                        true -> |grammar|::ArrowHead::AsyncGen,
+                                        false -> |grammar|::ArrowHead::AsyncFunction
+                                    }
+                                },
+                                after.kind in |lex|::Kind::Identifier -> {
+                                    let tok2: |lex|::Token = |lex|::scan_with::<Read, Check>(
+                                        input,
+                                        after.next,
+                                        |trivia|::Goal::Script,
+                                        |punct|::Goal::Div,
+                                        strict
+                                    );
+                                    let raw2: @[u8] = @input[tok2.start..tok2.next];
+                                    match (tok2.kind in |lex|::Kind::Punctuation) && raw2 == "=>" && !tok2.line {
+                                        true -> |grammar|::ArrowHead::AsyncSingle,
+                                        false -> |grammar|::ArrowHead::None
+                                    }
+                                },
+                                (after.kind in |lex|::Kind::Punctuation) && after_raw == "(" ->
+                                    match scan_paren_arrow::<Read,
+                                Check>(input, after.next, strict, 1, 0, 0, 0, true, false, false, 0, true, false, false) { |grammar|::ArrowHead::Paren -> |grammar|::ArrowHead::AsyncParen, |grammar|::ArrowHead::Invalid -> |grammar|::ArrowHead::Invalid, |grammar|::ArrowHead::Unsupported -> |grammar|::ArrowHead::Unsupported, _ -> |grammar|::ArrowHead::None }, _ ->
+                                    |grammar|::ArrowHead::None
+                            }
+                    }
+                }
             }
         },
         raw == "(" -> scan_paren_arrow::<Read,
@@ -858,6 +902,7 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
     let forbid_arguments: bool8 = |delimiters|::forbid_arguments(stack, active_nesting, phase);
     let allow_yield_expr: bool8 = |delimiters|::allow_yield_expr(stack, active_nesting, phase);
     let forbid_yield: bool8 = |delimiters|::forbid_yield(stack, active_nesting, phase);
+    let allow_await_expr: bool8 = |delimiters|::allow_await_expr(stack, active_nesting, phase);
     let forbid_await: bool8 = |delimiters|::forbid_await(stack, active_nesting, phase);
     let closing_arrow_expr: bool8 = !in_object && |delimiters|::closing_arrow_expr(stack, active_nesting);
     let scope: |directives|::Prologue = match insert {
@@ -881,12 +926,13 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
     // Close only the chain at the current tuple of depths, before
     // the enclosing call, group, function or key is popped. ASI also starts a new chain.
     // Function and arrow parameter list delimiters (`,`, `)`) belong to the header, not the outer expression.
-    let in_func_header: bool8 = (phase in |grammar|::Phase::FuncExprName) || (phase in |grammar|::Phase::GenExprName) || (phase in |grammar|::Phase::FunctionOpen)
-        || (phase in |grammar|::Phase::FunctionParam) || (phase in |grammar|::Phase::FunctionParamSep) || (phase in |grammar|::Phase::FunctionRestParam)
-        || (phase in |grammar|::Phase::FunctionRestClose) || (phase in |grammar|::Phase::ArrowParamFirst) || (phase in |grammar|::Phase::ArrowParam)
-        || (phase in |grammar|::Phase::ArrowParamSep) || (phase in |grammar|::Phase::ArrowRestParam) || (phase in |grammar|::Phase::ArrowRestClose)
-        || (phase in |grammar|::Phase::ArrowArrow) || (phase in |grammar|::Phase::ClassMethodOpen) || (phase in |grammar|::Phase::ClassStatic)
-        || (phase in |grammar|::Phase::ClassModifier) || (phase in |grammar|::Phase::ObjectMethodOpen);
+    let in_func_header: bool8 = (phase in |grammar|::Phase::FuncExprName) || (phase in |grammar|::Phase::GenExprName) || (phase in |grammar|::Phase::AsyncFuncHead)
+        || (phase in |grammar|::Phase::AsyncExprName) || (phase in |grammar|::Phase::AsyncArrowSingleParam) || (phase in |grammar|::Phase::AsyncArrowParenOpen)
+        || (phase in |grammar|::Phase::FunctionOpen) || (phase in |grammar|::Phase::FunctionParam) || (phase in |grammar|::Phase::FunctionParamSep)
+        || (phase in |grammar|::Phase::FunctionRestParam) || (phase in |grammar|::Phase::FunctionRestClose) || (phase in |grammar|::Phase::ArrowParamFirst)
+        || (phase in |grammar|::Phase::ArrowParam) || (phase in |grammar|::Phase::ArrowParamSep) || (phase in |grammar|::Phase::ArrowRestParam)
+        || (phase in |grammar|::Phase::ArrowRestClose) || (phase in |grammar|::Phase::ArrowArrow) || (phase in |grammar|::Phase::ClassMethodOpen)
+        || (phase in |grammar|::Phase::ClassStatic) || (phase in |grammar|::Phase::ClassModifier) || (phase in |grammar|::Phase::ObjectMethodOpen);
     let case_colon: bool8 = (enclosure in |grammar|::Enclosure::CaseExpr) && raw == ":" && !|operators|::has_question(operators, depth, used, funcs);
     let boundary: bool8 = !in_func_header && (insert || field_init_asi || case_colon || (token.kind in |lex|::Kind::End) || is_template_cont(token.kind)
         || raw == ";" || raw == "}" || raw == "," || raw == ")" || raw == "]");
@@ -985,6 +1031,7 @@ machine run<const Read: |lex|::NameReader, const Check: |names|::Lookahead, cons
             forbid_arguments,
             allow_yield_expr,
             forbid_yield,
+            allow_await_expr,
             forbid_await,
             arrow_head,
             arrow_is_block,

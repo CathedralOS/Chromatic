@@ -1936,7 +1936,6 @@ def controls():
         ("class Base {} class Sub extends Base { constructor() {} } new Sub()", 58),
         ("class Base {} class Sub extends Base { constructor() { return 42; } } new Sub()", 70),
         ("class Base {} class Sub extends Base { constructor() { super.x; super(); } } new Sub()", 61),
-        ("class A { async m() {} }", 16),
         ("let x = A; class A {}", 8),
         ("class A {} A.prototype = {};", 23),
         ("let C = class Named { m() { Named = 1; } }; new C().m()", 28),
@@ -2961,6 +2960,103 @@ def controls():
     yield "new Promise(() => {})", ["unsupported", 0]
     yield "Promise.race([])", ["unsupported", 0]
     yield "for (let i = 0; i < 70; i++) { Promise.resolve(i); } 1", ["limit", 0]
+    # ES2017 async functions, async arrows, async methods, and await (ECMA-262 §15.8 / §27.7)
+    for source, value in [
+        ("async function f() { return 42; } f()", 42.0),
+        ("f(); async function f() { return 7; }", 7.0),
+        ("async function f() { return await 42; } f()", 42.0),
+        ("async function f() { return await Promise.resolve(Promise.resolve(99)); } f()", 99.0),
+        ("async function f(a, b = a * 2) { return await Promise.resolve(a + b); } f(7)", 21.0),
+        ("async function f({ a, b = 10 }, ...rest) { return (await a) + b + rest.length; } f({ a: Promise.resolve(5) }, 1, 2, 3)", 18.0),
+        ("const f = async function(x) { return await x + 1; }; f(41)", 42.0),
+        ("const fact = async function f(n) { return n <= 1 ? 1 : n * await f(n - 1); }; fact(5)", 120.0),
+        ("(async function() { return await Promise.resolve(123); })()", 123.0),
+        ("const f = async x => await Promise.resolve(x * 3); f(14)", 42.0),
+        ("(async () => await 9)()", 9.0),
+        ("const f = async (a, b) => { const c = await a; return c + await b; }; f(Promise.resolve(10), Promise.resolve(32))", 42.0),
+        ("(async () => ({ v: await 5 }))().then(o => o.v)", 5.0),
+        ("const obj = { k: 100, make() { return async x => this.k + await Promise.resolve(x); } }; obj.make()(23)", 123.0),
+        ("const o = { x: 7, async m(y) { return this.x + await Promise.resolve(y); } }; o.m(5)", 12.0),
+        ("const o = { async ['run'](x) { return await x * 2; } }; o.run(21)", 42.0),
+        ("class Base { async val() { return await Promise.resolve(10); } } class Sub extends Base { async val() { return (await super.val()) + await Promise.resolve(32); } } new Sub().val()", 42.0),
+        ("class C { #base = 10; async #add(x) { return this.#base + await Promise.resolve(x); } async run(x) { return await this.#add(x) * 2; } } new C().run(11)", 42.0),
+        ("class C { async ['compute'](x) { return await Promise.resolve(x + 1); } } new C().compute(41)", 42.0),
+        ("async function f() { const t = { then(res) { res(99); } }; return await t; } f()", 99.0),
+        ("async function f() { return await await Promise.resolve(7); } f()", 7.0),
+        ("async function f() { return -(await 5) + (!(await 0) ? 10 : 0) + ((await 2) ** 3); } f()", 13.0),
+        ("async function f() { return (await Promise.resolve(1)) + (await Promise.resolve(2)) + (await Promise.resolve(3)); } f()", 6.0),
+        ("async function f() { const add = (a, b) => a + b; return add(await Promise.resolve(19), await Promise.resolve(23)); } f()", 42.0),
+        ("async function f() { return (await Promise.resolve(0)) || (await Promise.resolve(5)) && (await Promise.resolve(42)); } f()", 42.0),
+        ("async function f() { let s = 0; for (let i = 1; i <= 20; i++) { s += await i; } return s; } f()", 210.0),
+        ("async function inc(n) { return (await Promise.resolve(n)) + 1; } async function run() { let v = 0; for (let i = 0; i < 12; i++) { v = await inc(v); } return v; } run()", 12.0),
+        ("Promise.resolve(5).then(async x => (await Promise.resolve(x * 2)) + 1)", 11.0),
+        ("new Promise(async (resolve) => { const v = await Promise.resolve(7); resolve(v * 6); })", 42.0),
+        ("let await = 10; await + 5", 15.0),
+        ("let async = 3; async + 4", 7.0),
+        ("function async(x) { return x * 2; } async(21)", 42.0),
+        ("async function f() { function g(await) { return await + 1; } return await g(41); } f()", 42.0),
+        ("async function f() { let x = 5; let g = () => x + 1; return await g(); } f()", 6.0),
+        ("async function await() { return 77; } await()", 77.0),
+        ("let async = 5; async\nfunction f() { return 1; } f()", 1.0),
+    ]:
+        yield source, pack(">d", value).hex()
+    yield "async function f() {} f()", "undefined"
+    yield "async function f() { return true; } f()", "true"
+    yield "async function f() { return null; } f()", "null"
+    yield "async function f() { return 1; } f() instanceof Promise", "true"
+    yield "class A { async m() {} }", "undefined"
+    for source, text in [
+        ("async function f() { return 'hello'; } f()", "hello"),
+        ("async function f() { return await Promise.resolve('ok'); } f()", "ok"),
+        ("async function f() {} typeof f + ':' + Object.prototype.toString.call(f) + ':' + (f.prototype === undefined) + ':' + ('prototype' in f)", "function:[object AsyncFunction]:true:false"),
+        ("async function f() {} let err = ''; try { new f(); } catch (e) { err = e.name; } err", "TypeError"),
+        ("async function f(a = (() => { throw 'param_err'; })()) { return 1; } f().catch(e => 'caught:' + e)", "caught:param_err"),
+        ("const f = async function g() { return typeof g + ':' + Object.prototype.toString.call(g); }; f()", "function:[object AsyncFunction]"),
+        ("const syncArrow = async => async + 1; (syncArrow(41) instanceof Promise) + ':' + syncArrow(41)", "false:42"),
+        ("const f = async x => x; Object.prototype.toString.call(f) + ':' + ('prototype' in f)", "[object AsyncFunction]:false"),
+        ("const o = { async m() {} }; Object.prototype.toString.call(o.m) + ':' + ('prototype' in o.m)", "[object AsyncFunction]:false"),
+        ("const o = { async m() {} }; let err = ''; try { new o.m(); } catch (e) { err = e.name; } err", "TypeError"),
+        ("class C { static async s(v) { return await v * 3; } async i(v) { return await v + 1; } } Promise.all([C.s(4), new C().i(9)]).then(a => a.join(','))", "12,10"),
+        ("async function f() { return [await 1, await 'a', await false, await null, await undefined].map(String).join(','); } f()", "1,a,false,null,undefined"),
+        ("async function f() { const t = { then(_, rej) { rej('t_err'); } }; try { await t; return 'no'; } catch (e) { return 'c:' + e; } } f()", "c:t_err"),
+        ("async function f() { return typeof await 'hi' + ':' + typeof await 1; } f()", "string:number"),
+        ("async function f() { return [await Promise.resolve('x'), await Promise.resolve('y')].join('-'); } f()", "x-y"),
+        ("async function f() { return (await Promise.resolve(null)) ?? (await Promise.resolve('fallback')); } f()", "fallback"),
+        ("async function f() { throw 'sync_err'; } const p = f(); p.catch(e => 'r:' + e)", "r:sync_err"),
+        ("async function f() { try { await Promise.reject('boom'); return 'no'; } catch (e) { return 'caught:' + e; } } f()", "caught:boom"),
+        ("const log = []; async function f() { try { await Promise.resolve(1); await Promise.reject('e2'); } catch (e) { log.push(e); return 'ok'; } finally { log.push('fin'); } } f().then(v => log.join(',') + ':' + v)", "e2,fin:ok"),
+        ("const log = []; async function f() { try { return await Promise.resolve('ok'); } finally { log.push('fin'); } } f().then(v => log.join(',') + ':' + v)", "fin:ok"),
+        ("const log = []; async function f() { try { return await Promise.resolve('a'); } finally { await Promise.resolve(); log.push('afin'); } } f().then(v => log.join(',') + ':' + v)", "afin:a"),
+        ("async function f() { try { await Promise.reject('ignored'); } finally { return 'override'; } } f()", "override"),
+        ("async function f() { return Promise.reject('ret_rej'); } f().catch(e => 'c:' + e)", "c:ret_rej"),
+        ("async function f() { let out = []; for (const x of [1, 2, 3, 4]) { const v = await Promise.resolve(x); if (v === 2) { continue; } if (v === 4) { break; } out.push(v); } return out.join(','); } f()", "1,3"),
+        ("async function f(k) { switch (await Promise.resolve(k)) { case 1: return await Promise.resolve('one'); case 2: return await Promise.resolve('two'); default: return 'other'; } } f(2)", "two"),
+        ("const log = []; async function f() { log.push(1); await Promise.resolve(); log.push(3); } f(); log.push(2); Promise.resolve().then(() => log.push(4)).then(() => log.join(','));", "1,2,3,4"),
+        ("const log = []; async function f() { await Promise.resolve(); log.push('a'); } f(); Promise.resolve().then(() => log.push('p1')).then(() => log.push('p2')).then(() => log.join(','));", "a,p1,p2"),
+        ("const log = []; async function a() { log.push('a1'); await Promise.resolve(); log.push('a2'); await Promise.resolve(); log.push('a3'); } async function b() { log.push('b1'); await Promise.resolve(); log.push('b2'); } Promise.all([a(), b()]).then(() => log.join(','));", "a1,b1,a2,b2,a3"),
+        ("Promise.reject('e').catch(async e => 'fixed:' + await Promise.resolve(e))", "fixed:e"),
+        ("const log = []; Promise.resolve('v').finally(async () => { await Promise.resolve(); log.push('fin'); }).then(v => log.join(',') + ':' + v)", "fin:v"),
+        ("async function inner() { await Promise.resolve(); throw 'deep'; } Promise.resolve(1).then(async () => await inner()).catch(e => 'caught:' + e)", "caught:deep"),
+    ]:
+        yield source, "s:" + text.encode("utf-16be").hex()
+    yield "async function f() { throw 'uncaught_err'; } f()", ["throw", "s:" + "uncaught_err".encode("utf-16be").hex()]
+    yield "async function f() { await Promise.reject('rej_err'); } f()", ["throw", "s:" + "rej_err".encode("utf-16be").hex()]
+    for source, offset in [
+        ("async function f(a = await 1) {}", 21),
+        ("async (a = await 1) => 1", 11),
+        ("async function f() { let g = (await) => 1; }", 30),
+        ("(async function await() {})", 16),
+        ("async\n(x) => x", 10),
+        ("async function f() { return await; }", 33),
+    ]:
+        yield source, ["invalid", offset]
+    for source, offset in [
+        ("async function f() { await new Promise(() => {}); } f()", 0),
+        ("async function* g() { yield 1; }", 0),
+        ("async function f() {} class C extends f {}", 38),
+        ("async function f() {} ({}) instanceof f", 27),
+    ]:
+        yield source, ["unsupported", offset]
 
 
 def summarize(cases, results, total):
