@@ -170,10 +170,20 @@ values propagated from `html` (or from `body` when `html` is `visible`) apply
 to the viewport rather than clipping the element's own box. Scrollable
 containers (`scroll`, `auto`, and mixed `hidden`+`visible` pairs whose visible
 axis computes to `auto`) fail closed with exit 65. CSS Positioned Layout Level 3
-adds `position` (`static`, `relative`, `absolute`, `fixed`), `top`, `right`,
+adds `position` (`static`, `relative`, `absolute`, `fixed`, `sticky`), `top`, `right`,
 `bottom`, `left`, the 1- to 4-value `inset` shorthand and `z-index` (`auto` or
 signed 32-bit integer). `position: relative` offsets the box and its descendants
-without perturbing in-flow siblings or parent margin collapse. `position: absolute`
+without perturbing in-flow siblings or parent margin collapse. `position: sticky`
+(CSS Positioned Layout Level 3 §3.4, evaluated at the initial scroll offset
+`(0, 0)`) keeps the box in normal/flex/grid/inline-block/table flow, resolves
+definite `top`/`right`/`bottom`/`left` insets (including percentages) against
+the nearest scroll container ancestor's content box (nearest ancestor with
+non-propagated `overflow-x`/`overflow-y: hidden`, skipping `overflow: clip`, or
+the 800×600 viewport when none exists), clamps the sticky box's margin box
+within its containing block's content box (giving `top`/`left` precedence over
+`bottom`/`right` when over-constrained), establishes a containing block for
+absolutely positioned descendants, and always creates a stacking context even at
+`z-index: auto`. `position: absolute`
 and `position: fixed` remove the box from normal and flex flow, resolve sizes,
 margins (`margin: auto` centering) and insets against the nearest positioned
 ancestor's padding box (or the 800×600 viewport for `fixed`, including deferred
@@ -191,8 +201,9 @@ layers). The paint planner
 ([paint_order.omg](../source/subsystems/graphics/paint_order.omg)) orders
 backgrounds, borders, in-flow text, opacity layers and stacking contexts per
 CSS 2.1 Appendix E (creating stacking contexts on `html`, `position: fixed`,
-`opacity < 1`, and positioned elements or flex items with integer `z-index`, up
-to 64 nested contexts and 512 entries). `position: sticky`, negative inset
+`position: sticky`, `opacity < 1`, and positioned elements or flex items with
+integer `z-index`, up to 64 nested contexts and 512 entries). Non-zero scroll
+offsets for `position: sticky` are not yet modeled, and negative inset
 lengths, non-integer `z-index`, negative final box coordinates and
 shrink-to-fit auto-width absolutely positioned boxes with non-empty content
 fail closed with exit 65. Adjacent nonzero borders of different colors (and rounded boxes with distinct

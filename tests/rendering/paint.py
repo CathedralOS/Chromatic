@@ -843,7 +843,7 @@ class BackgroundTests(unittest.TestCase):
                        DOCTYPE + "<div style='box-shadow:10px 10px #000,'>",
                        DOCTYPE + "<div style='box-shadow:10% 10px #000'>",
                        DOCTYPE + "<div style='box-shadow:1px 1px #000, 2px 2px #000, 3px 3px #000, 4px 4px #000, 5px 5px #000'>",
-                       DOCTYPE + "<div style='position:sticky'>",
+                       DOCTYPE + "<div style='position:center'>",
                        DOCTYPE + "<div style='top:-5px'>",
                        DOCTYPE + "<div style='z-index:1.5'>",
                        DOCTYPE + "<body style='margin:0'><div style='position:relative;right:10px;width:20px;height:20px'></div></body>",
@@ -3085,6 +3085,49 @@ class BackgroundTests(unittest.TestCase):
             refused = invoke(DOCTYPE + bad)
             self.assertEqual(refused.returncode, 65, msg=bad)
             self.assertEqual(refused.stdout, b"", msg=bad)
+
+    def test_position_sticky_stacking_and_paint(self):
+        # Verified 0-diff against Chrome 158:
+        # 1) position:sticky creates a stacking context even with z-index:auto,
+        #    so a z-index:-1 child paints above the sticky parent's background.
+        # 2) shifted sticky box paints over a later static sibling.
+        # 3) sticky box inside an overflow:hidden scroll container stays clipped.
+        scene = paint(
+            "<style>"
+            "body{margin:0;background:#fff}"
+            "#sc_wrap{width:100px;height:120px;background:#ccc}"
+            "#s1{position:sticky;top:10px;width:80px;height:60px;background:#f00}"
+            "#neg{position:relative;z-index:-1;width:40px;height:40px;background:#0f0}"
+            "#c2{width:100px;height:120px}"
+            "#s2{position:sticky;top:150px;width:60px;height:40px;background:#00f}"
+            "#sib{width:80px;height:60px;background:#ff0}"
+            "#clip_sc{width:60px;height:60px;overflow:hidden}"
+            "#clip_in{width:120px;height:120px}"
+            "#s3{position:sticky;top:40px;width:100px;height:40px;background:#f0f}"
+            "</style>"
+            "<div id=sc_wrap><div id=s1><div id=neg></div></div></div>"
+            "<div id=c2><div id=s2></div><div id=sib></div></div>"
+            "<div id=clip_sc><div id=clip_in><div id=s3></div></div></div>"
+        )
+        def px(buf, x, y):
+            off = (y * WIDTH + x) * 3
+            return tuple(buf[off:off + 3])
+
+        self.assertEqual(px(scene, 20, 5), (204, 204, 204))
+        self.assertEqual(px(scene, 20, 25), (0, 255, 0))
+        self.assertEqual(px(scene, 60, 25), (255, 0, 0))
+        self.assertEqual(px(scene, 30, 165), (0, 0, 255))
+        self.assertEqual(px(scene, 70, 165), (255, 255, 0))
+        self.assertEqual(px(scene, 30, 290), (255, 0, 255))
+        self.assertEqual(px(scene, 80, 290), (255, 255, 255))
+        self.assertEqual(px(scene, 30, 310), (255, 255, 255))
+
+        for bad in (
+            "<div style='position:center'></div>",
+            "<div style='position:sticky fixed'></div>",
+        ):
+            refused = invoke(DOCTYPE + bad)
+            self.assertEqual((refused.returncode, refused.stdout), (65, b""), msg=bad)
 
 
 if __name__ == "__main__":
